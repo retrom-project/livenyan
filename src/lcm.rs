@@ -194,7 +194,21 @@ fn common_header(bytes: &[u8], at: usize, index: usize, version: u32, tracks: &[
             return false;
         }
     }
-    let header_size = if version < 112 { 139 } else { 163 };
+    let header_size = match version {
+        108 => 139,
+        109..=111 => 155,
+        112 => 163,
+        _ => {
+            let Some(name_len_bytes) = bytes.get(at + 28..at + 32) else {
+                return false;
+            };
+            let name_len = i32::from_le_bytes(name_len_bytes.try_into().unwrap());
+            if !(0..=4096).contains(&name_len) {
+                return false;
+            }
+            163 + 4 + name_len as usize
+        }
+    };
     let Some(payload) = at.checked_add(header_size) else {
         return false;
     };
@@ -243,9 +257,9 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
         .ok_or("invalid LCM version")?;
-    if signature != b"LiveCinema" || !(108..=112).contains(&version) {
+    if signature != b"LiveCinema" || !(108..=113).contains(&version) {
         return Err(format!(
-            "unsupported LCM version {version} (supported: 108-112)"
+            "unsupported LCM version {version} (supported: 108-113)"
         ));
     }
     let width = r.int()?;
@@ -356,6 +370,9 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             continue;
         }
 
+        if version >= 113 {
+            let _clip_name = r.string()?;
+        }
         let pivot = r.point()?;
         let position_start = r.point()?;
         let position_end = r.point()?;
@@ -375,7 +392,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         let _clip_curve = [r.curve()?, r.curve()?];
         let scale_y = [r.real()?, r.real()?];
         let scale_y_curve = r.curve()?;
-        let extra = if version < 112 {
+        let extra = if version < 109 {
             [0; 4]
         } else {
             [r.int()?, r.int()?, r.int()?, r.int()?]
@@ -748,6 +765,9 @@ mod tests {
                 push_i32(&mut out, value);
             }
             out.extend_from_slice(&[0; 3]);
+            if version >= 113 {
+                push_i32(&mut out, 0);
+            }
             push_point(&mut out, [0, 0]);
             push_point(&mut out, [16, 0]);
             push_point(&mut out, [16, 0]);
@@ -769,7 +789,7 @@ mod tests {
             push_real(&mut out, 1.0);
             push_real(&mut out, 1.0);
             out.push(0);
-            if version >= 112 {
+            if version >= 109 {
                 for _ in 0..4 {
                     push_i32(&mut out, 0);
                 }
@@ -926,6 +946,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_legacy_109_and_113_tracks() {
+        let m109 = parse(&text_movie_version(109)).unwrap();
+        assert_eq!(m109.clips.len(), 2);
+        assert_eq!(m109.texts_at(0.0)[0].value, "scene A");
+
+        let m113 = parse(&text_movie_version(113)).unwrap();
+        assert_eq!(m113.clips.len(), 2);
+        assert_eq!(m113.texts_at(0.0)[0].value, "scene A");
+    }
+
+    #[test]
     fn rejects_unsupported_lcm_versions() {
         assert!(
             parse(b"LiveCinema107")
@@ -933,7 +964,7 @@ mod tests {
                 .contains("unsupported LCM version")
         );
         assert!(
-            parse(b"LiveCinema113")
+            parse(b"LiveCinema114")
                 .unwrap_err()
                 .contains("unsupported LCM version")
         );

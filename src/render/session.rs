@@ -381,7 +381,7 @@ impl<B: RenderBackend> WebSession<B> {
             .cloned()
             .collect();
         self.vm.append_wipe_incoming(&mut ordered_objects);
-        let savescreen_req = self.vm.take_pending_savescreen();
+        let savescreen_reqs = self.vm.take_pending_savescreen();
 
         self.backend.clear(Color::BLACK);
         draw_scene(
@@ -395,6 +395,16 @@ impl<B: RenderBackend> WebSession<B> {
             Filter::Linear,
             (lw, lh),
         );
+        let presented_names: Vec<String> = ordered_objects
+            .iter()
+            .filter(|o| {
+                self.vm.scene.effective_visible(o)
+                    && (o.kind != crate::scene::Kind::Menu
+                        || self.vm.prevmenus.contains_key(&o.name))
+            })
+            .map(|o| o.name.clone())
+            .collect();
+        self.vm.scene.mark_presented(&presented_names);
         if let Some((name, choices)) = self.vm.modal_menu() {
             let menu_hover = menu_hit_cached(
                 &self.gfx,
@@ -425,12 +435,14 @@ impl<B: RenderBackend> WebSession<B> {
             }
         }
 
-        if let Some(req) = savescreen_req
+        if !savescreen_reqs.is_empty()
             && let Some(rgba) = self.backend.read_pixels(lw, lh)
         {
-            let path = req.path.clone();
-            if !self.vm.complete_savescreen(&req, lw, lh, rgba) {
-                log::warn!("SaveScreen: failed to write {path:?}");
+            for req in savescreen_reqs {
+                let path = req.path.clone();
+                if !self.vm.complete_savescreen(&req, lw, lh, rgba.clone()) {
+                    log::warn!("SaveScreen: failed to write {path:?}");
+                }
             }
         }
     }

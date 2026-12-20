@@ -45,17 +45,30 @@ impl Env for Vm {
             }
             Func::SETPROP => {
                 let p = prop_of(a.get(1)?)?;
-                if s(0) == ROOT {
-                    return Some(Value::Bool(self.scene.set(
-                        ROOT,
-                        p,
-                        a.get(2).cloned().unwrap_or_default(),
-                    )));
+                let target = s(0);
+                let val = a.get(2).cloned().unwrap_or_default();
+                if target == ROOT {
+                    return Some(Value::Bool(self.scene.set(ROOT, p, val)));
                 }
-                Value::Bool(
-                    self.scene
-                        .set(&s(0), p, a.get(2).cloned().unwrap_or_default()),
-                )
+                let clear_text_pause = p == Prop::TEXTPAUSED && !val.truthy();
+                let advance_message_page = p == Prop::INDEX
+                    && self
+                        .scene
+                        .get(&target)
+                        .is_some_and(|o| o.kind == Kind::Message);
+                let ok = self.scene.set(&target, p, val);
+                if ok
+                    && (clear_text_pause || advance_message_page)
+                    && let Some(play) = self.play_mut(&target)
+                    && play.waiting_click
+                {
+                    play.waiting_click = false;
+                    if let Some(o) = self.scene.get_mut(&target) {
+                        o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                        o.props.insert(Prop::PLAYING, Value::Bool(true));
+                    }
+                }
+                Value::Bool(ok)
             }
             Func::EXISTS => Value::Bool(self.scene.get(&s(0)).is_some()),
             Func::VAREXISTS => {
@@ -168,8 +181,39 @@ impl Env for Vm {
             Func::GETCHECK => {
                 Value::Bool(self.menu_item_flag(&self.checked, &s(0), a.get(1), false))
             }
-            // InPrimary: no documentada; se asume "ventana principal activa" -> verdadero.
-            Func::INPRIMARY => Value::Bool(true),
+            // docs/livenovel/calc.html: el componente pertenece a la superficie delantera.
+            Func::INPRIMARY => {
+                let name = s(0);
+                Value::Bool(
+                    self.scene
+                        .names()
+                        .iter()
+                        .any(|component| component == &name),
+                )
+            }
+            Func::DELETESTACK => {
+                let Some(index) = a
+                    .first()
+                    .map(Value::as_int)
+                    .and_then(|i| usize::try_from(i).ok())
+                else {
+                    return Some(Value::Bool(false));
+                };
+                if index >= self.frames.len() {
+                    Value::Bool(false)
+                } else {
+                    let removed = self.frames.remove(index);
+                    if self.frames.is_empty() {
+                        self.state = State::Ended;
+                    } else if index == self.frames.len()
+                        && let Some(saved) = removed.saved_state
+                    {
+                        self.state = saved;
+                        self.reapply_modal_menu();
+                    }
+                    Value::Bool(true)
+                }
+            }
             Func::GETHISTORYMAXCOUNT => Value::Int(self.history_max),
             Func::SETHISTORYMAXCOUNT => {
                 self.history_max = a.first().map(|v| v.as_int()).unwrap_or(0).max(0);
@@ -344,6 +388,8 @@ pub(crate) fn resample_nearest(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) 
 }
 
 pub(super) fn write_vfs_bytes(vm: &mut Vm, path: &str, data: &[u8]) -> bool {
+    vm.vfs_layout
+        .retain(|known_path, _| !known_path.eq_ignore_ascii_case(path));
     if let Some(name) = strip_vfs_prefix(path, "mem:") {
         if name.is_empty() {
             return false;

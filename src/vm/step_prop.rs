@@ -36,6 +36,11 @@ impl Vm {
                     self.watch_anim(&obj, &src);
                 }
                 let clear_text_pause = p == Prop::TEXTPAUSED && !v.truthy();
+                let advance_message_page = p == Prop::INDEX
+                    && self
+                        .scene
+                        .get(&obj)
+                        .is_some_and(|o| o.kind == Kind::Message);
                 let show = p == Prop::VISIBLE && v.truthy();
                 if obj == ROOT {
                     log::debug!(
@@ -67,9 +72,16 @@ impl Vm {
                     self.scene.unmark_back(&obj);
                 }
                 // El ONIDLE del cuadro suelta el clic poniendo PR_TEXTPAUSED a falso
-                // (アイドル時.lsb, auto / skip / clic).
-                if clear_text_pause && let Some(play) = self.play_mut(&obj) {
+                // (アイドル時.lsb, auto / skip / clic) o avanzando PR_INDEX a la página siguiente.
+                if (clear_text_pause || advance_message_page)
+                    && let Some(play) = self.play_mut(&obj)
+                    && play.waiting_click
+                {
                     play.waiting_click = false;
+                    if let Some(o) = self.scene.get_mut(&obj) {
+                        o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                        o.props.insert(Prop::PLAYING, Value::Bool(true));
+                    }
                 }
             }
             None => self.warn("setprop-bad", "SetProp with unknown property"),

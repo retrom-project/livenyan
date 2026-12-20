@@ -29,9 +29,24 @@ function closeSyncReaders() {
   syncByFile.clear();
 }
 
+const MAX_SYNC_READ_BYTES = 4 * 1024 * 1024;
+
 globalThis.livenyanReadAt = (id, offset, out) => {
   const direct = syncByFile.get(id);
-  if (direct) return direct.reader.readInto(direct.fileId, offset, out);
+  if (direct) {
+    let copied = 0;
+    while (copied < out.length) {
+      const length = Math.min(out.length - copied, MAX_SYNC_READ_BYTES);
+      const n = direct.reader.readInto(
+        direct.fileId,
+        offset + copied,
+        out.subarray(copied, copied + length),
+      );
+      if (n !== length) throw new Error("LIVENYAN_READ_FAILED");
+      copied += n;
+    }
+    return copied;
+  }
   for (let copied = 0; copied < out.length;) {
     if (Atomics.load(state, 0) === -2) throw new Error("LIVENYAN_READ_ABORTED");
     const length = Math.min(out.length - copied, data.length);

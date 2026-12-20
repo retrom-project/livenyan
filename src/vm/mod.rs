@@ -237,10 +237,24 @@ pub(crate) fn resolve_system_sound(
     data: &crate::archive::GameData,
     source: &str,
 ) -> Option<String> {
-    data.resolve(source, SOUND_EXTS).or_else(|| {
-        let source = source.trim_start_matches(['\\', '/']);
-        data.resolve(&format!("サウンド\\{source}"), SOUND_EXTS)
-    })
+    if let Some(found) = data.resolve(source, SOUND_EXTS) {
+        return Some(found);
+    }
+    let trimmed = source.trim_start_matches(['\\', '/']);
+    for prefix in [
+        "サウンド\\",
+        "サウンド\\BGM\\",
+        "サウンド\\ＢＧＭ\\",
+        "サウンド\\SE\\",
+        "サウンド\\ＳＥ\\",
+        "サウンド\\VOICE\\",
+        "サウンド\\ボイス\\",
+    ] {
+        if let Some(found) = data.resolve(&format!("{prefix}{trimmed}"), SOUND_EXTS) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl CinemaPlayback {
@@ -308,11 +322,6 @@ pub(crate) struct FlipPlan {
     fade: Vec<String>,
     /// Entra desde negro en la segunda mitad del tiempo.
     fade_in: Vec<String>,
-    fade_out: bool,
-    /// La primera placa archivada es la base (el título) y se conserva.
-    remember_base: bool,
-    /// Frame de esa primera placa. Lo creado después se tira con `Delete`.
-    base_born: Option<u64>,
 }
 
 pub struct Vm {
@@ -407,11 +416,6 @@ pub struct Vm {
     wipe_fade: Option<wipe::WipeFade>,
     /// Placas archivadas (no hay un segundo framebuffer: una sola pasada).
     plates: Vec<std::collections::HashSet<String>>,
-    /// Nombres de la primera placa. Al cubrir de nuevo no se archivan las sobras.
-    base_plate: Option<std::collections::HashSet<String>>,
-    /// Cohort de esa placa. Un `Delete` posterior borra lo nacido desde ahí.
-    base_born: Option<u64>,
-    frame_id: u64,
     /// `<TEXTSPD>` / `TXSP*`: ms/carácter y si es ABSOLUTE (script.html).
     /// Relativo: **interpretación** baseline [`TEXT_SPEED_BASELINE_CPS`].
     text_char_ms: HashMap<String, TextSpeedOverride>,
@@ -421,12 +425,12 @@ pub struct Vm {
     wipe_flash: Option<wipe::WipeFlash>,
     /// Archivos virtuales `mem:` (calc.html). Se descartan al salir del proceso.
     mem_files: HashMap<String, Vec<u8>>,
-    /// Última captura CPU (solo tras SaveScreen on-demand; no cada frame).
-    screen_rgba: Option<(u32, u32, Vec<u8>)>,
     /// SaveScreen diferido hasta el próximo render de escena (evita readback continuo).
-    pub pending_savescreen: Option<SaveScreenRequest>,
+    pub pending_savescreen: Vec<SaveScreenRequest>,
     /// Imágenes decodificadas desde mem:/save: (caché de draw; RefCell → draw con `&Vm`).
     vfs_image_cache: std::cell::RefCell<HashMap<String, std::sync::Arc<crate::gal::Image>>>,
+    /// Tamaño lógico de presentación de texturas SaveScreen almacenadas a tamaño del target.
+    vfs_layout: HashMap<String, (u32, u32)>,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -805,16 +809,13 @@ impl Vm {
             flip_plan: None,
             wipe_fade: None,
             plates: Vec::new(),
-            base_plate: None,
-            base_born: None,
-            frame_id: 0,
             text_char_ms: HashMap::new(),
             quake: None,
             wipe_flash: None,
             mem_files: HashMap::new(),
-            screen_rgba: None,
-            pending_savescreen: None,
+            pending_savescreen: Vec::new(),
             vfs_image_cache: std::cell::RefCell::new(HashMap::new()),
+            vfs_layout: HashMap::new(),
         };
         vm.prefetch_from(&script, 0);
         vm.frames.push(Frame {
@@ -976,12 +977,26 @@ impl Vm {
         matches!(self.state, State::Ended)
     }
 
+    /// True when a message box can accept a click (visible, or hidden while no
+    /// event handler such as `閉じる` is currently waiting on `@LClick`).
+    pub(crate) fn message_box_accepts_click(&self, object: &crate::scene::Obj) -> bool {
+        self.scene.effective_visible(object)
+            || !self.frames.iter().any(|f| f.saved_state.is_some())
+    }
+
     /// Clic / avance del usuario: completa o libera el texto en reproducción.
     pub fn click(&mut self) {
         // 1) texto apareciendo -> mostrarlo entero
         let mut revealed = false;
         let names = self.play_names();
         for n in &names {
+            if !self
+                .scene
+                .get(n)
+                .is_some_and(|o| self.message_box_accepts_click(o))
+            {
+                continue;
+            }
             let Some(p) = self.play_mut(n) else {
                 continue;
             };
@@ -1006,6 +1021,13 @@ impl Vm {
         let mut released = false;
         let mut released_names = Vec::new();
         for name in self.play_names() {
+            if !self
+                .scene
+                .get(&name)
+                .is_some_and(|o| self.message_box_accepts_click(o))
+            {
+                continue;
+            }
             let Some(p) = self.play_mut(&name) else {
                 continue;
             };
@@ -1018,6 +1040,12 @@ impl Vm {
         for name in &released_names {
             if let Some(o) = self.scene.get_mut(name) {
                 o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                o.props.insert(Prop::PLAYING, Value::Bool(true));
+                let cur_idx = o.int(Prop::INDEX, 0);
+                let count = o.int(Prop::COUNT, 1);
+                if cur_idx + 1 < count {
+                    o.props.insert(Prop::INDEX, Value::Int(cur_idx + 1));
+                }
             }
         }
         if released {
@@ -1279,10 +1307,22 @@ impl Vm {
     /// ¿Hay texto esperando un clic del usuario?
     pub fn wants_click(&self) -> bool {
         self.scene.live().any(|object| {
-            object
-                .play
-                .as_ref()
-                .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
+            self.message_box_accepts_click(object)
+                && object
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
+        })
+    }
+
+    pub(crate) fn has_visible_video(&self) -> bool {
+        self.clocks.iter().any(|(name, clock)| {
+            matches!(clock, Clock::Video(_))
+                && self.scene.get(name).is_some_and(|object| {
+                    object.kind == Kind::Movie
+                        && object.get(Prop::PLAYING).is_some_and(Value::truthy)
+                        && self.scene.effective_visible(object)
+                })
         })
     }
 
@@ -1388,6 +1428,63 @@ impl Vm {
         names.iter().any(|name| self.menu_still_modal(name))
     }
 
+    fn modal_menu_tree_contains(&self, object: &str) -> bool {
+        let mut menu_names: Vec<&str> = self
+            .modal_menus
+            .iter()
+            .filter_map(|state| match state {
+                State::Menu { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let State::Menu { name, .. } = &self.state {
+            menu_names.push(name);
+        }
+        menu_names.into_iter().any(|name| {
+            if !self.menu_still_modal(name) {
+                return false;
+            }
+            let mut root = name.to_string();
+            for _ in 0..64 {
+                let Some(parent) = self
+                    .scene
+                    .get(&root)
+                    .map(|component| component.str(Prop::PARENT))
+                else {
+                    break;
+                };
+                if parent.is_empty() || self.scene.get(&parent).is_none() {
+                    break;
+                }
+                root = parent;
+            }
+            let mut current = object.to_string();
+            for _ in 0..64 {
+                if current == root {
+                    return true;
+                }
+                let Some(parent) = self
+                    .scene
+                    .get(&current)
+                    .map(|component| component.str(Prop::PARENT))
+                else {
+                    return false;
+                };
+                if parent.is_empty() || self.scene.get(&parent).is_none() {
+                    return false;
+                }
+                current = parent;
+            }
+            false
+        })
+    }
+
+    fn event_runs_during_menu(&self, event: &ObjEvent) -> bool {
+        matches!(event.prop, Prop::ONOPENING | Prop::ONSELECT)
+            || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
+                && self.modal_menu_tree_contains(&event.obj))
+    }
+
     fn promote_menu_event(&mut self) -> bool {
         if !self.menu_is_modal() {
             return true;
@@ -1395,7 +1492,7 @@ impl Vm {
         let Some(index) = self
             .queue
             .iter()
-            .position(|ev| matches!(ev.prop, Prop::ONOPENING | Prop::ONSELECT))
+            .position(|event| self.event_runs_during_menu(event))
         else {
             return !matches!(self.state, State::Menu { .. });
         };
@@ -1414,7 +1511,7 @@ impl Vm {
         let menu_event = self
             .queue
             .front()
-            .is_some_and(|ev| matches!(ev.prop, Prop::ONOPENING | Prop::ONSELECT));
+            .is_some_and(|event| self.event_runs_during_menu(event));
         if matches!(self.state, State::Ended)
             || (matches!(self.state, State::Menu { .. }) && !menu_event)
             || self.frames.len() > 200
@@ -1475,9 +1572,11 @@ impl Vm {
     /// cooperativa (un While/Wait 0 cede el resto del frame).
     pub fn update(&mut self, now: f64, budget: usize) -> usize {
         self.now = now;
-        self.frame_id = self.frame_id.saturating_add(1);
-        self.scene.set_cohort(self.frame_id);
         self.scene.update(now);
+        if self.skip && self.skip_blocked_by_disabled_menu_item() {
+            log::debug!("ignoring skip input while a visible PrevMenu skip item is disabled");
+            self.skip = false;
+        }
         if self
             .quake
             .as_ref()
@@ -2272,6 +2371,7 @@ impl Vm {
                     .map(|f| f.params.len() as i64)
                     .unwrap_or(0),
             ),
+            "@StackCount" => Value::Int(self.frames.len() as i64),
             "@Year" => Value::Str(format!("{}", crate::clock::calendar_now().0)),
             "@Month" => Value::Int(crate::clock::calendar_now().1),
             "@Day" => Value::Int(crate::clock::calendar_now().2),

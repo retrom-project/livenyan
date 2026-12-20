@@ -82,6 +82,7 @@ mod wasm_api {
         }
 
         fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            const MAX_HOST_READ_CHUNK: usize = 4 * 1024 * 1024;
             if buf.is_empty() {
                 return Ok(());
             }
@@ -93,8 +94,13 @@ mod wasm_api {
             }
             let mut done = 0usize;
             while done < buf.len() {
-                let n = js_read_at(self.id, (offset + done as u64) as f64, &mut buf[done..])
-                    .map_err(js_error)? as usize;
+                let chunk_len = (buf.len() - done).min(MAX_HOST_READ_CHUNK);
+                let n = js_read_at(
+                    self.id,
+                    (offset + done as u64) as f64,
+                    &mut buf[done..done + chunk_len],
+                )
+                .map_err(js_error)? as usize;
                 if n == 0 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }

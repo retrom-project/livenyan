@@ -57,6 +57,35 @@ fn estimate_message_pen(text: &str, draw_h: f64, line_step: f64, max_w: f64) -> 
 }
 
 impl Vm {
+    fn finish_visual_playback(&mut self, name: &str) {
+        let auto_scrap = self.scene.get(name).is_some_and(|object| {
+            object.get(Prop::AUTOSCRAP).is_some_and(Value::truthy)
+                && !object.get(Prop::REPEAT).is_some_and(Value::truthy)
+        });
+        if !self.fire(name, Prop::ONPLAYEND, vec![]) && auto_scrap {
+            self.scrap_component(name);
+        }
+    }
+
+    pub(super) fn expand_system_event_arg(&self, raw: &str) -> String {
+        if let Some(expr) = raw.strip_prefix('?')
+            && !expr.is_empty()
+        {
+            let var_name = unescape_cp932_hashes(expr);
+            if let Some(val) = self.lookup(&var_name) {
+                return val.as_str();
+            }
+            if let Some(val) = self.system_var(&var_name) {
+                return val.as_str();
+            }
+            return var_name;
+        }
+        if raw.contains('#') {
+            return unescape_cp932_hashes(raw);
+        }
+        raw.to_string()
+    }
+
     /// La flecha del mensaje usa CARETX/CARETY. Tiene que coincidir con la pluma
     /// del raster, incluido el corte de línea; si no, queda fuera del cuadro.
     pub(crate) fn sync_message_text_prop(&mut self, name: &str) {
@@ -189,6 +218,19 @@ impl Vm {
     }
     pub(crate) fn start_play(&mut self, target: &str, plan: Vec<Pending>) {
         let now = self.now;
+        let page_breaks = plan
+            .iter()
+            .filter(|item| matches!(item, Pending::Click))
+            .count();
+        let trailing_text = plan
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, Pending::Click))
+            .any(|item| matches!(item, Pending::Text { .. }));
+        let added_pages = (page_breaks + usize::from(trailing_text)).max(1) as i64;
+        let had_play = self.play_of(target).is_some_and(|p| {
+            p.pos < p.cur.len() || !p.plan.is_empty() || p.waiting_click
+        });
         let Some(p) = self.ensure_play(target) else {
             return;
         };
@@ -199,6 +241,13 @@ impl Vm {
         if let Some(o) = self.scene.get_mut(target) {
             o.props.insert(Prop::PLAYING, Value::Bool(true));
             o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+            if !had_play {
+                o.props.insert(Prop::INDEX, Value::Int(0));
+                o.props.insert(Prop::COUNT, Value::Int(added_pages));
+            } else {
+                let prev = o.int(Prop::COUNT, 0);
+                o.props.insert(Prop::COUNT, Value::Int(prev + added_pages));
+            }
         }
     }
 
@@ -266,7 +315,7 @@ impl Vm {
         if let Some(obj) = self.scene.get_mut(name) {
             obj.props.insert(Prop::PLAYING, Value::Bool(false));
         }
-        self.fire(name, Prop::ONPLAYEND, vec![]);
+        self.finish_visual_playback(name);
     }
     /// Animación, fundido o vídeo de una sola pasada todavía en curso.
     /// Misma condición que la espera de `CREATECG WAIT` / `WAITPLAY`.
@@ -328,6 +377,8 @@ impl Vm {
                 continue; // aún no existe el objeto real
             }
             let mut finished = false;
+            let mut page_break = false;
+            let mut pause_break = false;
             let mut notifies = vec![];
             // Efecto WAIT pendiente: animación o fundido del objeto aún en curso
             let waiting_obj = self.play_of(&n).and_then(|p| p.wait_for.clone());
@@ -377,7 +428,7 @@ impl Vm {
                         object.visible(),
                         object
                             .get(Prop::TEXTDELAY)
-                            .is_some_and(|delay| delay.as_int() <= 0),
+                            .is_some_and(|delay| delay.as_int() < 0),
                         object.str(Prop::PARENT),
                     ),
                     None => (false, false, String::new()),
@@ -439,7 +490,15 @@ impl Vm {
                     }
                     Some(Pending::Click) => {
                         p.last_tag = "click-wait".into();
-                        p.waiting_click = true
+                        p.waiting_click = true;
+                        page_break = true;
+                        break;
+                    }
+                    Some(Pending::Pause) => {
+                        p.last_tag = "pause".into();
+                        p.waiting_click = true;
+                        pause_break = true;
+                        break;
                     }
                     Some(Pending::Notify(e)) => {
                         p.last_tag = e
@@ -475,6 +534,20 @@ impl Vm {
             if let Some(object) = self.scene.get_mut(&n) {
                 object.play = Some(playback);
             }
+            if page_break {
+                self.sync_message_text_prop(&n);
+                if let Some(o) = self.scene.get_mut(&n) {
+                    o.props.insert(Prop::PLAYING, Value::Bool(false));
+                    o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                }
+                self.fire(&n, Prop::ONPLAYEND, vec![]);
+            } else if pause_break {
+                self.sync_message_text_prop(&n);
+                if let Some(o) = self.scene.get_mut(&n) {
+                    o.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
+                }
+                self.fire(&n, Prop::ONNOTIFY, vec![Value::Str("PAUSE".into())]);
+            }
             for raw in notifies {
                 // <EVENT VALUE="a\nb"> -> ONNOTIFY de la caja con @ParamStr = [a, b] (manual de
                 // LiveMaker: "メッセージ中の<EVENT>タグで呼び出される（引数あり）").
@@ -482,7 +555,9 @@ impl Vm {
                 if let Some(sys) = raw.strip_prefix('\x01') {
                     let mut it = sys.split("\r\n");
                     let name = it.next().unwrap_or("").to_string();
-                    let args: Vec<String> = it.map(|x| x.to_string()).collect();
+                    let args: Vec<String> = it
+                        .map(|x| self.expand_system_event_arg(x))
+                        .collect();
                     self.system_text_event(&n, &name, &args);
                     continue;
                 }
@@ -669,7 +744,7 @@ impl Vm {
                 }
             }
             if done {
-                self.fire(&n, Prop::ONPLAYEND, vec![]);
+                self.finish_visual_playback(&n);
             }
         }
     }
@@ -702,7 +777,7 @@ impl Vm {
             if let Some(o) = self.scene.get_mut(&n) {
                 o.props.insert(Prop::PLAYING, Value::Bool(false));
             }
-            self.fire(&n, Prop::ONPLAYEND, vec![]);
+            self.finish_visual_playback(&n);
         }
     }
 
@@ -779,7 +854,7 @@ impl Vm {
                 if let Some(o) = self.scene.get_mut(&name) {
                     o.props.insert(Prop::PLAYING, Value::Bool(false));
                 }
-                self.fire(&name, Prop::ONPLAYEND, vec![]);
+                self.finish_visual_playback(&name);
             }
         }
     }
@@ -1089,4 +1164,52 @@ mod tests {
         assert_eq!(sprite.media, "b.gal");
         assert!(sprite.shown_ms < 64.0 * frame);
     }
+
+    #[test]
+    fn unescapes_cp932_decimal_hash_bytes_without_touching_layer_tags() {
+        assert_eq!(
+            super::unescape_cp932_hashes("#131#141#131#083#131#123#131#067#131#088"),
+            "ロゴボイス"
+        );
+        assert_eq!(super::unescape_cp932_hashes("#1"), "#1");
+        assert_eq!(super::unescape_cp932_hashes("#12"), "#12");
+        assert_eq!(super::unescape_cp932_hashes("plain.ogg"), "plain.ogg");
+    }
+}
+
+/// Decodes LiveMaker `#DDD` (3-digit decimal byte escapes, 000..=255) as CP932/active encoding,
+/// leaving short `#n` layer tags (e.g. `#1`, `#12`) and existing non-ASCII UTF-8 intact.
+fn unescape_cp932_hashes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut pending_cp932: Vec<u8> = Vec::new();
+    let mut i = 0;
+    let flush = |pending: &mut Vec<u8>, out: &mut String| {
+        if !pending.is_empty() {
+            out.push_str(&crate::util::cp932(pending));
+            pending.clear();
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'#'
+            && i + 3 < bytes.len()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && let Ok(val) = std::str::from_utf8(&bytes[i + 1..i + 4])
+                .unwrap_or("")
+                .parse::<u16>()
+            && val <= 255
+        {
+            pending_cp932.push(val as u8);
+            i += 4;
+            continue;
+        }
+        flush(&mut pending_cp932, &mut out);
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut pending_cp932, &mut out);
+    out
 }

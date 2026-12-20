@@ -102,20 +102,12 @@ fn set_check_and_get_check_track_menu_item_state() {
         Some(Value::Bool(true)),
         "SaveScreen queues capture when no CPU frame yet"
     );
-    assert!(vm.pending_savescreen.is_some());
+    assert!(!vm.pending_savescreen.is_empty());
     let _ = vm.take_pending_savescreen();
     let tmp = std::env::temp_dir().join("livenyan_copyfile_vfs");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     vm.save_dir = tmp.clone();
-    // 2x2 rojo opaco → escribe en el acto
-    vm.set_screen_rgba(
-        2,
-        2,
-        vec![
-            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
-        ],
-    );
     assert_eq!(
         vm.call_engine(
             Func::SAVESCREEN,
@@ -124,6 +116,16 @@ fn set_check_and_get_check_track_menu_item_state() {
         ),
         Some(Value::Bool(true))
     );
+    let reqs = vm.take_pending_savescreen();
+    assert_eq!(reqs.len(), 1);
+    assert!(vm.complete_savescreen(
+        &reqs[0],
+        2,
+        2,
+        vec![
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ],
+    ));
     assert!(vm.mem_files.contains_key("__savescr.gal"));
     assert_eq!(
         vm.call_engine(
@@ -284,26 +286,22 @@ fn empty_stay_parks_the_old_plate_and_keeps_this_frame() {
     vm.scene.create("box", Kind::Message, HashMap::new());
     vm.scene.set_cohort(2);
     vm.scene.create("gallery", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(2);
-    vm.step_flip(&flip_command(1, 0, true, 0, &[]));
+    vm.step_flip(&flip_command(1, 0, false, 0, &[]));
     assert!(vm.scene.get("title").is_some());
     assert!(!vm.scene.names().iter().any(|name| name == "title"));
     assert!(vm.scene.names().iter().any(|name| name == "gallery"));
     assert!(vm.scene.names().iter().any(|name| name == "box"));
 
-    vm.scene.set_cohort(3);
     vm.scene.create("thumb", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(4);
+    vm.scene.mark_presented(&["gallery".into(), "thumb".into()]);
     vm.step_flip(&flip_command(1, 0, true, 0, &[]));
     assert!(vm.scene.names().iter().any(|name| name == "title"));
     assert!(vm.scene.get("gallery").is_none());
     assert!(vm.scene.get("thumb").is_none());
     assert!(vm.scene.get("box").is_some());
 
-    vm.scene.set_cohort(5);
     vm.scene.create("gallery", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(5);
-    vm.step_flip(&flip_command(1, 0, true, 0, &[]));
+    vm.step_flip(&flip_command(1, 0, false, 0, &[]));
     assert!(vm.scene.get("thumb").is_none());
     assert!(vm.scene.names().iter().any(|name| name == "gallery"));
     assert!(!vm.scene.names().iter().any(|name| name == "title"));
@@ -331,17 +329,20 @@ fn enter_fade_lasts_the_whole_flip_time() {
 #[test]
 fn named_flip_only_fades_or_deletes_its_targets() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("actor", Kind::Image, HashMap::new());
     let mut child = HashMap::new();
     child.insert(Prop::PARENT, Value::Str("actor".into()));
     vm.scene.create("face", Kind::Image, child);
     vm.scene.create("bg", Kind::Image, HashMap::new());
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(0, 0, true, 0, &["actor"]));
     assert!(vm.scene.get("actor").is_none());
     assert!(vm.scene.get("face").is_none());
     assert!(vm.scene.names().iter().any(|name| name == "bg"));
 
     vm.scene.create("actor", Kind::Image, HashMap::new());
+    vm.scene.mark_presented(&["actor".into()]);
     vm.step_flip(&flip_command(0, 0, false, 0, &["actor"]));
     assert!(vm.scene.get("actor").is_some());
     assert!(!vm.scene.names().iter().any(|name| name == "actor"));
@@ -353,7 +354,9 @@ fn named_flip_only_fades_or_deletes_its_targets() {
 #[test]
 fn setprop_visible_true_unmarks_flip_back_surface() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("土台", Kind::Image, HashMap::new());
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(0, 0, false, 0, &["土台"]));
     assert!(!vm.scene.names().iter().any(|name| name == "土台"));
     let cmd = Command {
@@ -386,10 +389,12 @@ fn setprop_visible_true_unmarks_flip_back_surface() {
 #[test]
 fn setprop_visible_unmarks_back_descendants() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("土台", Kind::Box, HashMap::new());
     let mut child = HashMap::new();
     child.insert(Prop::PARENT, Value::Str("土台".into()));
     vm.scene.create("メッセージボックス", Kind::Message, child);
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(
         0,
         0,
@@ -2106,5 +2111,64 @@ fn options_menu_click_opens_the_speed_slider() {
         speed,
         "onselect={onselect:?} scrap={scrap} left={left} top={top} opened={opened:?} queued={queued:?} bg={bg} ignore={ignore} state={:?}",
         vm.state
+    );
+}
+
+#[test]
+fn right_click_on_modal_menu_vfs_background_dispatches_during_modal_state() {
+    let mut vm = fixture_vm();
+    assert_eq!(
+        vm.call_engine(
+            Func::SAVESCREEN,
+            &[Value::Str("mem:__workscr.gal".into())],
+            &[]
+        ),
+        Some(Value::Bool(true))
+    );
+    let req = vm.take_pending_savescreen().pop().unwrap();
+    assert!(vm.complete_savescreen(&req, 2, 2, vec![255u8; 16]));
+
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::SOURCE, Value::Str("mem:__workscr.gal".into())),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("メニュー背景".into())),
+            (Prop::LEFT, Value::Int(200)),
+            (Prop::TOP, Value::Int(150)),
+            (Prop::WIDTH, Value::Int(300)),
+            (Prop::HEIGHT, Value::Int(200)),
+            (Prop::RCLICKSCRAP, Value::Bool(false)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["A".into()],
+        values: vec!["A".into()],
+        var: "選択値".into(),
+    });
+
+    // Right-click outside the menu box (on メニュー背景 whose WIDTH/HEIGHT are 0 and size comes from SaveScreen layout).
+    vm.set_mouse_button(true, true);
+    vm.click_at(50.0, 50.0, true);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "メニュー背景" && ev.prop == Prop::ONRBTNDOWN),
+        "right-click on VFS SaveScreen background must queue ONRBTNDOWN"
+    );
+    vm.dispatch_events();
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.sender.as_deref()),
+        Some("メニュー背景"),
+        "ONRBTNDOWN on modal menu parent must dispatch while State::Menu is active"
     );
 }

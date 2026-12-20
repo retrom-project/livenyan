@@ -66,9 +66,20 @@ fn typed(f: u8, v: Value) -> Value {
     match f {
         Func::DBGETINT | Func::DBDIRECTGETINT => Value::Int(v.as_int()),
         Func::DBGETFLOAT | Func::DBDIRECTGETFLOAT => Value::Float(v.as_f64()),
-        Func::DBGETBOOL | Func::DBDIRECTGETBOOL => Value::Bool(v.truthy()),
+        Func::DBGETBOOL | Func::DBDIRECTGETBOOL => Value::Bool(db_bool(&v)),
         _ => Value::Str(v.as_str()),
     }
+}
+
+fn db_bool(value: &Value) -> bool {
+    if let Value::Str(text) = value {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => return true,
+            "false" | "0" => return false,
+            _ => {}
+        }
+    }
+    value.truthy()
 }
 
 impl Db {
@@ -83,14 +94,22 @@ impl Db {
         (self.active.clone(), a)
     }
 
-    /// Carga TSV: primera línea = nombres de campo.
+    /// Carga TSV: primera línea = especificaciones `nombre tipo [ancho]`.
     pub fn load_tsv(&mut self, table: &str, text: &str) -> usize {
         let t = self.tables.entry(table.to_string()).or_default();
         let mut lines = text.lines().filter(|l| !l.is_empty());
         if t.fields.is_empty()
             && let Some(h) = lines.next()
         {
-            t.fields = h.split('\t').map(|s| s.to_string()).collect();
+            t.fields = h
+                .split('\t')
+                .map(|spec| {
+                    spec.split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect();
         }
         for l in lines {
             let mut row: Vec<Value> = l.split('\t').map(|s| Value::Str(s.to_string())).collect();
@@ -113,9 +132,7 @@ impl Db {
             Func::DBCREATETABLE => {
                 let name = s(a, 0);
                 self.tables.insert(name.clone(), Table::default());
-                if self.active.is_empty() {
-                    self.active = name;
-                }
+                self.active = name;
                 Value::Bool(true)
             }
             Func::DBDELETETABLE => Value::Bool(self.tables.remove(&s(a, 0)).is_some()),

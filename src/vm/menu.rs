@@ -214,7 +214,9 @@ impl Vm {
     }
 
     pub fn prevmenu_item_visible(&self, name: &str, index: usize, item_name: &str) -> bool {
-        self.menu_item_visible(name, index)
+        let is_message_ui = self.scene.message_ui_names().contains(name);
+        !(is_message_ui && self.has_visible_video())
+            && self.menu_item_visible(name, index)
             && self.menu_item_visible_key(name, &MenuItemKey::Name(item_name.to_string()))
     }
 
@@ -242,6 +244,20 @@ impl Vm {
                 .enabled
                 .get(&(name.to_string(), MenuItemKey::Name(item_name.to_string())))
                 .unwrap_or(&true)
+    }
+
+    pub(crate) fn skip_blocked_by_disabled_menu_item(&self) -> bool {
+        self.prevmenus.iter().any(|(menu_name, menu)| {
+            let Some(object) = self.scene.get(menu_name) else {
+                return false;
+            };
+            self.scene.effective_visible(object)
+                && menu.buttons.iter().enumerate().any(|(index, button)| {
+                    (button.name == "スキップ" || button.name.eq_ignore_ascii_case("skip"))
+                        && self.prevmenu_item_visible(menu_name, index, &button.name)
+                        && !self.prevmenu_item_enabled(menu_name, index, &button.name)
+                })
+        })
     }
 
     fn menu_text_width(
@@ -468,6 +484,19 @@ impl Vm {
     /// `PR_IGNOREMOUSE` (manual: マウス透過 / `IM_*`) afecta si el objeto recibe
     /// eventos de ratón — **no** la visibilidad del dibujo. No usarlo para ocultar chrome.
     pub(crate) fn prevmenu_hit(&self, x: f64, y: f64) -> Option<(String, usize)> {
+        self.prevmenu_hit_with_enabled(x, y, true)
+    }
+
+    pub(crate) fn prevmenu_hit_for_click(&self, x: f64, y: f64) -> Option<(String, usize)> {
+        self.prevmenu_hit_with_enabled(x, y, false)
+    }
+
+    fn prevmenu_hit_with_enabled(
+        &self,
+        x: f64,
+        y: f64,
+        enabled_only: bool,
+    ) -> Option<(String, usize)> {
         let mut best: Option<(i64, u64, String, usize)> = None;
         for (n, pm) in &self.prevmenus {
             let Some(o) = self.scene.get(n) else { continue };
@@ -477,7 +506,7 @@ impl Vm {
             let (ox, oy) = self.scene.abs_pos(o);
             for (i, b) in pm.buttons.iter().enumerate() {
                 if !self.prevmenu_item_visible(n, i, &b.name)
-                    || !self.prevmenu_item_enabled(n, i, &b.name)
+                    || (enabled_only && !self.prevmenu_item_enabled(n, i, &b.name))
                 {
                     continue;
                 }

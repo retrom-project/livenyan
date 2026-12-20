@@ -23,7 +23,7 @@ fn plan_has_trailing_click_wait(plan: &[Pending]) -> bool {
             Pending::Notify(event) if system_text_event_name(event) == Some("TEXTCLEAR") => {
                 continue;
             }
-            Pending::Click => return true,
+            Pending::Click | Pending::Pause => return true,
             Pending::Notify(event) if system_text_event_name(event) == Some("PAUSE") => {
                 return true;
             }
@@ -125,7 +125,7 @@ impl Vm {
                     }
                     brk::PAUSE => {
                         flush(&mut plan, &mut cur);
-                        plan.push(Pending::Click);
+                        plan.push(Pending::Pause);
                     }
                     // <PG> con diálogo: clic + 改ページ (script.html). Si ya hubo
                     // `<PS>`/`{PAUSE}` en el mismo TextIns, solo Clear (coalesce).
@@ -204,7 +204,7 @@ impl Vm {
                 .iter()
                 .filter_map(|pending| match pending {
                     Pending::Text { items, .. } => Some(items.as_slice()),
-                    Pending::Clear | Pending::Click | Pending::Notify(_) => None,
+                    Pending::Clear | Pending::Click | Pending::Pause | Pending::Notify(_) => None,
                 })
                 .flatten()
                 .cloned()
@@ -1038,5 +1038,127 @@ mod tests {
             vm.history.front().map(|entry| entry.text.as_slice()),
             Some([TextItem::Char("C".into())].as_slice())
         );
+    }
+
+    #[test]
+    fn page_break_fires_onplayend_and_advances_via_index_or_textclr() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create(
+            "msg",
+            Kind::Message,
+            HashMap::from([(Prop::ONPLAYEND, Value::Str("page_end.lsb".into()))]),
+        );
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return {
+                    kind: crate::lsb::tpword::brk::PAGE,
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return {
+                    kind: crate::lsb::tpword::brk::PAGE,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+
+        vm.run_text("msg", &text, false, false, false);
+        assert_eq!(vm.get_prop("msg", Prop::INDEX), Value::Int(0));
+        assert_eq!(vm.get_prop("msg", Prop::COUNT), Value::Int(2));
+
+        vm.update_plays();
+        assert!(vm.play_of("msg").unwrap().waiting_click);
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        assert!(
+            vm.queue
+                .iter()
+                .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYEND),
+            "page break must fire ONPLAYEND so novel system scripts create メッセージカーソル"
+        );
+        vm.queue.clear();
+
+        // Script advances to page 1 by setting PR_INDEX = 1.
+        assert_eq!(
+            vm.call_engine(
+                Func::SETPROP,
+                &[
+                    Value::Str("msg".into()),
+                    Value::Int(i64::from(Prop::INDEX) - 1),
+                    Value::Int(1),
+                ],
+                &[]
+            ),
+            Some(Value::Bool(true))
+        );
+        assert!(!vm.play_of("msg").unwrap().waiting_click);
+
+        vm.update_plays();
+        assert!(vm.play_of("msg").unwrap().waiting_click);
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("B".into()));
+        assert!(
+            vm.queue
+                .iter()
+                .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYEND)
+        );
+    }
+
+    #[test]
+    fn cp932_hash_escapes_expand_variables_without_corrupting_layer_tags() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.assign("ロゴボイス", Value::Str("voice01.ogg".into()));
+        assert_eq!(
+            vm.expand_system_event_arg("?#131#141#131#083#131#123#131#067#131#088"),
+            "voice01.ogg"
+        );
+        assert_eq!(vm.expand_system_event_arg("#1"), "#1");
+        assert_eq!(vm.expand_system_event_arg("#12"), "#12");
     }
 }

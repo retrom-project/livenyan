@@ -451,20 +451,32 @@ pub fn probe_size(_data: &[u8]) -> Result<(u32, u32), String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub struct Decoder;
+pub struct Decoder {
+    finished: bool,
+}
 
 #[cfg(target_arch = "wasm32")]
 impl Decoder {
     pub fn start(
         _data: &[u8],
-        _size: OutputSize,
+        size: OutputSize,
         _repeat: bool,
     ) -> Result<(Self, u32, u32), String> {
-        Err("external video playback (ffmpeg) is not supported in browser".into())
+        log::warn!("external video playback (ffmpeg) is not supported in browser; skipping movie");
+        let (w, h) = match size {
+            OutputSize::Exact(w, h) | OutputSize::KnownNative(w, h) if w > 0 && h > 0 => (w, h),
+            _ => (1, 1),
+        };
+        Ok((Self { finished: false }, w, h))
     }
 
     pub fn try_recv(&mut self) -> Result<Message, std::sync::mpsc::TryRecvError> {
-        Err(std::sync::mpsc::TryRecvError::Disconnected)
+        if !self.finished {
+            self.finished = true;
+            Ok(Message::Finished(Ok(())))
+        } else {
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        }
     }
 }
 
