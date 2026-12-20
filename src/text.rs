@@ -2,16 +2,28 @@
 
 use crate::lft::{LivePixelFont, PixelFontCatalog};
 use crate::scene::TextItem;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+
+/// Exact byte length of a complete little-endian UTF-16 BMP remap table (`65536 * 2`).
+pub const TEXT_CODEPAGE_BYTES: usize = 65_536 * 2;
 
 struct HostFontState {
     primary: Option<(ab_glyph::FontArc, String)>,
     fallback: Option<(ab_glyph::FontArc, String)>,
 }
 
+#[derive(Default)]
+struct TextRemapState {
+    codepage: Option<Box<[u16; 65_536]>>,
+    /// Exact display-string replacements keyed by `\n`-normalized source string.
+    replacements: HashMap<String, String>,
+}
+
 static HOST_FONTS: OnceLock<Mutex<HostFontState>> = OnceLock::new();
+static TEXT_REMAP: OnceLock<Mutex<TextRemapState>> = OnceLock::new();
 
 fn host_fonts_cell() -> &'static Mutex<HostFontState> {
     HOST_FONTS.get_or_init(|| {
@@ -20,6 +32,342 @@ fn host_fonts_cell() -> &'static Mutex<HostFontState> {
             fallback: None,
         })
     })
+}
+
+fn text_remap_cell() -> &'static Mutex<TextRemapState> {
+    TEXT_REMAP.get_or_init(|| Mutex::new(TextRemapState::default()))
+}
+
+fn host_outline_fallback_pair() -> Option<(ab_glyph::FontArc, Option<ab_glyph::FontArc>)> {
+    let guard = host_fonts_cell().lock().unwrap();
+    if let Some((primary, _)) = guard.primary.as_ref() {
+        Some((primary.clone(), guard.fallback.as_ref().map(|(f, _)| f.clone())))
+    } else {
+        guard.fallback.as_ref().map(|(f, _)| (f.clone(), None))
+    }
+}
+
+/// Clears any active display character codepage and string replacement tables.
+pub fn clear_text_remaps() {
+    let mut guard = text_remap_cell().lock().unwrap();
+    guard.codepage = None;
+    guard.replacements.clear();
+}
+
+/// Installs or clears a 131,072-byte little-endian UTF-16 BMP character remap table.
+/// Entry `0` (or identity) leaves the source codepoint unchanged.
+pub fn set_text_codepage(bytes: Option<&[u8]>) -> Result<(), String> {
+    let parsed = match bytes {
+        None => None,
+        Some(raw) => {
+            if raw.len() != TEXT_CODEPAGE_BYTES {
+                return Err(format!(
+                    "text codepage must be exactly {TEXT_CODEPAGE_BYTES} bytes, got {}",
+                    raw.len()
+                ));
+            }
+            let mut table = vec![0u16; 65_536].into_boxed_slice();
+            for (i, chunk) in raw.chunks_exact(2).enumerate() {
+                let mapped = u16::from_le_bytes([chunk[0], chunk[1]]);
+                if (0xD800..=0xDFFF).contains(&mapped) {
+                    return Err(format!(
+                        "text codepage entry U+{i:04X} maps to surrogate U+{mapped:04X}"
+                    ));
+                }
+                table[i] = mapped;
+            }
+            let boxed: Box<[u16; 65_536]> = table
+                .try_into()
+                .map_err(|_| "text codepage table size mismatch".to_string())?;
+            Some(boxed)
+        }
+    };
+    text_remap_cell().lock().unwrap().codepage = parsed;
+    Ok(())
+}
+
+/// Installs exact display-string replacements (keys and values are `\r\n`-normalized to `\n`).
+pub fn set_text_replacements(map: HashMap<String, String>) {
+    let normalized = map
+        .into_iter()
+        .map(|(k, v)| (normalize_newlines(&k), normalize_newlines(&v)))
+        .collect();
+    text_remap_cell().lock().unwrap().replacements = normalized;
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Parses a flat UTF-8 JSON object `{"source": "replacement", ...}` with zero extra dependencies.
+pub fn parse_text_replacements_json(bytes: &[u8]) -> Result<HashMap<String, String>, String> {
+    let input = std::str::from_utf8(bytes)
+        .map_err(|e| format!("text-replace.json is not valid UTF-8: {e}"))?;
+    let mut p = JsonParser::new(input);
+    let map = p.parse_string_object()?;
+    p.skip_ws();
+    if !p.is_eof() {
+        return Err("unexpected trailing characters in text-replace.json".into());
+    }
+    Ok(map)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Result<u8, String> {
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected EOF in text-replace.json".to_string())?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn parse_string_object(&mut self) -> Result<HashMap<String, String>, String> {
+        self.skip_ws();
+        if self.next_byte()? != b'{' {
+            return Err("text-replace.json must be a JSON object".into());
+        }
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(map);
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.next_byte()? != b':' {
+                return Err("expected ':' in text-replace.json".into());
+            }
+            self.skip_ws();
+            let value = self.parse_string()?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return Err("expected ',' or '}' in text-replace.json".into()),
+            }
+        }
+        Ok(map)
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("truncated \\uXXXX escape in text-replace.json".into());
+        }
+        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+            .map_err(|_| "invalid \\uXXXX escape".to_string())?;
+        let value = u16::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex in \\u{hex}"))?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.next_byte()? != b'"' {
+            return Err("expected JSON string in text-replace.json".into());
+        }
+        let mut out = String::new();
+        while !self.is_eof() {
+            let start = self.pos;
+            while self.pos < self.bytes.len()
+                && self.bytes[self.pos] != b'"'
+                && self.bytes[self.pos] != b'\\'
+            {
+                if self.bytes[self.pos] < 0x20 {
+                    return Err("unescaped control character in JSON string".into());
+                }
+                self.pos += 1;
+            }
+            if self.pos > start {
+                let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid UTF-8 inside JSON string".to_string())?;
+                out.push_str(slice);
+            }
+            match self.next_byte()? {
+                b'"' => return Ok(out),
+                b'\\' => match self.next_byte()? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let first = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&first) {
+                            if self.next_byte()? != b'\\' || self.next_byte()? != b'u' {
+                                return Err("unpaired high surrogate in JSON string".into());
+                            }
+                            let second = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&second) {
+                                return Err("invalid low surrogate in JSON string".into());
+                            }
+                            let cp = 0x10000
+                                + ((u32::from(first - 0xD800) << 10) | u32::from(second - 0xDC00));
+                            let ch = char::from_u32(cp)
+                                .ok_or_else(|| "invalid surrogate codepoint".to_string())?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&first) {
+                            return Err("unpaired low surrogate in JSON string".into());
+                        } else {
+                            let ch = char::from_u32(u32::from(first))
+                                .ok_or_else(|| "invalid unicode escape".to_string())?;
+                            out.push(ch);
+                        }
+                    }
+                    other => return Err(format!("invalid JSON escape \\{}", other as char)),
+                },
+                _ => unreachable!(),
+            }
+        }
+        Err("unterminated JSON string in text-replace.json".into())
+    }
+}
+
+fn remap_char_with_table(c: char, table: &[u16; 65_536]) -> char {
+    let cp = c as u32;
+    if cp <= 0xFFFF {
+        let mapped = table[cp as usize];
+        if mapped != 0
+            && let Some(out) = char::from_u32(u32::from(mapped))
+        {
+            return out;
+        }
+    }
+    c
+}
+
+/// Applies active display-string substitution (`text-replace.json`) or character remap
+/// (`text-codepage.bin`) for rendering/measurement. Replacement hits return their target
+/// UTF-8 text directly without double-remapping through the codepage table.
+pub fn prepare_display_text(text: &str) -> Cow<'_, str> {
+    let guard = text_remap_cell().lock().unwrap();
+    if guard.codepage.is_none() && guard.replacements.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    if !guard.replacements.is_empty() {
+        if let Some(replaced) = guard.replacements.get(text) {
+            return Cow::Owned(replaced.clone());
+        }
+        if text.contains('\r') {
+            let norm = normalize_newlines(text);
+            if let Some(replaced) = guard.replacements.get(&norm) {
+                return Cow::Owned(replaced.clone());
+            }
+        }
+    }
+    if let Some(table) = guard.codepage.as_deref() {
+        let mut out = String::with_capacity(text.len());
+        let mut changed = false;
+        for c in text.chars() {
+            let mapped = remap_char_with_table(c, table);
+            if mapped != c {
+                changed = true;
+            }
+            out.push(mapped);
+        }
+        if changed {
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(text)
+}
+
+fn text_to_items(text: &str) -> Vec<TextItem> {
+    let mut out = Vec::with_capacity(text.chars().count());
+    for c in text.chars() {
+        if c == '\r' {
+            continue;
+        } else if c == '\n' {
+            out.push(TextItem::Newline);
+        } else {
+            out.push(TextItem::Char(c.to_string()));
+        }
+    }
+    out
+}
+
+/// Applies active display-string substitution or character remap to a slice of `TextItem`s.
+pub fn prepare_display_items(items: &[TextItem]) -> Cow<'_, [TextItem]> {
+    let guard = text_remap_cell().lock().unwrap();
+    if guard.codepage.is_none() && guard.replacements.is_empty() {
+        return Cow::Borrowed(items);
+    }
+    if !guard.replacements.is_empty() && !items.iter().any(|i| matches!(i, TextItem::Image { .. })) {
+        let mut joined = String::new();
+        for item in items {
+            match item {
+                TextItem::Newline => joined.push('\n'),
+                TextItem::Char(s) => {
+                    for c in s.chars() {
+                        if c != '\r' {
+                            joined.push(c);
+                        }
+                    }
+                }
+                TextItem::Image { .. } => {}
+            }
+        }
+        if let Some(replaced) = guard.replacements.get(&joined) {
+            return Cow::Owned(text_to_items(replaced));
+        }
+    }
+    if let Some(table) = guard.codepage.as_deref() {
+        let mut changed = false;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                TextItem::Char(s) => {
+                    let mut mapped_str = String::with_capacity(s.len());
+                    for c in s.chars() {
+                        let m = remap_char_with_table(c, table);
+                        if m != c {
+                            changed = true;
+                        }
+                        mapped_str.push(m);
+                    }
+                    out.push(TextItem::Char(mapped_str));
+                }
+                other => out.push(other.clone()),
+            }
+        }
+        if changed {
+            return Cow::Owned(out);
+        }
+    }
+    Cow::Borrowed(items)
 }
 
 /// Registers in-memory outline fonts supplied by a browser/host runtime (no `fc-match` / `std::fs`).
@@ -172,7 +520,12 @@ enum FontBackend {
         primary: ab_glyph::FontArc,
         fallback: Option<ab_glyph::FontArc>,
     },
-    Pixel(Arc<LivePixelFont>),
+    Pixel {
+        font: Arc<LivePixelFont>,
+        /// Optional outline fallback (primary overlay font + bundled CJK fallback) for
+        /// characters absent from Japanese `.lft` bitmap fonts.
+        fallback: Option<(ab_glyph::FontArc, Option<ab_glyph::FontArc>)>,
+    },
 }
 
 pub struct TextRenderer {
@@ -234,9 +587,27 @@ impl TextRenderer {
     }
 
     pub fn load_lft(font: Arc<LivePixelFont>) -> Self {
+        let fallback = host_outline_fallback_pair();
         let face = format!("LivePixelFont:{}", font.name);
         Self {
-            backend: FontBackend::Pixel(font),
+            backend: FontBackend::Pixel { font, fallback },
+            face,
+            outline_size_scale: 1.0,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn load_lft_with_fallback(
+        font: Arc<LivePixelFont>,
+        primary_fallback: ab_glyph::FontArc,
+        secondary_fallback: Option<ab_glyph::FontArc>,
+    ) -> Self {
+        let face = format!("LivePixelFont:{}", font.name);
+        Self {
+            backend: FontBackend::Pixel {
+                font,
+                fallback: Some((primary_fallback, secondary_fallback)),
+            },
             face,
             outline_size_scale: 1.0,
             cache: HashMap::new(),
@@ -248,7 +619,7 @@ impl TextRenderer {
     }
 
     pub fn is_pixel_font(&self) -> bool {
-        matches!(self.backend, FontBackend::Pixel(_))
+        matches!(self.backend, FontBackend::Pixel { .. })
     }
 
     /// Resuelve `FONTNAME`: primero catálogo `.lft`, luego fuentes host (Web) o TTF del sistema.
@@ -316,11 +687,16 @@ impl TextRenderer {
                     * self.outline_size_scale
             }
             // Pixel: `px` = altura de celda pedida; el raster escala desde cell_height nativo.
-            FontBackend::Pixel(_) => height,
+            FontBackend::Pixel { .. } => height,
         }
     }
 
     pub fn measure_text_width(&mut self, text: &str, px: f32) -> f32 {
+        let prepared = prepare_display_text(text);
+        self.measure_text_width_raw(&prepared, px)
+    }
+
+    pub(crate) fn measure_text_width_raw(&mut self, text: &str, px: f32) -> f32 {
         text.chars()
             .map(|character| self.glyph(character, px).advance)
             .sum()
@@ -347,11 +723,12 @@ impl TextRenderer {
         line_space: f32,
         images: &HashMap<String, Arc<crate::gal::Image>>,
     ) -> (f32, f32) {
+        let prepared = prepare_display_items(items);
         let (_, line_h) = self.line_metrics(px);
         let line_step = (line_h + line_space.max(0.0)).max(1.0);
         let w = width.max(1.0);
         let (mut x, mut y) = (0.0f32, 0.0f32);
-        for item in items {
+        for item in prepared.iter() {
             match item {
                 TextItem::Newline => {
                     x = 0.0;
@@ -392,7 +769,7 @@ impl TextRenderer {
                 let line_h = (sf.ascent() - sf.descent() + sf.line_gap()).max(px) * 1.1;
                 (ascent, line_h)
             }
-            FontBackend::Pixel(font) => {
+            FontBackend::Pixel { font, .. } => {
                 let scale = if font.cell_height > 0 {
                     px / f32::from(font.cell_height)
                 } else {
@@ -404,6 +781,60 @@ impl TextRenderer {
         }
     }
 
+    fn rasterize_outline(
+        primary: &ab_glyph::FontArc,
+        fallback: Option<&ab_glyph::FontArc>,
+        c: char,
+        px: f32,
+    ) -> Glyph {
+        use ab_glyph::{Font, ScaleFont};
+        let primary_id = primary.glyph_id(c);
+        let (font, id) = if primary_id.0 != 0 {
+            (primary, primary_id)
+        } else if let Some(fb) = fallback {
+            let fb_id = fb.glyph_id(c);
+            if fb_id.0 != 0 {
+                (fb, fb_id)
+            } else {
+                (primary, primary_id)
+            }
+        } else {
+            (primary, primary_id)
+        };
+        let sf = font.as_scaled(px);
+        let advance = sf.h_advance(id);
+        let g = id.with_scale_and_position(px, ab_glyph::point(0.0, 0.0));
+        match font.outline_glyph(g) {
+            Some(og) => {
+                let b = og.px_bounds();
+                let (w, h) = (b.width().ceil() as usize, b.height().ceil() as usize);
+                let mut cov = vec![0u8; w * h];
+                og.draw(|x, y, v| {
+                    let i = y as usize * w + x as usize;
+                    if i < cov.len() {
+                        cov[i] = (v.clamp(0.0, 1.0) * 255.0) as u8;
+                    }
+                });
+                Glyph {
+                    advance,
+                    ox: b.min.x.floor() as i32,
+                    oy: b.min.y.floor() as i32,
+                    w,
+                    h,
+                    cov,
+                }
+            }
+            None => Glyph {
+                advance,
+                ox: 0,
+                oy: 0,
+                w: 0,
+                h: 0,
+                cov: vec![],
+            },
+        }
+    }
+
     fn glyph(&mut self, c: char, px: f32) -> Glyph {
         let key = (c, (px * 4.0) as u32);
         if let Some(g) = self.cache.get(&key) {
@@ -411,62 +842,33 @@ impl TextRenderer {
         }
         let glyph = match &self.backend {
             FontBackend::Outline { primary, fallback } => {
-                use ab_glyph::{Font, ScaleFont};
-                let primary_id = primary.glyph_id(c);
-                let (font, id) = if primary_id.0 != 0 {
-                    (primary, primary_id)
-                } else if let Some(fb) = fallback {
-                    let fb_id = fb.glyph_id(c);
-                    if fb_id.0 != 0 {
-                        (fb, fb_id)
-                    } else {
-                        (primary, primary_id)
+                Self::rasterize_outline(primary, fallback.as_ref(), c, px)
+            }
+            FontBackend::Pixel { font, fallback } => {
+                if let Some(g) = font.try_raster(c, px) {
+                    Glyph {
+                        advance: g.advance,
+                        ox: g.ox,
+                        oy: g.oy,
+                        w: g.w,
+                        h: g.h,
+                        cov: g.cov,
                     }
+                } else if let Some((primary, secondary)) = fallback {
+                    use ab_glyph::{Font, ScaleFont};
+                    let scaled = primary.as_scaled(1.0);
+                    let outline_px =
+                        em_size_for_cell_height(px, scaled.ascent() - scaled.descent());
+                    Self::rasterize_outline(primary, secondary.as_ref(), c, outline_px)
                 } else {
-                    (primary, primary_id)
-                };
-                let sf = font.as_scaled(px);
-                let advance = sf.h_advance(id);
-                let g = id.with_scale_and_position(px, ab_glyph::point(0.0, 0.0));
-                match font.outline_glyph(g) {
-                    Some(og) => {
-                        let b = og.px_bounds();
-                        let (w, h) = (b.width().ceil() as usize, b.height().ceil() as usize);
-                        let mut cov = vec![0u8; w * h];
-                        og.draw(|x, y, v| {
-                            let i = y as usize * w + x as usize;
-                            if i < cov.len() {
-                                cov[i] = (v.clamp(0.0, 1.0) * 255.0) as u8;
-                            }
-                        });
-                        Glyph {
-                            advance,
-                            ox: b.min.x.floor() as i32,
-                            oy: b.min.y.floor() as i32,
-                            w,
-                            h,
-                            cov,
-                        }
-                    }
-                    None => Glyph {
-                        advance,
+                    Glyph {
+                        advance: 0.0,
                         ox: 0,
                         oy: 0,
                         w: 0,
                         h: 0,
                         cov: vec![],
-                    },
-                }
-            }
-            FontBackend::Pixel(font) => {
-                let g = font.raster(c, px);
-                Glyph {
-                    advance: g.advance,
-                    ox: g.ox,
-                    oy: g.oy,
-                    w: g.w,
-                    h: g.h,
-                    cov: g.cov,
+                    }
                 }
             }
         };
@@ -546,6 +948,39 @@ impl TextRenderer {
 
     #[allow(clippy::too_many_arguments)]
     pub fn render_aligned_with_images_spaced(
+        &mut self,
+        items: &[TextItem],
+        w: u32,
+        h: u32,
+        px: f32,
+        line_space: f32,
+        color: [u8; 4],
+        shadow: bool,
+        shadow_color: [u8; 4],
+        border: bool,
+        border_color: [u8; 4],
+        align: u8,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> Rendered {
+        let prepared = prepare_display_items(items);
+        self.render_aligned_with_images_spaced_raw(
+            &prepared,
+            w,
+            h,
+            px,
+            line_space,
+            color,
+            shadow,
+            shadow_color,
+            border,
+            border_color,
+            align,
+            images,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_aligned_with_images_spaced_raw(
         &mut self,
         items: &[TextItem],
         w: u32,
@@ -908,5 +1343,104 @@ mod tests {
         assert_eq!(inline_image_vertical_offset(4, 20.0, 10.0), 0.0);
         assert_eq!(inline_image_vertical_offset(3, 20.0, 10.0), 5.0);
         assert_eq!(inline_image_vertical_offset(5, 20.0, 10.0), 10.0);
+    }
+
+    #[test]
+    fn text_codepage_and_replacements_remap_without_double_remapping() {
+        use super::{
+            TEXT_CODEPAGE_BYTES, clear_text_remaps, parse_text_replacements_json,
+            prepare_display_items, prepare_display_text, set_text_codepage, set_text_replacements,
+        };
+        let _guard = REMAP_TEST_LOCK.lock().unwrap();
+        clear_text_remaps();
+
+        let mut table = vec![0u8; TEXT_CODEPAGE_BYTES];
+        let mut set_pair = |src: char, dst: char| {
+            let idx = (src as usize) * 2;
+            table[idx..idx + 2].copy_from_slice(&(dst as u16).to_le_bytes());
+        };
+        set_pair('諜', '请');
+        set_pair('輛', '运');
+        set_pair('顱', '应');
+        // Intentionally make a target char also a source char to prove replacements never double-remap.
+        set_pair('检', '誤');
+        set_text_codepage(Some(&table)).unwrap();
+
+        let json = r#"{"チェックする":"\u3000\u3000\u68c0\u67e5\u3000\u3000","A\r\nB":"line1\r\nline2"}"#.as_bytes();
+        let map = parse_text_replacements_json(json).unwrap();
+        set_text_replacements(map);
+
+        // Codepage remap applies to non-replaced strings
+        assert_eq!(
+            prepare_display_text("諜再次輛行顱用程序").as_ref(),
+            "请再次运行应用程序"
+        );
+        // Exact replacement returns clean UTF-8 without double-remapping '检' -> '誤'
+        assert_eq!(
+            prepare_display_text("チェックする").as_ref(),
+            "\u{3000}\u{3000}检查\u{3000}\u{3000}"
+        );
+        // CRLF/LF normalized replacement
+        assert_eq!(prepare_display_text("A\nB").as_ref(), "line1\nline2");
+
+        // Item-level replacement works across TextItem::Char and TextItem::Newline
+        let items = vec![
+            TextItem::Char("A".into()),
+            TextItem::Newline,
+            TextItem::Char("B".into()),
+        ];
+        let prepared = prepare_display_items(&items);
+        let flat: String = prepared
+            .iter()
+            .map(|it| match it {
+                TextItem::Newline => "\n",
+                TextItem::Char(s) => s.as_str(),
+                TextItem::Image { .. } => "",
+            })
+            .collect();
+        assert_eq!(flat, "line1\nline2");
+
+        // Reject invalid codepage sizes & surrogate targets
+        assert!(set_text_codepage(Some(&[0u8; 10])).is_err());
+        let mut bad = vec![0u8; TEXT_CODEPAGE_BYTES];
+        bad[0x41 * 2..0x41 * 2 + 2].copy_from_slice(&0xD800u16.to_le_bytes());
+        assert!(set_text_codepage(Some(&bad)).is_err());
+        assert!(parse_text_replacements_json(br#"["not-object"]"#).is_err());
+
+        clear_text_remaps();
+        assert_eq!(prepare_display_text("諜").as_ref(), "諜");
+    }
+
+    static REMAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pixel_font_falls_back_per_glyph_to_outline_font_when_glyph_is_missing() {
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(outline_path).unwrap();
+        let outline = ab_glyph::FontArc::from(ab_glyph::FontVec::try_from_vec_and_index(bytes, 0).unwrap());
+
+        // Synthetic LFT containing only 'A', missing 'B'
+        let cov = [255u8; 16];
+        let lft_bytes = build_synthetic_lft(b"TestLFT", &[(u16::from(b'A'), 4, &cov)]);
+        let lft = std::sync::Arc::new(crate::lft::LivePixelFont::parse(&lft_bytes).unwrap());
+        assert!(lft.has_glyph('A'));
+        assert!(!lft.has_glyph('B'));
+
+        let mut renderer = TextRenderer::load_lft_with_fallback(lft, outline, None);
+        let g_a = renderer.glyph('A', 16.0);
+        let g_b = renderer.glyph('B', 16.0);
+        assert!(g_a.w > 0 && g_a.advance > 0.0);
+        assert!(g_b.w > 0 && g_b.advance > 0.0, "missing LFT glyph must fall back to outline font");
     }
 }

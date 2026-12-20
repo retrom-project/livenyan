@@ -155,6 +155,24 @@ mod wasm_api {
         Ok(out)
     }
 
+    fn parse_overlay_roots(overlay_roots: JsValue) -> Result<Vec<String>, JsValue> {
+        if overlay_roots.is_null() || overlay_roots.is_undefined() {
+            return Ok(Vec::new());
+        }
+        let arr = js_sys::Array::from(&overlay_roots);
+        let mut out = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let root = arr
+                .get(i)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_OVERLAY_ROOT_INVALID"))?;
+            if !root.is_empty() {
+                out.push(root);
+            }
+        }
+        Ok(out)
+    }
+
     fn update_clock_from_js(now_ms: f64) {
         let date = js_sys::Date::new_0();
         let unix_secs = (date.get_time().max(0.0) / 1000.0) as u64;
@@ -170,12 +188,16 @@ mod wasm_api {
     #[wasm_bindgen]
     impl WebEngine {
         #[wasm_bindgen(constructor)]
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             canvas: OffscreenCanvas,
             files: JsValue,
             restored_saves: JsValue,
             font_bytes: &[u8],
             overlay_font_bytes: Option<Vec<u8>>,
+            overlay_roots: JsValue,
+            text_codepage_bytes: Option<Vec<u8>>,
+            text_replace_bytes: Option<Vec<u8>>,
             text_encoding: &str,
             sample_rate: u32,
         ) -> Result<WebEngine, JsValue> {
@@ -183,6 +205,16 @@ mod wasm_api {
             update_clock_from_js(0.0);
 
             livenyan::util::set_text_encoding(livenyan::util::parse_text_encoding(text_encoding));
+            livenyan::text::clear_text_remaps();
+            if let Some(codepage) = text_codepage_bytes.as_deref() {
+                livenyan::text::set_text_codepage(Some(codepage))
+                    .map_err(|e| JsValue::from_str(&format!("LIVENYAN_TEXT_CODEPAGE_INVALID: {e}")))?;
+            }
+            if let Some(replace_bytes) = text_replace_bytes.as_deref() {
+                let map = livenyan::text::parse_text_replacements_json(replace_bytes)
+                    .map_err(|e| JsValue::from_str(&format!("LIVENYAN_TEXT_REPLACE_INVALID: {e}")))?;
+                livenyan::text::set_text_replacements(map);
+            }
 
             let restored = parse_restored_saves(restored_saves)?;
             livenyan::save::install_virtual_save_store(
@@ -222,7 +254,8 @@ mod wasm_api {
                 TextRenderer::from_font_arc(primary_font, fallback_font, primary_name);
 
             let host_files = parse_file_list(files)?;
-            let data = GameData::open_host(host_files)
+            let parsed_overlay_roots = parse_overlay_roots(overlay_roots)?;
+            let data = GameData::open_host_with_overlays(host_files, &parsed_overlay_roots)
                 .map_err(|e| JsValue::from_str(&format!("LIVENYAN_OPEN_FAILED: {e}")))?;
 
             // Determine game logical dimensions via a preliminary probe or default, then create WebGL2.

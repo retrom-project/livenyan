@@ -203,7 +203,13 @@ impl LivePixelFont {
         self.glyphs.len()
     }
 
-    pub fn raster(&self, ch: char, px: f32) -> RasterGlyph {
+    pub fn has_glyph(&self, ch: char) -> bool {
+        cp932_glyph_key(ch).is_some_and(|key| self.glyphs.contains_key(&key))
+    }
+
+    /// Rasterizes `ch` if present in the bitmap font (or whitespace). Returns `None` when
+    /// the glyph is absent so callers can fall back per-glyph to a CJK outline font.
+    pub fn try_raster(&self, ch: char, px: f32) -> Option<RasterGlyph> {
         let scale = if self.cell_height > 0 && px.is_finite() && px > 0.0 {
             px / f32::from(self.cell_height)
         } else {
@@ -212,38 +218,42 @@ impl LivePixelFont {
         if let Some(key) = cp932_glyph_key(ch)
             && let Some(info) = self.glyphs.get(&key)
         {
-            return self.raster_info(*info, scale);
+            return Some(self.raster_info(*info, scale));
         }
         // Inventado en livenyan: U+0020 ausente (H20) → avance promedio de cabecera.
         if ch == ' ' {
-            return RasterGlyph {
+            return Some(RasterGlyph {
                 advance: f32::from(self.ave_char_width) * scale,
                 ox: 0,
                 oy: 0,
                 w: 0,
                 h: 0,
                 cov: Vec::new(),
-            };
+            });
         }
         // Inventado en livenyan: ideographic space / fullwidth space → celda completa.
         if ch == '\u{3000}' || ch == '\u{00A0}' {
-            return RasterGlyph {
+            return Some(RasterGlyph {
                 advance: f32::from(self.cell_height) * scale,
                 ox: 0,
                 oy: 0,
                 w: 0,
                 h: 0,
                 cov: Vec::new(),
-            };
+            });
         }
-        RasterGlyph {
+        None
+    }
+
+    pub fn raster(&self, ch: char, px: f32) -> RasterGlyph {
+        self.try_raster(ch, px).unwrap_or(RasterGlyph {
             advance: 0.0,
             ox: 0,
             oy: 0,
             w: 0,
             h: 0,
             cov: Vec::new(),
-        }
+        })
     }
 
     fn raster_info(&self, info: GlyphInfo, scale: f32) -> RasterGlyph {

@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::util::cp932;
+use crate::util::decode_cp932_strict;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::util::read_at;
 
@@ -171,7 +171,7 @@ pub fn parse_directory(buf: &[u8]) -> io::Result<(u32, Vec<Entry>)> {
     for _ in 0..count {
         let len = c.u32()? as usize;
         let raw: Vec<u8> = c.take(len)?.iter().map(|b| b ^ (ob.next() as u8)).collect();
-        names.push(cp932(&raw));
+        names.push(decode_cp932_strict(&raw));
     }
     // offset_low y offset_high usan cada uno su propio keystream (igual que pylivemaker).
     let mut ob_lo = Obfuscator::new();
@@ -476,7 +476,12 @@ pub enum Source {
     Dir(PathBuf),
     Host {
         vf: Option<VfArchive>,
-        /// Loose files keyed by normalized backslash lowercase path.
+        overlay_vfs: Vec<VfArchive>,
+        /// Normalized path -> (overlay_vf_index, entry_index).
+        overlay_vf_index: HashMap<String, (usize, usize)>,
+        /// Active overlay loose files (highest priority).
+        overlay_loose: HashMap<String, Arc<dyn ByteSource>>,
+        /// Base loose files outside `.retrom/` (priority below active overlays, above base VF).
         loose: HashMap<String, Arc<dyn ByteSource>>,
         label: String,
     },
@@ -499,8 +504,22 @@ pub fn normalize(name: &str) -> String {
 fn is_retrom_metadata_path(path: &str) -> bool {
     path.replace('\\', "/")
         .split('/')
-        .find(|part| !part.is_empty() && *part != ".")
-        .is_some_and(|first| first.eq_ignore_ascii_case(".retrom"))
+        .any(|part| part.eq_ignore_ascii_case(".retrom"))
+}
+
+fn normalize_host_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn is_overlay_metadata_file(rel_path: &str) -> bool {
+    rel_path
+        .replace('\\', "/")
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("metadata"))
 }
 
 fn is_container_or_system_file(rel_path: &str) -> bool {
@@ -571,13 +590,28 @@ impl GameData {
     /// Opens a LiveMaker game from a host-provided read-only file listing (`.exe`, `.dat`,
     /// split `.ext`/`.dat` + `.001`…, or loose extracted files). Ignores `.retrom/` metadata.
     pub fn open_host(files: Vec<(String, Arc<dyn ByteSource>)>) -> io::Result<Arc<Self>> {
-        let mut clean_files: Vec<(String, Arc<dyn ByteSource>)> = files
+        Self::open_host_with_overlays(files, &[])
+    }
+
+    /// Opens a LiveMaker game from a host-provided read-only file listing with ordered
+    /// `overlay_roots` (priority: active overlay loose > active overlay VF archives >
+    /// base loose > base VF). When `overlay_roots` is empty, `.retrom/` is completely invisible.
+    pub fn open_host_with_overlays(
+        files: Vec<(String, Arc<dyn ByteSource>)>,
+        overlay_roots: &[String],
+    ) -> io::Result<Arc<Self>> {
+        let mut all_files: Vec<(String, Arc<dyn ByteSource>)> = files
             .into_iter()
-            .filter(|(p, _)| !is_retrom_metadata_path(p))
-            .map(|(p, s)| (p.replace('\\', "/").trim_start_matches("./").to_string(), s))
+            .map(|(p, s)| (normalize_host_path(&p), s))
             .filter(|(p, _)| !p.is_empty())
             .collect();
-        clean_files.sort_by(|a, b| a.0.cmp(&b.0));
+        all_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let clean_files: Vec<(String, Arc<dyn ByteSource>)> = all_files
+            .iter()
+            .filter(|(p, _)| !is_retrom_metadata_path(p))
+            .cloned()
+            .collect();
 
         let lookup_by_lower: HashMap<String, Arc<dyn ByteSource>> = clean_files
             .iter()
@@ -658,6 +692,86 @@ impl GameData {
             }
         }
 
+        // Mount active overlay roots (in declared order: earlier root takes precedence).
+        let mut overlay_loose: HashMap<String, Arc<dyn ByteSource>> = HashMap::new();
+        let mut overlay_loose_names: Vec<String> = Vec::new();
+        let mut overlay_vfs: Vec<VfArchive> = Vec::new();
+        let mut overlay_vf_index: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut overlay_vf_names: Vec<String> = Vec::new();
+
+        for raw_root in overlay_roots {
+            let root = normalize_host_path(raw_root);
+            if root.is_empty() {
+                continue;
+            }
+            let full_prefix = if !prefix.is_empty() && !root.starts_with(&prefix) {
+                format!("{prefix}{root}/")
+            } else {
+                format!("{root}/")
+            };
+            let alt_prefix = format!("{root}/");
+            let mut root_files: Vec<(String, String, Arc<dyn ByteSource>)> = Vec::new();
+            for (p, src) in &all_files {
+                let rel = p
+                    .strip_prefix(&full_prefix)
+                    .or_else(|| p.strip_prefix(&alt_prefix));
+                if let Some(rel) = rel
+                    && !rel.is_empty()
+                    && !is_overlay_metadata_file(rel)
+                {
+                    root_files.push((p.clone(), rel.to_string(), src.clone()));
+                }
+            }
+            let root_lookup: HashMap<String, Arc<dyn ByteSource>> = root_files
+                .iter()
+                .map(|(full, _, src)| (full.to_ascii_lowercase(), src.clone()))
+                .collect();
+
+            let mut root_archives: Vec<(u8, String, Arc<dyn ByteSource>)> = root_files
+                .iter()
+                .filter_map(|(full, rel, src)| {
+                    let lower = rel.to_ascii_lowercase();
+                    let base = lower.rsplit('/').next().unwrap_or(&lower);
+                    let prio = if base.ends_with(".ext") {
+                        0
+                    } else if base.ends_with(".dat") {
+                        1
+                    } else {
+                        return None;
+                    };
+                    Some((prio, full.clone(), src.clone()))
+                })
+                .collect();
+            root_archives.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            for (_, full, src) in root_archives {
+                if let Ok(vf) = VfArchive::open_source(PathBuf::from(&full), src, |part| {
+                    root_lookup.get(&part.to_ascii_lowercase()).cloned()
+                }) {
+                    let vf_idx = overlay_vfs.len();
+                    for (entry_idx, e) in vf.entries.iter().enumerate() {
+                        let norm = normalize(&e.name);
+                        if !overlay_vf_index.contains_key(&norm) {
+                            overlay_vf_index.insert(norm, (vf_idx, entry_idx));
+                            overlay_vf_names.push(e.name.clone());
+                        }
+                    }
+                    overlay_vfs.push(vf);
+                }
+            }
+
+            for (_, rel, src) in &root_files {
+                if is_container_or_system_file(rel) {
+                    continue;
+                }
+                let rel_bs = rel.replace('/', "\\");
+                let norm = normalize(&rel_bs);
+                if !overlay_loose.contains_key(&norm) {
+                    overlay_loose.insert(norm, src.clone());
+                    overlay_loose_names.push(rel_bs);
+                }
+            }
+        }
+
         let mut names: Vec<String> = Vec::new();
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut label = String::from("host directory");
@@ -675,8 +789,11 @@ impl GameData {
                 names.push(e.name.clone());
                 index.insert(norm, idx);
             }
-            // Also index loose files not already in the VF (e.g. loose .lsb/.gal/.txt overrides).
-            for rel in loose_names {
+            for rel in loose_names
+                .into_iter()
+                .chain(overlay_vf_names)
+                .chain(overlay_loose_names)
+            {
                 let norm = normalize(&rel);
                 if !index.contains_key(&norm) {
                     let idx = names.len();
@@ -686,11 +803,17 @@ impl GameData {
             }
             Some(vf)
         } else {
-            for rel in loose_names {
+            for rel in loose_names
+                .into_iter()
+                .chain(overlay_vf_names)
+                .chain(overlay_loose_names)
+            {
                 let norm = normalize(&rel);
-                let idx = names.len();
-                names.push(rel);
-                index.insert(norm, idx);
+                if !index.contains_key(&norm) {
+                    let idx = names.len();
+                    names.push(rel);
+                    index.insert(norm, idx);
+                }
             }
             None
         };
@@ -698,6 +821,9 @@ impl GameData {
         Ok(Arc::new(Self {
             source: Source::Host {
                 vf: vf_only,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
                 loose,
                 label,
             },
@@ -816,8 +942,25 @@ impl GameData {
             Source::Dir(root) => {
                 std::fs::read(root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)))
             }
-            Source::Host { vf, loose, .. } => {
-                // Loose files override VF entries (e.g. translation patches or loose .tsv/.gal).
+            Source::Host {
+                vf,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
+                loose,
+                ..
+            } => {
+                // Priority: active overlay loose > active overlay VF > base loose > base VF.
+                if let Some(src) = overlay_loose.get(&norm) {
+                    let len = usize::try_from(src.len()).map_err(|_| bad("host file too large"))?;
+                    let mut buf = vec![0u8; len];
+                    src.read_exact_at(&mut buf, 0)?;
+                    return Ok(buf);
+                }
+                if let Some(&(vf_idx, entry_idx)) = overlay_vf_index.get(&norm) {
+                    let ov = &overlay_vfs[vf_idx];
+                    return ov.read(&ov.entries[entry_idx]);
+                }
                 if let Some(src) = loose.get(&norm) {
                     let len = usize::try_from(src.len()).map_err(|_| bad("host file too large"))?;
                     let mut buf = vec![0u8; len];
@@ -876,7 +1019,38 @@ impl GameData {
                     None
                 }
             }
-            Source::Host { vf, loose, .. } => {
+            Source::Host {
+                vf,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
+                loose,
+                ..
+            } => {
+                if let Some(src) = overlay_loose.get(&norm) {
+                    let want = (src.len() as usize).min(n);
+                    let mut buf = vec![0u8; want];
+                    src.read_exact_at(&mut buf, 0).ok()?;
+                    return Some(buf);
+                }
+                if let Some(&(vf_idx, entry_idx)) = overlay_vf_index.get(&norm) {
+                    let ov = &overlay_vfs[vf_idx];
+                    let e = &ov.entries[entry_idx];
+                    if e.compress != Compress::None {
+                        return None;
+                    }
+                    let mut buf = vec![0u8; (e.size as usize).min(n)];
+                    if ov.split {
+                        return ov.read_raw(e).ok().map(|mut v| {
+                            v.truncate(n);
+                            v
+                        });
+                    }
+                    ov.parts[0]
+                        .read_exact_at(&mut buf, ov.archive_offset + e.offset)
+                        .ok()?;
+                    return Some(buf);
+                }
                 if let Some(src) = loose.get(&norm) {
                     let want = (src.len() as usize).min(n);
                     let mut buf = vec![0u8; want];
@@ -1186,6 +1360,69 @@ mod tests {
         assert_eq!(gd.read("data\\bg.gal").unwrap(), b"patched-gal");
         assert_eq!(gd.read("extra\\table.tsv").unwrap(), b"a\tb\n");
         assert!(gd.find(".retrom\\manifest.json").is_none());
+    }
+
+    #[test]
+    fn host_open_with_overlays_enforces_priority_and_isolates_inactive_retrom() {
+        let base_vf = write_vf_archive(&[
+            ("live.lpb", b"base-lpb"),
+            ("data\\a.tsv", b"base-vf-a"),
+            ("data\\b.tsv", b"base-vf-b"),
+            ("data\\c.tsv", b"base-vf-c"),
+        ])
+        .unwrap();
+        let overlay_vf = write_vf_archive(&[
+            ("data\\b.tsv", b"overlay-vf-b"),
+            ("data\\c.tsv", b"overlay-vf-c"),
+        ])
+        .unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> = vec![
+            ("game.dat".into(), Arc::new(base_vf)),
+            ("data/b.tsv".into(), Arc::new(b"base-loose-b".to_vec())),
+            (
+                ".retrom/patches/chs/patch.dat".into(),
+                Arc::new(overlay_vf),
+            ),
+            (
+                ".retrom/patches/chs/data/c.tsv".into(),
+                Arc::new(b"overlay-loose-c".to_vec()),
+            ),
+            (
+                ".retrom/patches/chs/metadata/text-codepage.bin".into(),
+                Arc::new(b"meta".to_vec()),
+            ),
+            (
+                ".retrom/patches/other/data/a.tsv".into(),
+                Arc::new(b"other-overlay-a".to_vec()),
+            ),
+        ];
+
+        // Empty overlayRoots: zero leak from .retrom/
+        let unpatched = GameData::open_host_with_overlays(files.clone(), &[]).unwrap();
+        assert_eq!(unpatched.read("data\\a.tsv").unwrap(), b"base-vf-a");
+        assert_eq!(unpatched.read("data\\b.tsv").unwrap(), b"base-loose-b");
+        assert_eq!(unpatched.read("data\\c.tsv").unwrap(), b"base-vf-c");
+        assert!(unpatched.find("metadata\\text-codepage.bin").is_none());
+
+        // Active overlayRoot: overlay loose > overlay VF > base loose > base VF; inactive overlay untouched.
+        let patched =
+            GameData::open_host_with_overlays(files, &[".retrom/patches/chs".into()]).unwrap();
+        assert_eq!(patched.read("data\\a.tsv").unwrap(), b"base-vf-a");
+        assert_eq!(patched.read("data\\b.tsv").unwrap(), b"overlay-vf-b");
+        assert_eq!(patched.read("data\\c.tsv").unwrap(), b"overlay-loose-c");
+        assert!(patched.find("metadata\\text-codepage.bin").is_none());
+    }
+
+    #[test]
+    fn vf_directory_names_stay_cp932_even_when_text_encoding_is_gbk() {
+        let prev = crate::util::text_encoding();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Sjis);
+        let jp_name = "データベース\\システム.tsv";
+        let vf_bytes = write_vf_archive(&[(jp_name, b"ok")]).unwrap();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Gbk);
+        let (_, entries) = parse_directory(&vf_bytes).unwrap();
+        crate::util::set_text_encoding(prev);
+        assert_eq!(entries[0].name, jp_name);
     }
 }
 

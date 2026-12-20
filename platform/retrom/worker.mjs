@@ -141,6 +141,9 @@ async function start(message) {
     [...store.files],
     new Uint8Array(message.font),
     message.overlayFont ? new Uint8Array(message.overlayFont) : null,
+    Array.isArray(message.overlayRoots) ? message.overlayRoots : [],
+    message.textCodepage ? new Uint8Array(message.textCodepage) : null,
+    message.textReplace ? new Uint8Array(message.textReplace) : null,
     message.textEncoding ?? "auto",
     message.sampleRate || 48000,
   );

@@ -257,10 +257,11 @@ fn draw_caption_text<B: RenderBackend>(
     (lw, _lh): (u32, u32),
     filter: Filter,
 ) {
-    let text = o.str(Prop::TEXT);
-    if text.is_empty() {
+    let raw_text = o.str(Prop::TEXT);
+    if raw_text.is_empty() {
         return;
     }
+    let text = crate::text::prepare_display_text(&raw_text);
     let family = o.str(Prop::FONTNAME);
     if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
         let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
@@ -288,7 +289,7 @@ fn draw_caption_text<B: RenderBackend>(
         selected.as_deref_mut().map(|renderer| {
             let px = renderer.size_for_cell_height(font_height);
             text.lines()
-                .map(|line| renderer.measure_text_width(line, px))
+                .map(|line| renderer.measure_text_width_raw(line, px))
                 .fold(0.0f32, f32::max)
                 .ceil() as u32
         })
@@ -313,7 +314,7 @@ fn draw_caption_text<B: RenderBackend>(
     );
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
-        text.as_str(),
+        text.as_ref(),
         family.as_str(),
         bounds,
         font_height.to_bits(),
@@ -343,7 +344,7 @@ fn draw_caption_text<B: RenderBackend>(
             .collect();
         if let Some(renderer) = selected {
             let px = renderer.size_for_cell_height(font_height);
-            let rendered = renderer.render_aligned_with_images_spaced(
+            let rendered = renderer.render_aligned_with_images_spaced_raw(
                 &items,
                 bounds.0,
                 bounds.1,

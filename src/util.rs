@@ -40,6 +40,15 @@ pub fn parse_text_encoding(value: &str) -> TextEncoding {
     }
 }
 
+/// Decodifica siempre como CP932 (Shift-JIS), independientemente de `TextEncoding`.
+/// Usar para nombres de entrada de archivos VF originales.
+pub fn decode_cp932_strict(b: &[u8]) -> String {
+    encoding_rs::SHIFT_JIS
+        .decode_without_bom_handling(b)
+        .0
+        .into_owned()
+}
+
 /// Decodifica texto del motor según `TextEncoding` (CP932 / Shift-JIS por defecto).
 pub fn cp932(b: &[u8]) -> String {
     match text_encoding() {
