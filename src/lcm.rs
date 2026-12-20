@@ -1,10 +1,11 @@
-//! Lector y muestreo de pistas de imagen y texto de LiveCinema 108-112.
+//! Lector y muestreo de pistas de imagen y texto de LiveCinema 108-113.
 
 use encoding_rs::SHIFT_JIS;
 
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_CLIPS: usize = 4096;
 const MAX_FRAMES: u32 = 216_000;
+const MAX_FONT_HEIGHT: i32 = 8192;
 
 #[derive(Debug, Clone)]
 pub struct Movie {
@@ -162,13 +163,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn common_header(bytes: &[u8], at: usize, index: usize, version: u32, tracks: &[Track]) -> bool {
+fn common_header(bytes: &[u8], at: usize, index: usize, count: usize, version: u32) -> bool {
     let Some(header) = bytes.get(at..at + 28) else {
         return false;
     };
     let kind = header[0];
-    let is_text = kind == 1;
-    if kind != 0 && !is_text {
+    if !matches!(kind, 0 | 1 | 2 | 4) {
         return false;
     }
     let int_at = |offset: usize| i32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
@@ -177,73 +177,176 @@ fn common_header(bytes: &[u8], at: usize, index: usize, version: u32, tracks: &[
     let start = int_at(13);
     let period = int_at(17);
     if previous < -1
-        || previous >= index as i32
-        || !(1..=MAX_FRAMES as i32).contains(&duration)
-        || !(0..=MAX_FRAMES as i32).contains(&start)
+        || previous >= count as i32
+        || previous == index as i32
+        || !(0..=MAX_FRAMES as i32).contains(&duration)
         || !(0..=MAX_FRAMES as i32).contains(&period)
-        || header[25..28].iter().any(|flag| *flag != 0)
+        || header[25..28].iter().any(|flag| *flag > 1)
     {
         return false;
     }
-    if previous >= 0 {
-        let predecessor = &tracks[previous as usize];
-        if !matches!(
-            (&predecessor.content, if is_text { 1 } else { 0 }),
-            (TrackContent::Image(_), 0) | (TrackContent::Text { .. }, 1)
-        ) {
+    if previous == -1 && start < 0 && duration > 0 {
+        return false;
+    }
+    if start > MAX_FRAMES as i32 {
+        return false;
+    }
+    let mut cursor = at + 28;
+    if version >= 113 {
+        let Some(name_len_bytes) = bytes.get(cursor..cursor + 4) else {
+            return false;
+        };
+        let name_len = i32::from_le_bytes(name_len_bytes.try_into().unwrap());
+        if !(0..=4096).contains(&name_len) {
             return false;
         }
-    }
-    let header_size = match version {
-        108 => 139,
-        109..=111 => 155,
-        112 => 163,
-        _ => {
-            let Some(name_len_bytes) = bytes.get(at + 28..at + 32) else {
-                return false;
-            };
-            let name_len = i32::from_le_bytes(name_len_bytes.try_into().unwrap());
-            if !(0..=4096).contains(&name_len) {
-                return false;
-            }
-            163 + 4 + name_len as usize
+        let Some(after_name) = cursor.checked_add(4 + name_len as usize) else {
+            return false;
+        };
+        if after_name > bytes.len() {
+            return false;
         }
-    };
-    let Some(payload) = at.checked_add(header_size) else {
-        return false;
-    };
-    let Some(length_bytes) = bytes.get(payload..payload + 4) else {
-        return false;
-    };
-    let length = i32::from_le_bytes(length_bytes.try_into().unwrap());
-    if !(0..=4096).contains(&length) {
-        return false;
-    }
-    let content_start = payload + 4;
-    let Some(content_end) = content_start.checked_add(length as usize) else {
-        return false;
-    };
-    let Some(content_bytes) = bytes.get(content_start..content_end) else {
-        return false;
-    };
-    let (content, errors) = SHIFT_JIS.decode_without_bom_handling(content_bytes);
-    if errors || content.contains('\0') {
-        return false;
+        cursor = after_name;
     }
     match kind {
-        0 if content.contains(':') || content.starts_with(['/', '\\']) => return false,
-        1 => {
-            let Some(style) = bytes.get(content_end..content_end + 19) else {
+        0 | 1 => {
+            let transform_size = match version {
+                108 => 111,
+                109..=111 => 127,
+                _ => 135,
+            };
+            let Some(payload) = cursor.checked_add(transform_size) else {
                 return false;
             };
-            let font_height = i32::from_le_bytes(style[5..9].try_into().unwrap());
-            if !(1..=512).contains(&font_height) {
+            let Some(length_bytes) = bytes.get(payload..payload + 4) else {
+                return false;
+            };
+            let length = i32::from_le_bytes(length_bytes.try_into().unwrap());
+            if !(0..=4096).contains(&length) {
                 return false;
             }
+            let content_start = payload + 4;
+            let Some(content_end) = content_start.checked_add(length as usize) else {
+                return false;
+            };
+            let Some(content_bytes) = bytes.get(content_start..content_end) else {
+                return false;
+            };
+            let (content, errors) = SHIFT_JIS.decode_without_bom_handling(content_bytes);
+            if errors || content.contains('\0') {
+                return false;
+            }
+            if kind == 0 {
+                if content.contains(':') || content.starts_with(['/', '\\']) {
+                    return false;
+                }
+            } else {
+                let Some(font_len_bytes) = bytes.get(content_end + 1..content_end + 5) else {
+                    return false;
+                };
+                let font_len = i32::from_le_bytes(font_len_bytes.try_into().unwrap());
+                if !(0..=4096).contains(&font_len) {
+                    return false;
+                }
+                let Some(style_at) = content_end.checked_add(5 + font_len as usize) else {
+                    return false;
+                };
+                let Some(style) = bytes.get(style_at..style_at + 14) else {
+                    return false;
+                };
+                let font_height = i32::from_le_bytes(style[0..4].try_into().unwrap());
+                if !(1..=MAX_FONT_HEIGHT).contains(&font_height) {
+                    return false;
+                }
+            }
+            true
         }
+        2 => {
+            let payload_size = if version < 109 { 100 } else { 116 };
+            let Some(payload) = bytes.get(cursor..cursor + payload_size) else {
+                return false;
+            };
+            if payload[16] > 2 || payload[17] > 2 {
+                return false;
+            }
+            let op_start = i32::from_le_bytes(payload[18..22].try_into().unwrap());
+            let op_end = i32::from_le_bytes(payload[22..26].try_into().unwrap());
+            (0..=255).contains(&op_start) && (0..=255).contains(&op_end)
+        }
+        4 => {
+            let Some(length_bytes) = bytes.get(cursor..cursor + 4) else {
+                return false;
+            };
+            let length = i32::from_le_bytes(length_bytes.try_into().unwrap());
+            if !(0..=4096).contains(&length) {
+                return false;
+            }
+            let content_start = cursor + 4;
+            let Some(content_end) = content_start.checked_add(length as usize) else {
+                return false;
+            };
+            let Some(content_bytes) = bytes.get(content_start..content_end) else {
+                return false;
+            };
+            let (content, errors) = SHIFT_JIS.decode_without_bom_handling(content_bytes);
+            if errors
+                || content.contains('\0')
+                || content.contains(':')
+                || content.starts_with(['/', '\\'])
+            {
+                return false;
+            }
+            let Some(tail) = bytes.get(content_end..content_end + 18) else {
+                return false;
+            };
+            tail[16] <= 2 && tail[17] <= 2
+        }
+        _ => false,
+    }
+}
+
+fn resolve_clip_start(
+    index: usize,
+    raw_previous: &[Option<usize>],
+    authored_starts: &[i32],
+    durations: &[u32],
+    states: &mut [u8],
+    resolved: &mut [u32],
+) -> Result<u32, String> {
+    match states[index] {
+        2 => return Ok(resolved[index]),
+        1 => return Err("invalid LCM predecessor reference".into()),
         _ => {}
     }
-    true
+    states[index] = 1;
+    let start = if let Some(prev) = raw_previous[index] {
+        let prev_start = resolve_clip_start(
+            prev,
+            raw_previous,
+            authored_starts,
+            durations,
+            states,
+            resolved,
+        )?;
+        prev_start
+            .checked_add(durations[prev])
+            .ok_or("LCM timeline overflow")?
+    } else if authored_starts[index] >= 0 {
+        authored_starts[index] as u32
+    } else if durations[index] == 0 {
+        0
+    } else {
+        return Err("negative LCM clip start".into());
+    };
+    let end = start
+        .checked_add(durations[index])
+        .ok_or("LCM timeline overflow")?;
+    if end > MAX_FRAMES {
+        return Err("LCM timeline exceeds frame limit".into());
+    }
+    resolved[index] = start;
+    states[index] = 2;
+    Ok(start)
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
@@ -281,19 +384,18 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
     if !(0..=MAX_CLIPS as i32).contains(&count) {
         return Err("invalid LCM clip count".into());
     }
-    let mut clips: Vec<Track> = Vec::with_capacity(count as usize);
-    let mut duration_frames = 0;
-    for index in 0..count as usize {
+    let count_usize = count as usize;
+    let mut clips: Vec<Track> = Vec::with_capacity(count_usize);
+    let mut raw_previous_list: Vec<Option<usize>> = Vec::with_capacity(count_usize);
+    let mut authored_starts: Vec<i32> = Vec::with_capacity(count_usize);
+    let mut durations: Vec<u32> = Vec::with_capacity(count_usize);
+    for index in 0..count_usize {
         let kind = r.take(1)?[0];
-        let is_text = kind == 1;
-        // Kind 0 = imagen, 1 = texto; el resto (p. ej. 2 legacy / pistas no soportadas)
-        // se salta como opaco para no tumbar el cinema entero.
-        let skip_opaque = kind != 0 && !is_text;
         let previous_raw = r.int()?;
-        if previous_raw < -1 || previous_raw >= index as i32 {
+        if previous_raw < -1 || previous_raw >= count || previous_raw == index as i32 {
             return Err("invalid LCM predecessor reference".into());
         }
-        let previous = (previous_raw >= 0).then_some(previous_raw as usize);
+        let raw_previous = (previous_raw >= 0).then_some(previous_raw as usize);
         let duration = r.int()?;
         let order = r.int()?;
         let authored_start = r.int()?;
@@ -301,45 +403,21 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         let _clip_parameter = r.int()?;
         // Flags de clip: leídos. La semántica no está en el manual que tenemos.
         let flags = [r.flag()?, r.flag()?, r.flag()?];
-        if !(1..=MAX_FRAMES as i32).contains(&duration)
+        if !(0..=MAX_FRAMES as i32).contains(&duration)
             || !(0..=MAX_FRAMES as i32).contains(&period)
         {
             return Err("invalid LCM clip timing".into());
         }
-        let start = if let Some(prev) = previous {
-            clips[prev]
-                .start
-                .checked_add(clips[prev].duration)
-                .ok_or("LCM timeline overflow")?
-        } else if authored_start >= 0 {
-            authored_start as u32
-        } else {
-            return Err("negative LCM clip start".into());
-        };
-        let end = start
-            .checked_add(duration as u32)
-            .ok_or("LCM timeline overflow")?;
-        if end > MAX_FRAMES {
-            return Err("LCM timeline exceeds frame limit".into());
-        }
+        raw_previous_list.push(raw_previous);
+        authored_starts.push(authored_start);
+        durations.push(duration as u32);
 
-        let previous = if previous.is_some_and(|prev| {
-            !matches!(
-                (&clips[prev].content, if is_text { 1 } else { 0 }),
-                (TrackContent::Image(_), 0) | (TrackContent::Text { .. }, 1)
-            )
-        }) {
-            // Predecesor opaco / tipo cruzado: clip suelto, no tumbar el archivo.
-            None
-        } else {
-            previous
-        };
-
-        if skip_opaque {
-            duration_frames = duration_frames.max(end);
+        // Kind 0 = imagen, 1 = texto, 2 = figura/rectángulo, 4 = sonido.
+        // Otros tipos desconocidos se saltan como opacos buscando el siguiente clip.
+        if !matches!(kind, 0 | 1 | 2 | 4) {
             clips.push(Track {
                 previous: None,
-                start,
+                start: 0,
                 duration: duration as u32,
                 order,
                 pivot: [0, 0],
@@ -355,9 +433,9 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
                 flags,
                 content: TrackContent::Opaque,
             });
-            if index + 1 < count as usize {
+            if index + 1 < count_usize {
                 let next = (r.offset..bytes.len())
-                    .find(|at| common_header(bytes, *at, index + 1, version, &clips))
+                    .find(|at| common_header(bytes, *at, index + 1, count_usize, version))
                     .ok_or_else(|| {
                         format!(
                             "could not locate next LCM clip after opaque clip {index} (kind {kind})"
@@ -373,6 +451,78 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         if version >= 113 {
             let _clip_name = r.string()?;
         }
+
+        if kind == 2 {
+            // Clip de figura/rectángulo: posición, opacidad, tamaño, color, borde,
+            // campos de recorte/estilo (34 B) y extra de v109+ (16 B).
+            let position_start = r.point()?;
+            let position_end = r.point()?;
+            let position_curve = [r.curve()?, r.curve()?];
+            let opacity_start = r.int()?;
+            let opacity_end = r.int()?;
+            if !(0..=255).contains(&opacity_start) || !(0..=255).contains(&opacity_end) {
+                return Err(format!(
+                    "invalid LCM opacity in clip {index}: ({opacity_start}, {opacity_end})"
+                ));
+            }
+            let _size_start = r.point()?;
+            let _size_end = r.point()?;
+            let _fill_color = [r.int()?, r.int()?];
+            let _border_width = [r.int()?, r.int()?];
+            let _border_color = [r.int()?, r.int()?];
+            let _figure_tail = r.take(34)?;
+            if version >= 109 {
+                let _extra = [r.int()?, r.int()?, r.int()?, r.int()?];
+            }
+            clips.push(Track {
+                previous: None,
+                start: 0,
+                duration: duration as u32,
+                order,
+                pivot: [0, 0],
+                position_start,
+                position_end,
+                position_curve,
+                scale_x: [1.0, 1.0],
+                scale_y: [1.0, 1.0],
+                scale_curve: [0, 0],
+                opacity_start,
+                opacity_end,
+                period: period as u32,
+                flags,
+                content: TrackContent::Opaque,
+            });
+            continue;
+        }
+
+        if kind == 4 {
+            // Clip de sonido: ruta de audio + volumen inicial/final, paneo inicial/final y curvas.
+            let _media = r.media()?;
+            let _volume = [r.int()?, r.int()?];
+            let _pan = [r.int()?, r.int()?];
+            let _curves = [r.curve()?, r.curve()?];
+            clips.push(Track {
+                previous: None,
+                start: 0,
+                duration: duration as u32,
+                order,
+                pivot: [0, 0],
+                position_start: [0, 0],
+                position_end: [0, 0],
+                position_curve: [0, 0],
+                scale_x: [1.0, 1.0],
+                scale_y: [1.0, 1.0],
+                scale_curve: [0, 0],
+                opacity_start: 255,
+                opacity_end: 255,
+                period: period as u32,
+                flags,
+                content: TrackContent::Opaque,
+            });
+            continue;
+        }
+
+        let is_text = kind == 1;
         let pivot = r.point()?;
         let position_start = r.point()?;
         let position_end = r.point()?;
@@ -408,7 +558,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             let _flag1 = r.take(1)?[0];
             let color = r.int()?;
             let _flag2 = r.take(1)?[0];
-            if !(1..=512).contains(&font_height) {
+            if !(1..=MAX_FONT_HEIGHT).contains(&font_height) {
                 return Err(format!("invalid LCM text font height at clip {index}"));
             }
             TrackContent::Text {
@@ -437,10 +587,9 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             ));
         }
         let _ = (angle, clip_start, clip_end, extra);
-        duration_frames = duration_frames.max(end);
         clips.push(Track {
-            previous,
-            start,
+            previous: None,
+            start: 0,
             duration: duration as u32,
             order,
             pivot,
@@ -460,6 +609,33 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
     if r.offset != bytes.len() {
         return Err("unexpected trailing data in LCM".into());
     }
+
+    let mut states = vec![0u8; count_usize];
+    let mut resolved_starts = vec![0u32; count_usize];
+    let mut duration_frames = 0u32;
+    for index in 0..count_usize {
+        let start = resolve_clip_start(
+            index,
+            &raw_previous_list,
+            &authored_starts,
+            &durations,
+            &mut states,
+            &mut resolved_starts,
+        )?;
+        let end = start + durations[index];
+        duration_frames = duration_frames.max(end);
+    }
+    for index in 0..count_usize {
+        clips[index].start = resolved_starts[index];
+        clips[index].previous = raw_previous_list[index].filter(|&prev| {
+            matches!(
+                (&clips[prev].content, &clips[index].content),
+                (TrackContent::Image(_), TrackContent::Image(_))
+                    | (TrackContent::Text { .. }, TrackContent::Text { .. })
+            )
+        });
+    }
+
     Ok(Movie {
         width: width as u32,
         height: height as u32,
@@ -475,6 +651,7 @@ impl Movie {
     pub fn image_tail_loop(&self) -> Option<(u32, u32)> {
         let clip = self.clips.iter().rev().find(|clip| {
             matches!(clip.content, TrackContent::Image(_))
+                && clip.duration > 0
                 && clip.start.saturating_add(clip.duration) >= self.duration_frames
         })?;
         let len = if clip.period > 0 {
@@ -811,8 +988,140 @@ mod tests {
             push_i32(&mut out, value);
         }
         out.extend_from_slice(&[0; 3]);
-        out.extend_from_slice(&[0; 128]);
+        // Kind 2 payload in v108 is 100 bytes (no v109+ 16-byte extra).
+        out.extend_from_slice(&[0; 100]);
         out
+    }
+
+    fn push_header(out: &mut Vec<u8>, version: u32, size: [i32; 2], count: i32) {
+        out.extend_from_slice(format!("LiveCinema{version}").as_bytes());
+        push_point(out, size);
+        push_i32(out, -1);
+        out.push(0);
+        push_point(out, [0, 0]);
+        push_i32(out, 0);
+        push_i32(out, count);
+    }
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        let raw = crate::util::to_cp932(s);
+        push_i32(out, raw.len() as i32);
+        out.extend_from_slice(&raw);
+    }
+
+    fn push_image_clip(
+        out: &mut Vec<u8>,
+        version: u32,
+        prev: i32,
+        dur: i32,
+        order: i32,
+        start: i32,
+        pos_start: [i32; 2],
+        pos_end: [i32; 2],
+        opacity: [i32; 2],
+        media: &str,
+    ) {
+        out.push(0);
+        for value in [prev, dur, order, start, 1, 0] {
+            push_i32(out, value);
+        }
+        out.extend_from_slice(&[0; 3]);
+        if version >= 113 {
+            push_i32(out, 0);
+        }
+        push_point(out, [0, 0]); // pivot
+        push_point(out, pos_start);
+        push_point(out, pos_end);
+        out.extend_from_slice(&[0, 0]); // position_curve
+        push_real(out, 0.0);
+        if version >= 112 {
+            push_real(out, 0.0);
+        }
+        push_real(out, 1.0);
+        push_real(out, 1.0);
+        out.push(0);
+        push_i32(out, opacity[0]);
+        push_i32(out, opacity[1]);
+        out.push(0);
+        for _ in 0..4 {
+            push_point(out, [0, 0]);
+        }
+        out.extend_from_slice(&[0, 0]);
+        push_real(out, 1.0);
+        push_real(out, 1.0);
+        out.push(0);
+        if version >= 109 {
+            for _ in 0..4 {
+                push_i32(out, 0);
+            }
+        }
+        push_str(out, media);
+    }
+
+    fn push_rect_clip(
+        out: &mut Vec<u8>,
+        version: u32,
+        prev: i32,
+        dur: i32,
+        order: i32,
+        start: i32,
+        size: [i32; 2],
+        opacity: [i32; 2],
+        color: i32,
+    ) {
+        out.push(2);
+        for value in [prev, dur, order, start, 0, 0] {
+            push_i32(out, value);
+        }
+        out.extend_from_slice(&[0; 3]);
+        if version >= 113 {
+            push_i32(out, 0);
+        }
+        push_point(out, [0, 0]); // pos_start
+        push_point(out, [0, 0]); // pos_end
+        out.extend_from_slice(&[0, 0]); // pos_curve
+        push_i32(out, opacity[0]);
+        push_i32(out, opacity[1]);
+        push_point(out, size); // size_start (e.g. 540 = 0x021c -> byte 0x1c = 28)
+        push_point(out, size); // size_end
+        push_i32(out, color);
+        push_i32(out, color);
+        push_i32(out, 0); // border_width_start
+        push_i32(out, 0); // border_width_end
+        push_i32(out, 0); // border_color_start
+        push_i32(out, 0); // border_color_end
+        out.extend_from_slice(&[0; 34]);
+        if version >= 109 {
+            for _ in 0..4 {
+                push_i32(out, 0);
+            }
+        }
+    }
+
+    fn push_sound_clip(
+        out: &mut Vec<u8>,
+        version: u32,
+        dur: i32,
+        order: i32,
+        start: i32,
+        media: &str,
+        vol: [i32; 2],
+        curves: [u8; 2],
+    ) {
+        out.push(4);
+        for value in [-1, dur, order, start, dur, 0] {
+            push_i32(out, value);
+        }
+        out.extend_from_slice(&[0; 3]);
+        if version >= 113 {
+            push_i32(out, 0);
+        }
+        push_str(out, media);
+        push_i32(out, vol[0]);
+        push_i32(out, vol[1]);
+        push_i32(out, 0);
+        push_i32(out, 0);
+        out.extend_from_slice(&curves);
     }
 
     #[test]
@@ -1018,5 +1327,169 @@ mod tests {
                 .unwrap_err()
                 .contains("unsupported LCM version")
         );
+    }
+
+    #[test]
+    fn parses_consecutive_kind2_rects_between_images_without_curve_desync() {
+        // Mirrors 呪殺編右クリック.lcm: Image -> chained Rect -> Rect -> Image (960x540, 540=0x021c).
+        let mut out = Vec::new();
+        push_header(&mut out, 112, [960, 540], 4);
+        push_image_clip(&mut out, 112, -1, 289, 2, 10, [0, 0], [0, 0], [0, 0], "blur.gal");
+        push_rect_clip(&mut out, 112, -1, 10, 1, 0, [960, 540], [1, 0], 0x80);
+        push_rect_clip(&mut out, 112, 1, 10, 1, 0, [960, 540], [0, 1], 0x80);
+        push_image_clip(&mut out, 112, -1, 280, 3, 20, [0, 0], [0, 0], [1, 0], "wall.gal");
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.clips.len(), 4);
+        assert_eq!(movie.duration_frames, 300);
+        assert_eq!(movie.clips[2].start, 10);
+        assert!(matches!(movie.clips[1].content, TrackContent::Opaque));
+        assert!(matches!(movie.clips[2].content, TrackContent::Opaque));
+        let mid = movie.sprites_at(500.0);
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].media, "blur.gal");
+        assert_eq!(mid[1].media, "wall.gal");
+    }
+
+    #[test]
+    fn parses_trailing_kind2_rects_without_trailing_data_error() {
+        // Mirrors セーブ背景.lcm: chained Images followed by two trailing Kind 2 Rect clips.
+        let mut out = Vec::new();
+        push_header(&mut out, 112, [960, 540], 4);
+        push_image_clip(&mut out, 112, -1, 180, 1, 0, [0, 0], [-480, 0], [0, 0], "bg.gal");
+        push_image_clip(&mut out, 112, 0, 180, 1, 0, [-480, 0], [-960, 0], [0, 0], "bg.gal");
+        push_rect_clip(&mut out, 112, -1, 20, 2, 0, [960, 540], [0, 1], 0);
+        push_rect_clip(&mut out, 112, -1, 20, 2, 340, [960, 540], [1, 0], 0);
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.clips.len(), 4);
+        assert_eq!(movie.duration_frames, 360);
+        assert_eq!(movie.clips[1].start, 180);
+        assert_eq!(movie.clips[1].previous, Some(0));
+        let end_sprites = movie.sprites_at(359.0 * 1000.0 / 60.0);
+        assert_eq!(end_sprites.len(), 1);
+        assert_eq!(end_sprites[0].media, "bg.gal");
+        assert_eq!(end_sprites[0].x, -960.0);
+    }
+
+    #[test]
+    fn parses_interleaved_v113_kind4_sound_and_image_clips() {
+        // Mirrors 時計.lcm and 残酷.lcm: v113 Image and consecutive Sound (kind 4) clips.
+        let mut out = Vec::new();
+        push_header(&mut out, 113, [960, 540], 5);
+        push_image_clip(&mut out, 113, -1, 60, 1, 0, [0, 0], [0, 0], [0, 0], "clock.gal");
+        push_sound_clip(&mut out, 113, 60, 5, 0, "se\\tick1.ogg", [0, 250], [0, 0]);
+        push_sound_clip(&mut out, 113, 60, 6, 60, "se\\tick2.ogg", [250, 500], [1, 0]);
+        push_image_clip(&mut out, 113, -1, 30, 2, 60, [10, 20], [10, 20], [0, 1], "hand.gal");
+        push_sound_clip(&mut out, 113, 33, 7, 60, "se\\chime.ogg", [900, 900], [0, 0]);
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.clips.len(), 5);
+        assert_eq!(movie.duration_frames, 120);
+        assert!(matches!(movie.clips[1].content, TrackContent::Opaque));
+        assert!(matches!(movie.clips[2].content, TrackContent::Opaque));
+        let at_60 = movie.sprites_at(60.0 * 1000.0 / 60.0);
+        assert_eq!(at_60.len(), 1);
+        assert_eq!(at_60[0].media, "hand.gal");
+        assert_eq!((at_60[0].x, at_60[0].y, at_60[0].alpha), (10.0, 20.0, 255));
+    }
+
+    #[test]
+    fn resolves_forward_predecessor_references_and_rejects_cycles() {
+        // Mirrors バースデイエンド.lcm: clip[0] references clip[1] ahead in the table.
+        let mut out = Vec::new();
+        push_header(&mut out, 112, [320, 240], 2);
+        push_image_clip(&mut out, 112, 1, 20, 1, 0, [50, 0], [100, 0], [0, 0], "b.gal");
+        push_image_clip(&mut out, 112, -1, 30, 1, 10, [0, 0], [50, 0], [0, 0], "a.gal");
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.clips[1].start, 10);
+        assert_eq!(movie.clips[0].start, 40);
+        assert_eq!(movie.clips[0].previous, Some(1));
+        assert_eq!(movie.duration_frames, 60);
+        assert_eq!(movie.sprites_at(10.0 * 1000.0 / 60.0)[0].media, "a.gal");
+        assert_eq!(movie.sprites_at(40.0 * 1000.0 / 60.0)[0].media, "b.gal");
+        assert_eq!(movie.sprites_at(40.0 * 1000.0 / 60.0)[0].x, 50.0);
+
+        // Cyclic predecessors must still be rejected.
+        let mut cyclic = Vec::new();
+        push_header(&mut cyclic, 112, [320, 240], 2);
+        push_image_clip(&mut cyclic, 112, 1, 10, 1, 0, [0, 0], [0, 0], [0, 0], "a.gal");
+        push_image_clip(&mut cyclic, 112, 0, 10, 1, 0, [0, 0], [0, 0], [0, 0], "b.gal");
+        assert!(
+            parse(&cyclic)
+                .unwrap_err()
+                .contains("invalid LCM predecessor reference")
+        );
+    }
+
+    #[test]
+    fn accepts_zero_duration_clips_and_large_text_font_height() {
+        // Mirrors 始動舌.lcm (chained dur=0) and サクラ.lcm (unscheduled dur=0, start=-1).
+        let mut out = Vec::new();
+        push_header(&mut out, 112, [320, 240], 4);
+        push_image_clip(&mut out, 112, -1, 10, 1, 0, [0, 0], [0, 0], [0, 0], "f0.gal");
+        push_image_clip(&mut out, 112, 0, 0, 1, 5, [0, 0], [0, 0], [0, 0], "f1.gal");
+        push_image_clip(&mut out, 112, 1, 10, 1, 0, [0, 0], [0, 0], [0, 0], "f2.gal");
+        push_image_clip(&mut out, 112, -1, 0, 2, -1, [0, 0], [0, 0], [0, 0], "unused.gal");
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.duration_frames, 20);
+        assert_eq!(movie.clips[1].start, 10);
+        assert_eq!(movie.clips[2].start, 10);
+        assert_eq!(movie.clips[3].start, 0);
+        assert_eq!(movie.sprites_at(0.0).len(), 1);
+        assert_eq!(movie.sprites_at(0.0)[0].media, "f0.gal");
+        assert_eq!(movie.sprites_at(10.0 * 1000.0 / 60.0)[0].media, "f2.gal");
+
+        // Negative start with positive duration is still rejected.
+        let mut bad_start = Vec::new();
+        push_header(&mut bad_start, 112, [320, 240], 1);
+        push_image_clip(&mut bad_start, 112, -1, 10, 1, -1, [0, 0], [0, 0], [0, 0], "bad.gal");
+        assert!(
+            parse(&bad_start)
+                .unwrap_err()
+                .contains("negative LCM clip start")
+        );
+
+        // Large text font height (600px, as in 裏ルート決定.lcm) is accepted.
+        let mut big_text = text_movie_version(113);
+        let text_pos = big_text
+            .windows(b"scene A".len())
+            .position(|w| w == b"scene A")
+            .expect("scene A");
+        // After "scene A" (7 bytes): flag0(1) + font_name_len(4) = +5 -> font_height(4).
+        let fh_off = text_pos + b"scene A".len() + 5;
+        assert_eq!(&big_text[fh_off..fh_off + 4], &24i32.to_le_bytes());
+        big_text[fh_off..fh_off + 4].copy_from_slice(&600i32.to_le_bytes());
+        let parsed_text = parse(&big_text).unwrap();
+        assert_eq!(parsed_text.texts_at(0.0)[0].font_height, 600);
+
+        // Out-of-range font heights are still rejected.
+        big_text[fh_off..fh_off + 4].copy_from_slice(&(MAX_FONT_HEIGHT + 1).to_le_bytes());
+        assert!(
+            parse(&big_text)
+                .unwrap_err()
+                .contains("invalid LCM text font height")
+        );
+    }
+
+    #[test]
+    fn skips_unknown_opaque_clip_kind_followed_by_image() {
+        let mut out = Vec::new();
+        push_header(&mut out, 112, [320, 240], 2);
+        // Unknown kind 5 with arbitrary payload followed by a valid kind 0 clip.
+        out.push(5);
+        for value in [-1, 10, 1, 0, 0, 0] {
+            push_i32(&mut out, value);
+        }
+        out.extend_from_slice(&[0; 3]);
+        out.extend_from_slice(&[0xAA; 24]);
+        push_image_clip(&mut out, 112, -1, 15, 2, 10, [5, 6], [5, 6], [0, 0], "after.gal");
+
+        let movie = parse(&out).unwrap();
+        assert_eq!(movie.clips.len(), 2);
+        assert!(matches!(movie.clips[0].content, TrackContent::Opaque));
+        assert_eq!(movie.sprites_at(10.0 * 1000.0 / 60.0)[0].media, "after.gal");
     }
 }
