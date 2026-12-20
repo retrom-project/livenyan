@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/livenyan-web"]
+
 [package]
 name = "livenyan"
 description = "Reimplementación nativa (Rust + SDL3) del reproductor de LiveMaker"

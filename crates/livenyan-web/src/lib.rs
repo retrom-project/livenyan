@@ -1,0 +1,311 @@
+//! Browser/Wasm bindings for the `livenyan` LiveMaker engine (`livenyan-host-v1`).
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod webgl;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_api {
+    use super::webgl::WebGl2Backend;
+    use livenyan::archive::{ByteSource, GameData};
+    use livenyan::render::{InputEvent, WebSession};
+    use livenyan::text::TextRenderer;
+    use std::io;
+    use std::sync::{Arc, Once};
+    use wasm_bindgen::prelude::*;
+    use web_sys::OffscreenCanvas;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(catch, js_name = livenyanReadAt)]
+        fn js_read_at(id: u32, offset: f64, out: &mut [u8]) -> Result<u32, JsValue>;
+
+        #[wasm_bindgen(js_name = livenyanSaveUserFile)]
+        fn js_save_user_file(path: &str, bytes: &[u8]);
+
+        #[wasm_bindgen(js_namespace = console, js_name = warn)]
+        fn console_warn(message: &str);
+
+        #[wasm_bindgen(js_namespace = console, js_name = error)]
+        fn console_error(message: &str);
+    }
+
+    struct ConsoleLogger;
+
+    impl log::Log for ConsoleLogger {
+        fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if !self.enabled(record.metadata()) {
+                return;
+            }
+            let msg = format!("livenyan [{}]: {}", record.level(), record.args());
+            match record.level() {
+                log::Level::Error => console_error(&msg),
+                _ => console_warn(&msg),
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER: ConsoleLogger = ConsoleLogger;
+    static INIT: Once = Once::new();
+
+    fn init_runtime_hooks() {
+        INIT.call_once(|| {
+            std::panic::set_hook(Box::new(|info| {
+                console_error(&format!("livenyan panic: {info}"));
+            }));
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(log::LevelFilter::Warn);
+        });
+    }
+
+    fn js_error(error: JsValue) -> io::Error {
+        let msg = error
+            .as_string()
+            .or_else(|| js_sys::Error::from(error).message().as_string())
+            .unwrap_or_else(|| "JavaScript host read error".into());
+        io::Error::other(msg)
+    }
+
+    struct JsByteSource {
+        id: u32,
+        len: u64,
+    }
+
+    impl ByteSource for JsByteSource {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+            if buf.is_empty() {
+                return Ok(());
+            }
+            let end = offset
+                .checked_add(buf.len() as u64)
+                .ok_or(io::ErrorKind::UnexpectedEof)?;
+            if end > self.len {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let mut done = 0usize;
+            while done < buf.len() {
+                let n = js_read_at(self.id, (offset + done as u64) as f64, &mut buf[done..])
+                    .map_err(js_error)? as usize;
+                if n == 0 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                done += n;
+            }
+            Ok(())
+        }
+    }
+
+    fn parse_file_list(files: JsValue) -> Result<Vec<(String, Arc<dyn ByteSource>)>, JsValue> {
+        let arr = js_sys::Array::from(&files);
+        let mut out: Vec<(String, Arc<dyn ByteSource>)> = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let pair = js_sys::Array::from(&arr.get(i));
+            let path = pair
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_FILE_LIST_INVALID"))?;
+            let size = pair
+                .get(1)
+                .as_f64()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_FILE_SIZE_INVALID"))?;
+            if !size.is_finite() || size < 0.0 {
+                return Err(JsValue::from_str("LIVENYAN_FILE_SIZE_INVALID"));
+            }
+            out.push((
+                path,
+                Arc::new(JsByteSource {
+                    id: i,
+                    len: size as u64,
+                }),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn parse_restored_saves(saves: JsValue) -> Result<Vec<(String, Vec<u8>)>, JsValue> {
+        if saves.is_null() || saves.is_undefined() {
+            return Ok(Vec::new());
+        }
+        let arr = js_sys::Array::from(&saves);
+        let mut out = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let pair = js_sys::Array::from(&arr.get(i));
+            let path = pair
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_SAVE_RESTORE_INVALID"))?;
+            let bytes = js_sys::Uint8Array::new(&pair.get(1)).to_vec();
+            out.push((path, bytes));
+        }
+        Ok(out)
+    }
+
+    fn update_clock_from_js(now_ms: f64) {
+        let date = js_sys::Date::new_0();
+        let unix_secs = (date.get_time().max(0.0) / 1000.0) as u64;
+        let tz_offset_min = -(date.get_timezone_offset() as i32);
+        livenyan::clock::set_host_clock(now_ms, unix_secs, tz_offset_min);
+    }
+
+    #[wasm_bindgen]
+    pub struct WebEngine {
+        session: WebSession<WebGl2Backend>,
+    }
+
+    #[wasm_bindgen]
+    impl WebEngine {
+        #[wasm_bindgen(constructor)]
+        pub fn new(
+            canvas: OffscreenCanvas,
+            files: JsValue,
+            restored_saves: JsValue,
+            font_bytes: &[u8],
+            overlay_font_bytes: Option<Vec<u8>>,
+            text_encoding: &str,
+            sample_rate: u32,
+        ) -> Result<WebEngine, JsValue> {
+            init_runtime_hooks();
+            update_clock_from_js(0.0);
+
+            livenyan::util::set_text_encoding(livenyan::util::parse_text_encoding(text_encoding));
+
+            let restored = parse_restored_saves(restored_saves)?;
+            livenyan::save::install_virtual_save_store(
+                restored,
+                Some(Box::new(|path, bytes| {
+                    js_save_user_file(path, bytes);
+                })),
+            );
+
+            let bundled_font = ab_glyph::FontVec::try_from_vec(font_bytes.to_vec())
+                .map(ab_glyph::FontArc::from)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_FONT_INVALID: {e}")))?;
+
+            let (primary_font, fallback_font, primary_name) = match overlay_font_bytes {
+                Some(bytes) if !bytes.is_empty() => {
+                    let overlay = ab_glyph::FontVec::try_from_vec(bytes)
+                        .map(ab_glyph::FontArc::from)
+                        .map_err(|e| {
+                            JsValue::from_str(&format!("LIVENYAN_OVERLAY_FONT_INVALID: {e}"))
+                        })?;
+                    (
+                        overlay,
+                        Some(bundled_font.clone()),
+                        "overlay-font".to_string(),
+                    )
+                }
+                _ => (bundled_font.clone(), None, "bundled-cjk".to_string()),
+            };
+
+            livenyan::text::set_host_fonts(
+                Some((primary_font.clone(), primary_name.clone())),
+                fallback_font
+                    .as_ref()
+                    .map(|f| (f.clone(), "bundled-cjk".to_string())),
+            );
+            let default_renderer =
+                TextRenderer::from_font_arc(primary_font, fallback_font, primary_name);
+
+            let host_files = parse_file_list(files)?;
+            let data = GameData::open_host(host_files)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_OPEN_FAILED: {e}")))?;
+
+            // Determine game logical dimensions via a preliminary probe or default, then create WebGL2.
+            let backend = WebGl2Backend::new(&canvas, 800, 600)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_WEBGL_FAILED: {e}")))?;
+
+            let mut session = WebSession::new(
+                data,
+                "game",
+                backend,
+                Some(default_renderer),
+                sample_rate,
+            )
+            .map_err(|e| JsValue::from_str(&format!("LIVENYAN_INIT_FAILED: {e}")))?;
+
+            let (lw, lh) = session.logical_size();
+            canvas.set_width(lw);
+            canvas.set_height(lh);
+            session.backend_mut().resize(lw, lh);
+
+            Ok(Self { session })
+        }
+
+        pub fn width(&self) -> u32 {
+            self.session.logical_size().0
+        }
+
+        pub fn height(&self) -> u32 {
+            self.session.logical_size().1
+        }
+
+        pub fn frames(&self) -> u32 {
+            self.session.frames().min(u64::from(u32::MAX)) as u32
+        }
+
+        pub fn exited(&self) -> bool {
+            self.session.is_exited()
+        }
+
+        pub fn step(&mut self, now_ms: f64) -> bool {
+            update_clock_from_js(now_ms);
+            self.session.step(now_ms).is_some()
+        }
+
+        pub fn input(
+            &mut self,
+            kind: u32,
+            x: f32,
+            y: f32,
+            code: u32,
+            extra: f32,
+            text: Option<String>,
+        ) {
+            let ev = match kind {
+                1 => InputEvent::MouseMove { x, y },
+                2 => InputEvent::MouseDown {
+                    x,
+                    y,
+                    right: code == 2,
+                },
+                3 => InputEvent::MouseUp { right: code == 2 },
+                4 => InputEvent::KeyDown {
+                    vk: code,
+                    repeat: extra != 0.0,
+                    text,
+                },
+                5 => InputEvent::KeyUp { vk: code },
+                6 => InputEvent::Wheel {
+                    x,
+                    y,
+                    delta_y: extra,
+                },
+                7 => InputEvent::ReleaseAll,
+                _ => return,
+            };
+            self.session.handle_input(ev);
+        }
+
+        pub fn pause(&mut self, paused: bool, now_ms: f64) {
+            self.session.set_paused(paused, now_ms);
+        }
+
+        #[wasm_bindgen(js_name = renderAudio)]
+        pub fn render_audio(&mut self, out: &mut [f32]) {
+            self.session.render_audio(out);
+        }
+
+        pub fn dispose(&mut self) {
+            self.session.dispose();
+        }
+    }
+}
