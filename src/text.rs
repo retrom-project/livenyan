@@ -698,6 +698,7 @@ impl TextRenderer {
 
     pub(crate) fn measure_text_width_raw(&mut self, text: &str, px: f32) -> f32 {
         text.chars()
+            .filter(|&c| c != '\r' && c != '\n')
             .map(|character| self.glyph(character, px).advance)
             .sum()
     }
@@ -736,6 +737,14 @@ impl TextRenderer {
                 }
                 TextItem::Char(text) => {
                     for character in text.chars() {
+                        if character == '\r' {
+                            continue;
+                        }
+                        if character == '\n' {
+                            x = 0.0;
+                            y += line_step;
+                            continue;
+                        }
                         let advance = self.glyph(character, px).advance;
                         if x + advance > w && x > 0.0 {
                             x = 0.0;
@@ -1005,6 +1014,13 @@ impl TextRenderer {
                 TextItem::Newline => line_widths.push(0.0),
                 TextItem::Char(text) => {
                     for c in text.chars() {
+                        if c == '\r' {
+                            continue;
+                        }
+                        if c == '\n' {
+                            line_widths.push(0.0);
+                            continue;
+                        }
                         let advance = self.glyph(c, px).advance;
                         let line = line_widths.last_mut().unwrap();
                         if *line + advance > w as f32 && *line > 0.0 {
@@ -1074,6 +1090,15 @@ impl TextRenderer {
                 }
                 TextItem::Char(s) => {
                     for c in s.chars() {
+                        if c == '\r' {
+                            continue;
+                        }
+                        if c == '\n' {
+                            line += 1;
+                            x = line_offset(line);
+                            y += line_step;
+                            continue;
+                        }
                         let g = self.glyph(c, px);
                         if x + g.advance > w as f32 && x > 0.0 {
                             line += 1;
@@ -1442,5 +1467,36 @@ mod tests {
         let g_b = renderer.glyph('B', 16.0);
         assert!(g_a.w > 0 && g_a.advance > 0.0);
         assert!(g_b.w > 0 && g_b.advance > 0.0, "missing LFT glyph must fall back to outline font");
+    }
+
+    #[test]
+    fn embedded_newlines_in_char_items_break_lines_without_tofu() {
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(outline_path).unwrap();
+        let outline =
+            ab_glyph::FontArc::from(ab_glyph::FontVec::try_from_vec_and_index(bytes, 0).unwrap());
+        let mut renderer = TextRenderer::from_font_arc(outline, None, "Test".into());
+        let embedded = vec![TextItem::Char("A\r\nB".into())];
+        let explicit = vec![
+            TextItem::Char("A".into()),
+            TextItem::Newline,
+            TextItem::Char("B".into()),
+        ];
+        let pen_emb = renderer.pen_after(&embedded, 200.0, 20.0, &HashMap::new());
+        let pen_exp = renderer.pen_after(&explicit, 200.0, 20.0, &HashMap::new());
+        assert_eq!(pen_emb, pen_exp);
+        let img_emb = renderer.render(&embedded, 200, 80, 20.0, [255, 255, 255, 255], false);
+        let img_exp = renderer.render(&explicit, 200, 80, 20.0, [255, 255, 255, 255], false);
+        assert_eq!(img_emb.rgba, img_exp.rgba);
     }
 }

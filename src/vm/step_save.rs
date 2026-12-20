@@ -77,16 +77,22 @@ impl Vm {
         let caption = self.eval(c.expr("Caption")).as_str();
         let detail = format!("slot={slot} page={page:?} label={label} caption={caption:?}");
         let vm_state = Some(self.encode_snapshot());
-        if let Err(e) = crate::save::save_game_with_state(
+        let status = self.status_globals();
+        let status_opt = (!status.is_empty()).then_some(&status);
+        if let Err(e) = crate::save::save_game_with_state_and_status(
             &self.save_dir,
             slot,
             page,
             label,
             &caption,
             &self.globals,
+            status_opt,
             vm_state,
         ) {
             log::error!("GameSave error: {e}");
+        } else {
+            self.status_dirty = false;
+            self.last_status_flush_ms = self.now;
         }
         detail
     }

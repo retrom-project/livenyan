@@ -339,6 +339,8 @@ pub struct Vm {
     /// (conservar solo ステータス = scope 3). **fuente primaria** scopes 0|3
     /// persistentes en livenyan; 3 = status en `sequence.html`「リセット」.
     global_scopes: HashMap<String, u32>,
+    status_dirty: bool,
+    last_status_flush_ms: f64,
     pub scene: Scene,
     pub state: State,
     /// Menús `Menu` abiertos. El último es el que recibe el clic. Sobrevive a un
@@ -727,10 +729,22 @@ impl Vm {
             Prop::ONLBTNDOWN,
             Prop::ONRBTNUP,
             Prop::ONRBTNDOWN,
+            Prop::ONMOUSEIN,
+            Prop::ONMOUSEOUT,
+            Prop::ONMOUSEMOVE,
+            Prop::ONWHEELDOWN,
+            Prop::ONWHEELUP,
+            Prop::ONMAPIN,
+            Prop::ONMAPOUT,
+            Prop::ONIDLE,
             Prop::ONNOTIFY,
             Prop::ONSELECT,
             Prop::ONKEYDOWN,
             Prop::ONKEYUP,
+            Prop::ONKEYREPEAT,
+            Prop::ONHOLD,
+            Prop::ONRELEASE,
+            Prop::ONLINK,
         ];
         self.scene.live().any(|o| {
             self.scene.effective_visible(o)
@@ -774,6 +788,8 @@ impl Vm {
             frames: vec![],
             globals: HashMap::new(),
             global_scopes: HashMap::new(),
+            status_dirty: false,
+            last_status_flush_ms: f64::NEG_INFINITY,
             scene: Scene::default(),
             state: State::Running,
             modal_menus: Vec::new(),
@@ -859,6 +875,9 @@ impl Vm {
                 vm.global_scopes.insert(k.clone(), 3);
                 vm.globals.insert(k, v);
             }
+        }
+        if crate::save::has_virtual_save_store() {
+            vm.load_persisted_status();
         }
         vm.prefetch_from(&script, 0);
         vm.frames.push(Frame {
@@ -999,7 +1018,42 @@ impl Vm {
             *slot = v;
             return;
         }
+        if self.global_scopes.get(name) == Some(&3)
+            && self.globals.get(name) != Some(&v)
+        {
+            self.status_dirty = true;
+        }
         self.globals.insert(name.to_string(), v);
+    }
+
+    pub fn load_persisted_status(&mut self) {
+        if let Ok(restored) = crate::save::load_status(&self.save_dir) {
+            for (k, v) in restored {
+                self.global_scopes.insert(k.clone(), 3);
+                self.globals.insert(k, v);
+            }
+        }
+        self.status_dirty = false;
+    }
+
+    pub fn flush_status(&mut self) {
+        if !self.status_dirty {
+            return;
+        }
+        let status = self.status_globals();
+        if !status.is_empty() {
+            let _ = crate::save::save_status(&self.save_dir, &status);
+        }
+        self.status_dirty = false;
+        self.last_status_flush_ms = self.now;
+    }
+
+    pub(crate) fn status_globals(&self) -> HashMap<String, Value> {
+        self.globals
+            .iter()
+            .filter(|(k, _)| self.global_scopes.get(*k) == Some(&3))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     fn eval(&mut self, e: Option<&LiveParser>) -> Value {
@@ -1378,10 +1432,15 @@ impl Vm {
         })
     }
 
-    /// ONIDLE de cajas de mensaje (アイドル時.lsb): avance, menú de controles, etc.
-    /// Solo si no hay evento anidado ya en curso y la caja no está tipeando glifos.
-    fn fire_message_idle(&mut self) {
-        if self.frames.iter().any(|f| f.saved_state.is_some()) || !self.queue.is_empty() {
+    /// ONIDLE de objetos visibles (cajas de mensaje `アイドル時.lsb`, relojes,
+    /// fondos reactivos y bucles de interfaz basados en eventos).
+    /// Solo si no hay evento anidado ya en curso y, para cajas de mensaje, no está tipeando.
+    fn fire_idle_events(&mut self) {
+        if matches!(self.state, State::Ended)
+            || self.menu_is_modal()
+            || self.frames.iter().any(|f| f.saved_state.is_some())
+            || !self.queue.is_empty()
+        {
             return;
         }
         let names: Vec<String> = self
@@ -1389,8 +1448,7 @@ impl Vm {
             .draw_order()
             .into_iter()
             .filter(|o| {
-                o.kind == Kind::Message
-                    && self.scene.effective_visible(o)
+                self.scene.effective_visible(o)
                     && o.get(Prop::ONIDLE)
                         .is_some_and(|v| !v.as_str().trim().is_empty())
             })
@@ -1666,7 +1724,7 @@ impl Vm {
         self.update_anims();
         self.update_cinemas();
         self.update_videos();
-        self.fire_message_idle();
+        self.fire_idle_events();
         self.dispatch_events();
         self.yielded = false;
         let mut n = 0;
@@ -1710,6 +1768,12 @@ impl Vm {
         }
         // El texto puede haber empezado en este frame
         self.update_plays();
+        if self.status_dirty
+            && crate::save::has_virtual_save_store()
+            && (self.frames.is_empty() || now - self.last_status_flush_ms >= 2000.0)
+        {
+            self.flush_status();
+        }
         self.mouse_left_click = false;
         self.mouse_right_click = false;
         self.key_clicks.clear();

@@ -147,7 +147,14 @@ impl Vm {
                         .map(String::as_str)
                         .unwrap_or(&v);
                     for c in displayed.chars() {
-                        let item = TextItem::Char(c.to_string());
+                        if c == '\r' {
+                            continue;
+                        }
+                        let item = if c == '\n' {
+                            TextItem::Newline
+                        } else {
+                            TextItem::Char(c.to_string())
+                        };
                         cur.push(item.clone());
                         if keep_history {
                             history_items.push(item);

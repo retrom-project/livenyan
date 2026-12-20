@@ -209,6 +209,9 @@ globalThis.onmessage = async (event) => {
         }
         break;
       case "export":
+        if (engine && typeof engine.flushStatus === "function") {
+          engine.flushStatus();
+        }
         value = store.export();
         break;
       case "acknowledge":

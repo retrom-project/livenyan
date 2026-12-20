@@ -573,7 +573,9 @@ impl Scene {
         let mut todo = vec![name.to_string()];
         let mut out = vec![];
         while let Some(x) = todo.pop() {
-            if let Some(Slot::Live(object)) = self.slots.remove(&x) {
+            if matches!(self.slots.get(&x), Some(Slot::Live(_)))
+                && let Some(Slot::Live(object)) = self.slots.remove(&x)
+            {
                 out.push(object);
             }
             self.motions.retain(|m| m.obj != x);
@@ -591,7 +593,9 @@ impl Scene {
     pub fn delete_names_exact(&mut self, names: &[String]) -> Vec<Obj> {
         let mut out = vec![];
         for name in names {
-            if let Some(Slot::Live(object)) = self.slots.remove(name) {
+            if matches!(self.slots.get(name), Some(Slot::Live(_)))
+                && let Some(Slot::Live(object)) = self.slots.remove(name)
+            {
                 out.push(object);
             }
             self.motions.retain(|motion| motion.obj != *name);
@@ -806,7 +810,9 @@ impl Scene {
         let mut todo = vec![name.to_string()];
         let mut n = 0;
         while let Some(x) = todo.pop() {
-            if matches!(self.slots.remove(&x), Some(Slot::Live(_))) {
+            if matches!(self.slots.get(&x), Some(Slot::Live(_)))
+                && matches!(self.slots.remove(&x), Some(Slot::Live(_)))
+            {
                 n += 1;
             }
             self.motions.retain(|m| m.obj != x);
@@ -1044,6 +1050,34 @@ mod tests {
     fn caption_commands_create_renderable_caption_objects() {
         assert_eq!(Kind::from_cmd(CmdType::Caption as u8), Kind::Caption);
         assert_eq!(Kind::from_cmd(CmdType::CGCaption as u8), Kind::Caption);
+    }
+
+    #[test]
+    fn deleting_already_gone_object_preserves_retained_props() {
+        let mut scene = Scene::default();
+        scene.create(
+            "メッセージボックス",
+            Kind::Message,
+            HashMap::from([(Prop::ONPLAYEND, Value::Str("終了.lsc".into()))]),
+        );
+        let gone = scene.delete_names("メッセージボックス");
+        assert_eq!(gone.len(), 1);
+        for o in gone {
+            scene.retain_deleted(o);
+        }
+        assert!(scene.retained("メッセージボックス").is_some());
+
+        // Redundant deletes on an already-deleted object must NOT erase its retained Slot::Gone.
+        assert!(scene.delete_names("メッセージボックス").is_empty());
+        assert!(scene.delete_names_exact(&["メッセージボックス".to_string()]).is_empty());
+        assert_eq!(scene.delete("メッセージボックス"), 0);
+        let (_, props) = scene
+            .retained("メッセージボックス")
+            .expect("retained props must survive duplicate delete calls");
+        assert_eq!(
+            props.get(&Prop::ONPLAYEND),
+            Some(&Value::Str("終了.lsc".into()))
+        );
     }
 
     #[test]

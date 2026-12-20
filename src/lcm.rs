@@ -401,10 +401,13 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             TrackContent::Image(r.media()?)
         } else {
             let value = r.string()?;
-            let style = r.take(19)?;
-            let font_height = i32::from_le_bytes(style[5..9].try_into().unwrap());
-            let font_style = i32::from_le_bytes(style[9..13].try_into().unwrap());
-            let color = i32::from_le_bytes(style[14..18].try_into().unwrap());
+            let _flag0 = r.take(1)?[0];
+            let _font_name = r.string()?;
+            let font_height = r.int()?;
+            let font_style = r.int()?;
+            let _flag1 = r.take(1)?[0];
+            let color = r.int()?;
+            let _flag2 = r.take(1)?[0];
             if !(1..=512).contains(&font_height) {
                 return Err(format!("invalid LCM text font height at clip {index}"));
             }
@@ -453,17 +456,6 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             flags,
             content,
         });
-        if is_text && index + 1 < count as usize {
-            let from = r.offset;
-            let next = (from..bytes.len())
-                .find(|at| common_header(bytes, *at, index + 1, version, &clips))
-                .ok_or_else(|| {
-                    format!("could not locate next LCM text clip after index {index}")
-                })?;
-            r.offset = next;
-        } else if is_text {
-            r.offset = bytes.len();
-        }
     }
     if r.offset != bytes.len() {
         return Err("unexpected trailing data in LCM".into());
@@ -954,6 +946,64 @@ mod tests {
         let m113 = parse(&text_movie_version(113)).unwrap();
         assert_eq!(m113.clips.len(), 2);
         assert_eq!(m113.texts_at(0.0)[0].value, "scene A");
+    }
+
+    #[test]
+    fn parses_text_tracks_with_explicit_font_name() {
+        let mut out = b"LiveCinema113".to_vec();
+        push_point(&mut out, [120, 40]);
+        push_i32(&mut out, -1);
+        out.push(0);
+        push_point(&mut out, [0, 0]);
+        push_i32(&mut out, 0);
+        push_i32(&mut out, 1);
+        out.push(1); // text track
+        for value in [-1, 10, 0, 0, 10, 0] {
+            push_i32(&mut out, value);
+        }
+        out.extend_from_slice(&[0; 3]);
+        push_i32(&mut out, 0); // clip_name (v113)
+        push_point(&mut out, [0, 0]);
+        push_point(&mut out, [4, 2]);
+        push_point(&mut out, [4, 2]);
+        out.extend_from_slice(&[0; 2]);
+        push_real(&mut out, 0.0);
+        push_real(&mut out, 0.0);
+        push_real(&mut out, 1.0);
+        push_real(&mut out, 1.0);
+        out.push(0);
+        push_i32(&mut out, 255);
+        push_i32(&mut out, 255);
+        out.push(0);
+        for _ in 0..4 {
+            push_point(&mut out, [0, 0]);
+        }
+        out.extend_from_slice(&[0; 2]);
+        push_real(&mut out, 1.0);
+        push_real(&mut out, 1.0);
+        out.push(0);
+        for _ in 0..4 {
+            push_i32(&mut out, 0);
+        }
+        let text = b"NEW";
+        push_i32(&mut out, text.len() as i32);
+        out.extend_from_slice(text);
+        out.push(1); // flag0
+        let font_name = crate::util::to_cp932("ＭＳ Ｐ明朝");
+        push_i32(&mut out, font_name.len() as i32);
+        out.extend_from_slice(&font_name);
+        push_i32(&mut out, 40); // font_height
+        push_i32(&mut out, 0); // font_style
+        out.push(3); // flag1
+        push_i32(&mut out, 0x00FF_EE00); // color
+        out.push(0); // flag2
+
+        let movie = parse(&out).unwrap();
+        let texts = movie.texts_at(0.0);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0].value, "NEW");
+        assert_eq!(texts[0].font_height, 40);
+        assert_eq!(texts[0].color, 0x00FF_EE00);
     }
 
     #[test]

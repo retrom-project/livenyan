@@ -343,6 +343,11 @@ mod wasm_api {
             self.session.render_audio(out);
         }
 
+        #[wasm_bindgen(js_name = flushStatus)]
+        pub fn flush_status(&mut self) {
+            self.session.flush_status();
+        }
+
         pub fn dispose(&mut self) {
             self.session.dispose();
         }

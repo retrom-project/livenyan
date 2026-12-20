@@ -2468,3 +2468,81 @@ fn root_exit_stays_alive_when_interactive_buttons_remain() {
     vm.update(100.0, 100);
     assert!(!vm.ended());
 }
+
+#[test]
+fn root_exit_stays_alive_and_fires_onidle_for_non_message_objects() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "時計",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.scene.create(
+        "過去へ馳せる夢",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(40)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONMOUSEIN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.do_return(Value::Bool(true));
+    assert!(vm.frames.is_empty());
+    assert!(
+        !vm.ended(),
+        "VM must stay alive when visible ONIDLE / ONMOUSEIN handlers exist"
+    );
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "時計" && ev.prop == Prop::ONIDLE),
+        "non-Message visible objects must enqueue ONIDLE events"
+    );
+}
+
+#[test]
+fn scope3_var_new_preserves_restored_status_value() {
+    let mut vm = fixture_vm();
+    vm.globals
+        .insert("初回起動チェック".into(), Value::Bool(true));
+    vm.global_scopes.insert("初回起動チェック".into(), 3);
+
+    // Simulating boot script VarNew("初回起動チェック", scope=3, InitVal=false)
+    let cmd = crate::lsb::Command {
+        kind: CmdType::VarNew as u8,
+        indent: 0,
+        mute: false,
+        not_update: true,
+        line_no: 1,
+        fields: vec![
+            ("Name".into(), crate::lsb::Field::Str("初回起動チェック".into())),
+            ("Type".into(), crate::lsb::Field::Byte(3)),
+            ("Scope".into(), crate::lsb::Field::Byte(3)),
+            (
+                "InitVal".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Flag(false)],
+                    }],
+                }),
+            ),
+        ],
+    };
+    let mut detail = String::new();
+    vm.step_var_new(&cmd, &mut detail);
+    assert_eq!(
+        vm.globals.get("初回起動チェック"),
+        Some(&Value::Bool(true)),
+        "scope-3 status global loaded before boot must not be reset by VarNew"
+    );
+}

@@ -489,7 +489,14 @@ impl<B: RenderBackend> WebSession<B> {
         self.vm.scene.mark_presented(&presented_names);
     }
 
+    pub fn flush_status(&mut self) {
+        if crate::save::has_virtual_save_store() {
+            self.vm.flush_status();
+        }
+    }
+
     pub fn dispose(&mut self) {
+        self.flush_status();
         self.exited = true;
         self.gfx.destroy_all(&mut self.backend);
     }

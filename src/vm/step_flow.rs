@@ -351,9 +351,14 @@ impl Vm {
             if let Some(f) = self.frames.last_mut() {
                 f.locals.insert(name, v);
             }
+        } else if scope == 3 && self.globals.contains_key(&name) {
+            self.global_scopes.insert(name, 3);
         } else {
             self.global_scopes.insert(name.clone(), scope);
             self.globals.insert(name, v);
+            if scope == 3 {
+                self.status_dirty = true;
+            }
         }
     }
 
