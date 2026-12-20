@@ -465,7 +465,7 @@ impl Decoder {
         log::warn!("external video playback (ffmpeg) is not supported in browser; skipping movie");
         let (w, h) = match size {
             OutputSize::Exact(w, h) | OutputSize::KnownNative(w, h) if w > 0 && h > 0 => (w, h),
-            _ => (1, 1),
+            _ => (0, 0),
         };
         Ok((Self { finished: false }, w, h))
     }

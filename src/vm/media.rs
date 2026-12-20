@@ -337,12 +337,14 @@ impl Vm {
             }),
         );
         if let Some(obj) = self.scene.get_mut(name) {
-            obj.props
-                .insert(Prop::ORIGWIDTH, Value::Int(native_w as i64));
-            obj.props
-                .insert(Prop::ORIGHEIGHT, Value::Int(native_h as i64));
-            obj.props.insert(Prop::WIDTH, Value::Int(native_w as i64));
-            obj.props.insert(Prop::HEIGHT, Value::Int(native_h as i64));
+            if native_w > 0 && native_h > 0 {
+                obj.props
+                    .insert(Prop::ORIGWIDTH, Value::Int(native_w as i64));
+                obj.props
+                    .insert(Prop::ORIGHEIGHT, Value::Int(native_h as i64));
+                obj.props.insert(Prop::WIDTH, Value::Int(native_w as i64));
+                obj.props.insert(Prop::HEIGHT, Value::Int(native_h as i64));
+            }
             obj.props.insert(Prop::PLAYING, Value::Bool(true));
         }
         Ok(())

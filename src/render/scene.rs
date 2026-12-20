@@ -540,10 +540,11 @@ fn ancestor_clip_rect(vm: &Vm, o: &Obj) -> Option<Rect> {
         if has_w && has_h {
             let pw = po.int(Prop::WIDTH, po.int(Prop::ORIGWIDTH, 0)).max(0) as f64;
             let ph = po.int(Prop::HEIGHT, po.int(Prop::ORIGHEIGHT, 0)).max(0) as f64;
-            // Skipped/unprobed Movie or unloaded Image/Cinema parents have 0x0 size and must
-            // never scissor away their children (e.g. Title Screen & Loading Tip over skipped WMV).
+            // Skipped/unprobed Movie or unloaded Image/Cinema parents have 0x0 (or placeholder 1x1)
+            // size and must never scissor away their children (e.g. Title Screen over skipped WMV).
             // Only Box parents legitimately animate WIDTH/HEIGHT to 0 to collapse children.
-            if po.kind != Kind::Box && (pw <= 0.0 || ph <= 0.0) {
+            let unprobed_movie = po.kind == Kind::Movie && (pw <= 1.0 || ph <= 1.0);
+            if unprobed_movie || (po.kind != Kind::Box && (pw <= 0.0 || ph <= 0.0)) {
                 parent_name = po.str(Prop::PARENT);
                 guard += 1;
                 continue;
@@ -1398,13 +1399,15 @@ mod tests {
             },
         )
         .unwrap();
-        // Skipped WMV movie parent with 0x0 size must NOT clip children
+        // Skipped WMV movie parent with 0x0 or placeholder 1x1 size must NOT clip children
         vm.scene.create(
             "タイトルループ",
             Kind::Movie,
             HashMap::from([
-                (Prop::ORIGWIDTH, Value::Int(0)),
-                (Prop::ORIGHEIGHT, Value::Int(0)),
+                (Prop::ORIGWIDTH, Value::Int(1)),
+                (Prop::ORIGHEIGHT, Value::Int(1)),
+                (Prop::WIDTH, Value::Int(1)),
+                (Prop::HEIGHT, Value::Int(1)),
                 (Prop::VISIBLE, Value::Bool(true)),
             ]),
         );

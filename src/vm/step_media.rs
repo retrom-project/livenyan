@@ -113,10 +113,12 @@ impl Vm {
                     started.elapsed().as_secs_f64() * 1000.0
                 );
                 // Igual que Image: WIDTH/ORIG = fuente; zoom en `placed_rect`.
-                props.insert(Prop::ORIGWIDTH, Value::Int(native_w as i64));
-                props.insert(Prop::ORIGHEIGHT, Value::Int(native_h as i64));
-                props.insert(Prop::WIDTH, Value::Int(native_w as i64));
-                props.insert(Prop::HEIGHT, Value::Int(native_h as i64));
+                if native_w > 0 && native_h > 0 {
+                    props.insert(Prop::ORIGWIDTH, Value::Int(native_w as i64));
+                    props.insert(Prop::ORIGHEIGHT, Value::Int(native_h as i64));
+                    props.insert(Prop::WIDTH, Value::Int(native_w as i64));
+                    props.insert(Prop::HEIGHT, Value::Int(native_h as i64));
+                }
                 Ok((decoder, native_w, native_h))
             });
         let playback = match decoder {
