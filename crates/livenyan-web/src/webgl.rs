@@ -329,6 +329,7 @@ impl RenderBackend for WebGl2Backend {
     }
 
     fn clear(&mut self, color: Color) {
+        self.gl.disable(Gl::SCISSOR_TEST);
         self.gl.clear_color(
             f32::from(color.r) / 255.0,
             f32::from(color.g) / 255.0,
@@ -370,10 +371,24 @@ impl RenderBackend for WebGl2Backend {
         color_mod: [u8; 3],
         blend: Blend,
     ) {
+        self.blit_flipped(tex, src, dst, alpha, color_mod, blend, false, false);
+    }
+
+    fn blit_flipped(
+        &mut self,
+        tex: &Self::Tex,
+        src: Option<Rect>,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        flip_h: bool,
+        flip_v: bool,
+    ) {
         if dst.w <= 0.0 || dst.h <= 0.0 || tex.width == 0 || tex.height == 0 {
             return;
         }
-        let (u0, v0, uw, vh) = match src {
+        let (mut u0, mut v0, mut uw, mut vh) = match src {
             Some(r) => (
                 r.x / tex.width as f32,
                 r.y / tex.height as f32,
@@ -382,6 +397,14 @@ impl RenderBackend for WebGl2Backend {
             ),
             None => (0.0, 0.0, 1.0, 1.0),
         };
+        if flip_h {
+            u0 += uw;
+            uw = -uw;
+        }
+        if flip_v {
+            v0 += vh;
+            vh = -vh;
+        }
         self.apply_blend(blend);
         self.gl.use_program(Some(&self.program));
         self.gl.bind_vertex_array(Some(&self.vao));
@@ -402,6 +425,25 @@ impl RenderBackend for WebGl2Backend {
             f32::from(alpha) / 255.0,
         );
         self.gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+    }
+
+    fn set_clip(&mut self, rect: Option<Rect>) {
+        match rect {
+            Some(r) => {
+                let x = r.x.floor() as i32;
+                let y_top = r.y.floor() as i32;
+                let x2 = (r.x + r.w).ceil() as i32;
+                let y2 = (r.y + r.h).ceil() as i32;
+                let w = (x2 - x).max(0);
+                let h = (y2 - y_top).max(0);
+                let gl_y = (self.height as i32) - y2;
+                self.gl.enable(Gl::SCISSOR_TEST);
+                self.gl.scissor(x, gl_y, w, h);
+            }
+            None => {
+                self.gl.disable(Gl::SCISSOR_TEST);
+            }
+        }
     }
 
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {

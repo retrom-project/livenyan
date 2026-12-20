@@ -57,30 +57,12 @@ impl Env for Vm {
                 let p = prop_of(a.get(1)?)?;
                 let target = s(0);
                 let val = a.get(2).cloned().unwrap_or_default();
-                if target == ROOT {
-                    return Some(Value::Bool(self.scene.set(ROOT, p, val)));
-                }
-                let clear_text_pause = p == Prop::TEXTPAUSED && !val.truthy();
-                let advance_message_page = p == Prop::INDEX
-                    && self
-                        .scene
-                        .get(&target)
-                        .is_some_and(|o| o.kind == Kind::Message);
-                let ok = self.scene.set(&target, p, val);
-                if ok
-                    && (clear_text_pause || advance_message_page)
-                    && let Some(play) = self.play_mut(&target)
-                    && play.waiting_click
-                {
-                    play.waiting_click = false;
-                    if let Some(o) = self.scene.get_mut(&target) {
-                        o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
-                        o.props.insert(Prop::PLAYING, Value::Bool(true));
-                    }
-                }
-                Value::Bool(ok)
+                Value::Bool(self.apply_set_prop(&target, p, val))
             }
-            Func::EXISTS => Value::Bool(self.scene.get(&s(0)).is_some()),
+            Func::EXISTS => {
+                let target = s(0);
+                Value::Bool(self.scene.get(&target).is_some() || self.scene.has_motion(&target))
+            }
             Func::VAREXISTS => {
                 let n = match raw.first() {
                     Some(Param::Var(n)) if !n.starts_with("____") => n.clone(),

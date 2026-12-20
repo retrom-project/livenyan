@@ -142,10 +142,49 @@ fn numeric_value(value: &Value) -> Value {
         .unwrap_or(Value::Int(0))
 }
 
+fn ensure_array(slot: &mut Value) -> &mut Vec<Value> {
+    if !matches!(slot, Value::Array(_)) {
+        let prev = std::mem::replace(slot, Value::Empty);
+        *slot = match prev {
+            Value::Empty => Value::Array(Vec::new()),
+            other => Value::Array(vec![other]),
+        };
+    }
+    match slot {
+        Value::Array(v) => v,
+        _ => unreachable!(),
+    }
+}
+
+fn set_nested_array(slot: &mut Value, indices: &[usize], val: Value) {
+    let Some((&first, rest)) = indices.split_first() else {
+        *slot = val;
+        return;
+    };
+    let arr = ensure_array(slot);
+    if first >= arr.len() {
+        arr.resize(first + 1, Value::Empty);
+    }
+    set_nested_array(&mut arr[first], rest, val);
+}
+
+fn resize_nested_array(slot: &mut Value, dims: &[usize]) {
+    let Some((&first, rest)) = dims.split_first() else {
+        return;
+    };
+    let arr = ensure_array(slot);
+    arr.resize(first, Value::Empty);
+    if !rest.is_empty() {
+        for elem in arr.iter_mut() {
+            resize_nested_array(elem, rest);
+        }
+    }
+}
+
 /// Evalúa una expresión. Las temporales `____*` viven solo durante la evaluación.
 pub fn eval(lp: &LiveParser, env: &mut dyn Env) -> Value {
     let mut temps: HashMap<&str, Value> = HashMap::new();
-    let mut array_lvalues: HashMap<&str, (String, usize)> = HashMap::new();
+    let mut array_lvalues: HashMap<&str, (String, Vec<usize>)> = HashMap::new();
     let mut last = Value::Empty;
     for e in &lp.entries {
         let mut args = Vec::with_capacity(e.operands.len());
@@ -163,17 +202,10 @@ pub fn eval(lp: &LiveParser, env: &mut dyn Env) -> Value {
         let v = match e.op {
             op::TO => {
                 let val = args.last().cloned().unwrap_or_default();
-                if let Some((arr_name, idx)) = array_lvalues.get(e.name.as_str()) {
-                    let mut arr = match env.get_var(arr_name) {
-                        Value::Array(v) => v,
-                        Value::Empty => vec![],
-                        other => vec![other],
-                    };
-                    if *idx >= arr.len() {
-                        arr.resize(*idx + 1, Value::Empty);
-                    }
-                    arr[*idx] = val.clone();
-                    env.set_var(arr_name, Value::Array(arr));
+                if let Some((arr_name, indices)) = array_lvalues.get(e.name.as_str()) {
+                    let mut root = env.get_var(arr_name);
+                    set_nested_array(&mut root, indices, val.clone());
+                    env.set_var(arr_name, root);
                 }
                 val
             }
@@ -213,14 +245,15 @@ pub fn eval(lp: &LiveParser, env: &mut dyn Env) -> Value {
             op::ESMALL => Value::Bool(cmp(&a, &b).is_le()),
             op::COMBOSTR => Value::Str(a.as_str() + &b.as_str()),
             op::DIMTO => {
-                if let (Some(Param::Var(arr_var)), Some(idx_val)) =
-                    (e.operands.first(), args.get(1))
+                if let Some(Param::Var(arr_var)) = e.operands.first()
                     && !arr_var.starts_with("____")
+                    && args.len() >= 2
                 {
-                    array_lvalues.insert(
-                        e.name.as_str(),
-                        (arr_var.clone(), idx_val.as_int().max(0) as usize),
-                    );
+                    let indices: Vec<usize> = args[1..]
+                        .iter()
+                        .map(|idx| idx.as_int().max(0) as usize)
+                        .collect();
+                    array_lvalues.insert(e.name.as_str(), (arr_var.clone(), indices));
                 }
                 let mut cur = a;
                 for idx in &args[1.min(args.len())..] {
@@ -572,11 +605,20 @@ fn call_func(f: u8, a: &[Value], raw: &[Param], env: &mut dyn Env) -> Value {
                     }
                 }
                 Func::SETARRAY => {
-                    let i = n(1).max(0) as usize;
-                    if i >= arr.len() {
-                        arr.resize(i + 1, Value::Empty);
-                    }
-                    arr[i] = g(2);
+                    // LiveMaker SetArray(arr, size1[, size2, ...]) resizes array dimensions.
+                    let dims: Vec<usize> = a
+                        .iter()
+                        .skip(1)
+                        .map(|v| v.as_int().max(0) as usize)
+                        .collect();
+                    let mut root = Value::Array(arr);
+                    resize_nested_array(&mut root, &dims);
+                    let len = match &root {
+                        Value::Array(v) => v.len(),
+                        _ => 0,
+                    };
+                    env.set_var(name, root);
+                    return Value::Int(len as i64);
                 }
                 Func::TRIMARRAY => arr.retain(|v| !v.as_str().trim().is_empty()),
                 Func::UNIQUEARRAY => {
@@ -919,5 +961,85 @@ mod tests {
         );
         let fixed = fix_str_sjis(&broken);
         assert_eq!(fixed, "あ", "broken={broken:?} codes={codes:?}");
+    }
+
+    #[test]
+    fn multidimensional_array_lvalue_assign_and_read() {
+        let mut env = E(HashMap::new());
+        // Simulate: arr[0][1] = "明徴編"; arr[0][3] = "000";
+        let set_field1 = LiveParser {
+            entries: vec![
+                od(
+                    op::DIMTO,
+                    "____d_0",
+                    None,
+                    vec![Param::Var("セーブ内容".into()), Param::Int(0), Param::Int(1)],
+                ),
+                od(
+                    op::TO,
+                    "____d_0",
+                    None,
+                    vec![Param::Str("明徴編".into())],
+                ),
+            ],
+        };
+        let set_field3 = LiveParser {
+            entries: vec![
+                od(
+                    op::DIMTO,
+                    "____d_0",
+                    None,
+                    vec![Param::Var("セーブ内容".into()), Param::Int(0), Param::Int(3)],
+                ),
+                od(op::TO, "____d_0", None, vec![Param::Str("000".into())]),
+            ],
+        };
+        eval(&set_field1, &mut env);
+        eval(&set_field3, &mut env);
+
+        let read_field1 = LiveParser {
+            entries: vec![od(
+                op::DIMTO,
+                "____arg",
+                None,
+                vec![Param::Var("セーブ内容".into()), Param::Int(0), Param::Int(1)],
+            )],
+        };
+        let read_field3 = LiveParser {
+            entries: vec![od(
+                op::DIMTO,
+                "____arg",
+                None,
+                vec![Param::Var("セーブ内容".into()), Param::Int(0), Param::Int(3)],
+            )],
+        };
+        assert_eq!(eval(&read_field1, &mut env), Value::Str("明徴編".into()));
+        assert_eq!(eval(&read_field3, &mut env), Value::Str("000".into()));
+    }
+
+    #[test]
+    fn set_array_resizes_and_preserves_existing_elements() {
+        let mut env = E(HashMap::from([(
+            "slots".into(),
+            Value::Array(vec![Value::Int(1)]),
+        )]));
+        let resize = LiveParser {
+            entries: vec![od(
+                op::FUNC,
+                "____arg",
+                Some(Func::SETARRAY),
+                vec![Param::Var("slots".into()), Param::Int(4)],
+            )],
+        };
+        assert_eq!(eval(&resize, &mut env), Value::Int(4));
+        assert_eq!(
+            env.0["slots"],
+            Value::Array(vec![
+                Value::Int(1),
+                Value::Empty,
+                Value::Empty,
+                Value::Empty
+            ])
+        );
     }
 }

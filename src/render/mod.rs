@@ -99,6 +99,25 @@ pub trait RenderBackend {
         blend: Blend,
     );
 
+    /// Blits a texture with optional horizontal/vertical mirroring.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_flipped(
+        &mut self,
+        tex: &Self::Tex,
+        src: Option<Rect>,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        _flip_h: bool,
+        _flip_v: bool,
+    ) {
+        self.blit(tex, src, dst, alpha, color_mod, blend);
+    }
+
+    /// Sets or clears the active scissor clip rectangle in logical coordinates.
+    fn set_clip(&mut self, _rect: Option<Rect>) {}
+
     /// Captures the current rendered logical frame as top-down RGBA8 (`w * h * 4` bytes).
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>>;
 }

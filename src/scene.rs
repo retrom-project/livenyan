@@ -154,6 +154,8 @@ pub struct Obj {
     pub placeholder: bool,
     /// El texto terminó y todavía no había ONPLAYEND.
     pub ended_unnotified: bool,
+    /// Created by `CmdType::Cinema` (LiveCinema components do not expose `PR_ALPHA`).
+    pub is_cinema_component: bool,
 }
 
 impl Obj {
@@ -174,6 +176,7 @@ impl Obj {
             anim: None,
             placeholder: false,
             ended_unnotified: false,
+            is_cinema_component: false,
         }
     }
 
@@ -269,6 +272,7 @@ mod zoom_tests {
 
 #[derive(Debug, Clone)]
 pub struct Motion {
+    pub name: Option<String>,
     pub obj: String,
     pub prop: u8,
     pub from: f64,
@@ -277,6 +281,8 @@ pub struct Motion {
     pub dur: f64,
     /// Entrada: smoothstep. La lineal sale de negro de golpe.
     pub soft: bool,
+    /// LiveMaker `PropMotion` MoveType: 0 = linear, 1 = INC (ease-in), 2 = DEC (ease-out).
+    pub move_type: u8,
 }
 
 #[allow(clippy::large_enum_variant)] // Gone es transitorio; boxear Live añadiría una indirección a cada acceso
@@ -835,6 +841,7 @@ impl Scene {
     ///
     /// `docs/livenovel/graphic.html`: zoom 256 = 1×; el ancla (`PR_OFFSETX/Y`)
     /// queda alineada con X/Y. `PR_POSZOOMED`: X/Y reales = X/Y × zoom.
+    /// `PR_FLIPH` / `PR_FLIPV` mirror around the anchor (`left - (width - offset_x) * zx`).
     /// `width`/`height` son el tamaño sin zoom (la prop, o el intrínseco).
     pub fn placed_rect(&self, o: &Obj, width: f64, height: f64) -> (f64, f64, f64, f64) {
         let (mut x, mut y) = self.abs_pos(o);
@@ -844,15 +851,22 @@ impl Scene {
             y *= zy;
         }
         let (w, h) = (width * zx, height * zy);
-        (
-            x - o.int(Prop::OFFSETX, 0) as f64 * zx,
-            y - o.int(Prop::OFFSETY, 0) as f64 * zy,
-            w,
-            h,
-        )
+        let ox = o.int(Prop::OFFSETX, 0) as f64;
+        let oy = o.int(Prop::OFFSETY, 0) as f64;
+        let dx = if o.get(Prop::FLIPH).is_some_and(Value::truthy) {
+            (width - ox) * zx
+        } else {
+            ox * zx
+        };
+        let dy = if o.get(Prop::FLIPV).is_some_and(Value::truthy) {
+            (height - oy) * zy
+        } else {
+            oy * zy
+        };
+        (x - dx, y - dy, w, h)
     }
 
-    /// Posición absoluta sumando las de los padres.
+    /// Posición absoluta sumando las de los padres (respetando OFFSETX/Y y FLIPH/V del padre).
     pub fn abs_pos(&self, o: &Obj) -> (f64, f64) {
         let mut x = o.int(Prop::LEFT, 0) as f64;
         let mut y = o.int(Prop::TOP, 0) as f64;
@@ -861,8 +875,23 @@ impl Scene {
         while !p.is_empty() && guard < 32 {
             match self.live_ref(&p) {
                 Some(po) => {
-                    x += po.int(Prop::LEFT, 0) as f64;
-                    y += po.int(Prop::TOP, 0) as f64;
+                    let (pzx, pzy) = po.zoom_xy();
+                    let pox = po.int(Prop::OFFSETX, 0) as f64;
+                    let poy = po.int(Prop::OFFSETY, 0) as f64;
+                    let pdx = if po.get(Prop::FLIPH).is_some_and(Value::truthy) {
+                        let pw = po.int(Prop::WIDTH, po.int(Prop::ORIGWIDTH, 0)) as f64;
+                        (pw - pox) * pzx
+                    } else {
+                        pox * pzx
+                    };
+                    let pdy = if po.get(Prop::FLIPV).is_some_and(Value::truthy) {
+                        let ph = po.int(Prop::HEIGHT, po.int(Prop::ORIGHEIGHT, 0)) as f64;
+                        (ph - poy) * pzy
+                    } else {
+                        poy * pzy
+                    };
+                    x += po.int(Prop::LEFT, 0) as f64 - pdx;
+                    y += po.int(Prop::TOP, 0) as f64 - pdy;
                     p = po.str(Prop::PARENT);
                 }
                 None => break,
@@ -944,29 +973,66 @@ impl Scene {
     }
 
     pub fn add_motion(&mut self, m: Motion) {
-        self.motions
-            .retain(|x| !(x.obj == m.obj && x.prop == m.prop));
+        self.motions.retain(|x| {
+            let same_target = x.obj == m.obj && x.prop == m.prop;
+            let same_name = m
+                .name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty() && x.name.as_deref() == Some(n));
+            !same_target && !same_name
+        });
+        if m.dur <= 0.0 {
+            if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
+                o.props.insert(m.prop, Value::Int(m.to.round() as i64));
+            }
+            return;
+        }
         self.motions.push(m);
     }
 
-    /// Avanza las animaciones de propiedades (interpolación lineal).
+    pub fn has_motion(&self, name: &str) -> bool {
+        !name.is_empty()
+            && self
+                .motions
+                .iter()
+                .any(|m| m.name.as_deref() == Some(name))
+    }
+
+    pub fn cancel_motion(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let before = self.motions.len();
+        self.motions.retain(|m| m.name.as_deref() != Some(name));
+        self.motions.len() != before
+    }
+
+    /// Avanza las animaciones de propiedades (lineal / INC / DEC).
     pub fn update(&mut self, now: f64) {
         let mut done = vec![];
         for (i, m) in self.motions.iter().enumerate() {
             if now < m.start {
                 continue;
             }
-            let t = if m.dur <= 0.0 {
+            let raw_t = if m.dur <= 0.0 {
                 1.0
             } else {
                 ((now - m.start) / m.dur).clamp(0.0, 1.0)
             };
-            let t = if m.soft { t * t * (3.0 - 2.0 * t) } else { t };
+            let t = if m.soft {
+                raw_t * raw_t * (3.0 - 2.0 * raw_t)
+            } else {
+                match m.move_type {
+                    1 => raw_t * raw_t,
+                    2 => 1.0 - (1.0 - raw_t) * (1.0 - raw_t),
+                    _ => raw_t,
+                }
+            };
             let v = m.from + (m.to - m.from) * t;
             if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
                 o.props.insert(m.prop, Value::Int(v.round() as i64));
             }
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 done.push(i);
             }
         }
@@ -1137,7 +1203,67 @@ mod tests {
             anim: None,
             placeholder: false,
             ended_unnotified: false,
+            is_cinema_component: false,
         }
+    }
+
+    #[test]
+    fn fliph_mirrors_visual_origin_and_propagates_to_children() {
+        let mut scene = Scene::default();
+        scene.create(
+            "hdr2",
+            Kind::Image,
+            HashMap::from([
+                (Prop::LEFT, Value::Int(960)),
+                (Prop::TOP, Value::Int(44)),
+                (Prop::WIDTH, Value::Int(405)),
+                (Prop::HEIGHT, Value::Int(43)),
+                (Prop::FLIPH, Value::Bool(true)),
+            ]),
+        );
+        scene.create(
+            "hdr2_text",
+            Kind::Caption,
+            HashMap::from([
+                (Prop::PARENT, Value::Str("hdr2".into())),
+                (Prop::LEFT, Value::Int(180)),
+                (Prop::TOP, Value::Int(7)),
+            ]),
+        );
+        let hdr2 = scene.get("hdr2").unwrap();
+        let (x, y, w, h) = scene.placed_rect(hdr2, 405.0, 43.0);
+        assert!((x - 555.0).abs() < 1e-9 && (y - 44.0).abs() < 1e-9);
+        assert!((w - 405.0).abs() < 1e-9 && (h - 43.0).abs() < 1e-9);
+        let child = scene.get("hdr2_text").unwrap();
+        let (cx, cy) = scene.abs_pos(child);
+        assert!((cx - 735.0).abs() < 1e-9 && (cy - 51.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn named_motion_tracks_existence_and_cancellation() {
+        let mut scene = Scene::default();
+        scene.create(
+            "box",
+            Kind::Box,
+            HashMap::from([(Prop::ALPHA, Value::Int(0))]),
+        );
+        scene.add_motion(Motion {
+            name: Some("fade".into()),
+            obj: "box".into(),
+            prop: Prop::ALPHA,
+            from: 0.0,
+            to: 200.0,
+            start: 0.0,
+            dur: 100.0,
+            soft: false,
+            move_type: 2,
+        });
+        assert!(scene.has_motion("fade"));
+        scene.update(50.0);
+        assert!(scene.has_motion("fade"));
+        assert_eq!(scene.get("box").unwrap().int(Prop::ALPHA, 0), 150);
+        assert!(scene.cancel_motion("fade"));
+        assert!(!scene.has_motion("fade"));
     }
 
     #[test]

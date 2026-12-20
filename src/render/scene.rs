@@ -502,6 +502,43 @@ fn draw_message_text<B: RenderBackend>(
     }
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x1 = a.x.max(b.x);
+    let y1 = a.y.max(b.y);
+    let x2 = (a.x + a.w).min(b.x + b.w);
+    let y2 = (a.y + a.h).min(b.y + b.h);
+    Rect::new(x1, y1, (x2 - x1).max(0.0), (y2 - y1).max(0.0))
+}
+
+/// Computes the intersected visual bounding rect of all sized ancestors of `o`.
+/// LiveMaker clips child components to their parent component's bounding rectangle.
+fn ancestor_clip_rect(vm: &Vm, o: &Obj) -> Option<Rect> {
+    let mut clip: Option<Rect> = None;
+    let mut parent_name = o.str(Prop::PARENT);
+    let mut guard = 0;
+    while !parent_name.is_empty() && guard < 32 {
+        let Some(po) = vm.scene.get(&parent_name) else {
+            break;
+        };
+        let has_w = po.get(Prop::WIDTH).is_some() || po.get(Prop::ORIGWIDTH).is_some();
+        let has_h = po.get(Prop::HEIGHT).is_some() || po.get(Prop::ORIGHEIGHT).is_some();
+        if has_w && has_h {
+            let pw = po.int(Prop::WIDTH, po.int(Prop::ORIGWIDTH, 0)).max(0) as f64;
+            let ph = po.int(Prop::HEIGHT, po.int(Prop::ORIGHEIGHT, 0)).max(0) as f64;
+            let (px, py, rw, rh) = vm.scene.placed_rect(po, pw, ph);
+            let (qx, qy) = vm.quake_draw_offset(&po.name);
+            let r = Rect::new((px + qx) as f32, (py + qy) as f32, rw as f32, rh as f32);
+            clip = Some(match clip {
+                Some(prev) => intersect_rect(prev, r),
+                None => r,
+            });
+        }
+        parent_name = po.str(Prop::PARENT);
+        guard += 1;
+    }
+    clip
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_scene<B: RenderBackend>(
     backend: &mut B,
@@ -524,7 +561,11 @@ pub(crate) fn draw_scene<B: RenderBackend>(
         let (x0, y0) = vm.scene.abs_pos(o);
         let (qx, qy) = vm.quake_draw_offset(&o.name);
         let (x, y) = (x0 + qx, y0 + qy);
-        let mut alpha = o.int(Prop::ALPHA, 255).clamp(0, 255) as u8;
+        let mut alpha = if o.is_cinema_component {
+            255u8
+        } else {
+            o.int(Prop::ALPHA, 255).clamp(0, 255) as u8
+        };
         if let Some(factor) = vm.wipe_alpha_factor(&o.name) {
             alpha = (f64::from(alpha) * factor).round().clamp(0.0, 255.0) as u8;
         }
@@ -537,6 +578,13 @@ pub(crate) fn draw_scene<B: RenderBackend>(
         if alpha == 0 {
             continue;
         }
+        let clip = ancestor_clip_rect(vm, o);
+        if let Some(c) = clip
+            && (c.w <= 0.0 || c.h <= 0.0)
+        {
+            continue;
+        }
+        backend.set_clip(clip);
 
         // LiveCinema (.lcm) playback
         if let Some((sprites, texts, movie_w, movie_h)) = vm.cinema(&o.name).map(|playback| {
@@ -681,11 +729,18 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 let base_w = if ow > 0 { ow as f64 } else { f64::from(iw) };
                 let base_h = if oh > 0 { oh as f64 } else { f64::from(ih) };
                 let (x, y, dw, dh) = if o.kind == Kind::Tile {
-                    (x, y, base_w as f32, base_h as f32)
+                    (
+                        x - o.int(Prop::OFFSETX, 0) as f64,
+                        y - o.int(Prop::OFFSETY, 0) as f64,
+                        base_w as f32,
+                        base_h as f32,
+                    )
                 } else {
                     let (vx, vy, vw, vh) = vm.scene.placed_rect(o, base_w, base_h);
-                    (vx, vy, vw as f32, vh as f32)
+                    (vx + qx, vy + qy, vw as f32, vh as f32)
                 };
+                let flip_h = o.get(Prop::FLIPH).is_some_and(Value::truthy);
+                let flip_v = o.get(Prop::FLIPV).is_some_and(Value::truthy);
                 let (brightness_rgb, brightness_white) = brightness_draw(o.int(Prop::BRIGHTNESS, 0));
                 if let Some((texture, _, _)) = gfx.images.get(&current_key) {
                     let color_mod = [brightness_rgb, brightness_rgb, brightness_rgb];
@@ -696,26 +751,30 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                             while tx < dw {
                                 let cw = (iw as f32).min(dw - tx);
                                 let ch = (ih as f32).min(dh - ty);
-                                backend.blit(
+                                backend.blit_flipped(
                                     texture,
                                     Some(Rect::new(0.0, 0.0, cw, ch)),
                                     Rect::new(x as f32 + tx, y as f32 + ty, cw, ch),
                                     alpha,
                                     color_mod,
                                     Blend::Blend,
+                                    flip_h,
+                                    flip_v,
                                 );
                                 tx += iw as f32;
                             }
                             ty += ih as f32;
                         }
                     } else {
-                        backend.blit(
+                        backend.blit_flipped(
                             texture,
                             None,
                             Rect::new(x as f32, y as f32, dw, dh),
                             alpha,
                             color_mod,
                             Blend::Blend,
+                            flip_h,
+                            flip_v,
                         );
                     }
                 }
@@ -981,17 +1040,67 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 }
             }
             Kind::Box => {
-                let col = o.get(Prop::COLOR).map(|v| v.as_int());
-                let fill = matches!(col, Some(c) if c >= 0 && c != 0x1FFF_FFFF);
-                if !fill || ow <= 0 || oh <= 0 {
+                if ow <= 0 || oh <= 0 {
                     continue;
                 }
-                let c = tcolor(col.unwrap(), alpha);
-                backend.fill_rect(
-                    Rect::new(x as f32, y as f32, ow as f32, oh as f32),
-                    Color::rgba(c[0], c[1], c[2], c[3]),
-                    Blend::Blend,
-                );
+                let bx = (x - o.int(Prop::OFFSETX, 0) as f64) as f32;
+                let by = (y - o.int(Prop::OFFSETY, 0) as f64) as f32;
+                let bw_rect = ow as f32;
+                let bh_rect = oh as f32;
+                let col = o.get(Prop::COLOR).map(|v| v.as_int());
+                let fill = matches!(col, Some(c) if c >= 0 && c != 0x1FFF_FFFF);
+                let border_w = o.int(Prop::BORDERWIDTH, 0).max(0) as f32;
+                let border_col = o.get(Prop::BORDERCOLOR).map(|v| v.as_int());
+                let has_border = border_w > 0.0
+                    && !matches!(border_col, Some(c) if c < 0 || c == 0x1FFF_FFFF);
+                let eff_bw = if has_border {
+                    border_w.min(bw_rect / 2.0).min(bh_rect / 2.0)
+                } else {
+                    0.0
+                };
+                if fill {
+                    let c = tcolor(col.unwrap(), alpha);
+                    let iw = (bw_rect - eff_bw * 2.0).max(0.0);
+                    let ih = (bh_rect - eff_bw * 2.0).max(0.0);
+                    if iw > 0.0 && ih > 0.0 {
+                        backend.fill_rect(
+                            Rect::new(bx + eff_bw, by + eff_bw, iw, ih),
+                            Color::rgba(c[0], c[1], c[2], c[3]),
+                            Blend::Blend,
+                        );
+                    }
+                }
+                if eff_bw > 0.0 {
+                    let bc = tcolor(border_col.unwrap_or(0), alpha);
+                    let color = Color::rgba(bc[0], bc[1], bc[2], bc[3]);
+                    // Top & bottom strips cover full width
+                    backend.fill_rect(Rect::new(bx, by, bw_rect, eff_bw), color, Blend::Blend);
+                    let bottom_h = eff_bw.min((bh_rect - eff_bw).max(0.0));
+                    if bottom_h > 0.0 {
+                        backend.fill_rect(
+                            Rect::new(bx, by + bh_rect - bottom_h, bw_rect, bottom_h),
+                            color,
+                            Blend::Blend,
+                        );
+                    }
+                    // Left & right strips cover inner height (no corner double-blending)
+                    let side_h = (bh_rect - eff_bw - bottom_h).max(0.0);
+                    if side_h > 0.0 {
+                        backend.fill_rect(
+                            Rect::new(bx, by + eff_bw, eff_bw, side_h),
+                            color,
+                            Blend::Blend,
+                        );
+                        let right_w = eff_bw.min((bw_rect - eff_bw).max(0.0));
+                        if right_w > 0.0 {
+                            backend.fill_rect(
+                                Rect::new(bx + bw_rect - right_w, by + eff_bw, right_w, side_h),
+                                color,
+                                Blend::Blend,
+                            );
+                        }
+                    }
+                }
             }
             Kind::Menu if !vm.prevmenus.contains_key(&o.name) => {
                 if let Some((menu_name, choices, hover)) = modal_menu
@@ -1071,13 +1180,15 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 );
             }
             Kind::Caption => {
+                let cx = x - o.int(Prop::OFFSETX, 0) as f64;
+                let cy = y - o.int(Prop::OFFSETY, 0) as f64;
                 draw_caption_text(
                     backend,
                     gfx,
                     font.as_deref_mut(),
                     o,
                     alpha,
-                    (x, y),
+                    (cx, cy),
                     (lw, lh),
                     filter,
                 );
@@ -1160,6 +1271,7 @@ pub(crate) fn draw_scene<B: RenderBackend>(
             _ => {}
         }
     }
+    backend.set_clip(None);
 
     for (n, w, h) in sizes {
         if let Some(o) = vm.scene.get_mut(&n) {

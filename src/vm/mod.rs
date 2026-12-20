@@ -2510,6 +2510,7 @@ impl Vm {
             "@Hour" => Value::Int(crate::clock::calendar_now().3),
             "@Min" => Value::Int(crate::clock::calendar_now().4),
             "@Sec" => Value::Int(crate::clock::calendar_now().5),
+            "@TickCount" => Value::Int(self.now.round().max(0.0) as i64),
             "StatusSoundON" => Value::Bool(true),
             "StatusSEVolume" => self.lookup("SE音量").cloned().unwrap_or(Value::Int(1000)),
             "ステータスフルスクリーン" => Value::Bool(false),

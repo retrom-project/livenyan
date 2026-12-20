@@ -342,19 +342,35 @@ impl Vm {
                             self.scene.set(&obj, Prop::COLOR, Value::Int(tc as i64));
                         }
                         None => {
+                            let (sw, sh) = (self.opts.screen.0 as i64, self.opts.screen.1 as i64);
+                            let align_tag = self
+                                .scene
+                                .get(&obj)
+                                .map(|o| o.str(Prop::TAG))
+                                .unwrap_or_default();
+                            let realign_cg = |vm: &mut Self, iw: i64, ih: i64| {
+                                vm.scene.set(&obj, Prop::ORIGWIDTH, Value::Int(iw));
+                                vm.scene.set(&obj, Prop::ORIGHEIGHT, Value::Int(ih));
+                                vm.scene.set(&obj, Prop::WIDTH, Value::Int(iw));
+                                vm.scene.set(&obj, Prop::HEIGHT, Value::Int(ih));
+                                if let Some((ax, ay)) = align_tag.split_once(',') {
+                                    let ax = ax.trim();
+                                    let ay = ay.trim();
+                                    if matches!(ax, "L" | "C" | "R") {
+                                        let x = cg_position(Some(&ax.to_string()), sw, iw, "C", "R");
+                                        vm.scene.set(&obj, Prop::LEFT, Value::Int(x));
+                                    }
+                                    if matches!(ay, "T" | "C" | "B") {
+                                        let y = cg_position(Some(&ay.to_string()), sh, ih, "C", "B");
+                                        vm.scene.set(&obj, Prop::TOP, Value::Int(y));
+                                    }
+                                }
+                            };
                             match self.load_lcm_movie(src) {
                                 Ok(Some(movie)) => {
+                                    let (mw, mh) = (movie.width as i64, movie.height as i64);
                                     self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
-                                    self.scene.set(
-                                        &obj,
-                                        Prop::WIDTH,
-                                        Value::Int(movie.width as i64),
-                                    );
-                                    self.scene.set(
-                                        &obj,
-                                        Prop::HEIGHT,
-                                        Value::Int(movie.height as i64),
-                                    );
+                                    realign_cg(self, mw, mh);
                                     self.start_lcm_movie(&obj, movie);
                                     log::debug!(
                                         "CHANGECG {obj:?}: started LiveCinema image timeline"
@@ -372,6 +388,9 @@ impl Vm {
                                 self.assets.request(&r);
                             }
                             self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
+                            if let Some((iw, ih)) = self.slider_asset_size(src) {
+                                realign_cg(self, iw as i64, ih as i64);
+                            }
                             self.watch_anim(&obj, src);
                         }
                     }
@@ -434,11 +453,16 @@ impl Vm {
                         let (iw, ih) = size.map(|(w, h)| (w as i64, h as i64)).unwrap_or((sw, sh));
                         let x = cg_position(args.get(4), sw, iw, "C", "R");
                         let y = cg_position(args.get(5), sh, ih, "C", "B");
+                        let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                        let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
                         props.insert(Prop::SOURCE, Value::Str(src.clone()));
                         props.insert(Prop::LEFT, Value::Int(x));
                         props.insert(Prop::TOP, Value::Int(y));
+                        props.insert(Prop::ORIGWIDTH, Value::Int(iw));
+                        props.insert(Prop::ORIGHEIGHT, Value::Int(ih));
                         props.insert(Prop::WIDTH, Value::Int(iw));
                         props.insert(Prop::HEIGHT, Value::Int(ih));
+                        props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
                         Kind::Image
                     }
                 };
@@ -456,6 +480,7 @@ impl Vm {
                 self.scene.create(&obj, kind, props);
                 if time > 0.0 {
                     self.scene.add_motion(Motion {
+                        name: None,
                         obj: obj.clone(),
                         prop: Prop::ALPHA,
                         from: 0.0,
@@ -463,6 +488,7 @@ impl Vm {
                         start: self.now,
                         dur: time,
                         soft: false,
+                        move_type: 0,
                     });
                 }
                 if let Some(movie) = movie {

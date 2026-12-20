@@ -318,6 +318,7 @@ mod tests {
             ]),
         );
         vm.scene.add_motion(Motion {
+            name: None,
             obj: "slider".into(),
             prop: Prop::LEFT,
             from: 10.0,
@@ -325,6 +326,7 @@ mod tests {
             start: 0.0,
             dur: 100.0,
             soft: false,
+            move_type: 0,
         });
         vm.scene.update(50.0);
         assert!(vm.focus_edit_at(210.0, 25.0));

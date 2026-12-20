@@ -180,7 +180,88 @@ impl Vm {
                 }
             }
         }
-        if !src.is_empty()
+        let is_slider = matches!(
+            kind,
+            CmdType::SliderNew | CmdType::ScrollbarNew | CmdType::GaugeNew
+        );
+        if is_slider {
+            let horizontal = props
+                .get(&Prop::ORIENTATION)
+                .map(Value::as_int)
+                .unwrap_or(0)
+                == 0;
+            let bar = crate::slider::SliderPart::new(
+                self.slider_asset_size(&src),
+                2,
+                horizontal,
+            );
+            let thumb = crate::slider::SliderPart::new(
+                self.slider_asset_size(
+                    props
+                        .get(&Prop::THUMBSOURCE)
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
+                3,
+                horizontal,
+            );
+            let buttons = crate::slider::SliderPart::new(
+                self.slider_asset_size(
+                    props
+                        .get(&Prop::BUTTONSOURCE)
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
+                6,
+                horizontal,
+            );
+            let bar_size = props
+                .get(&Prop::BARSIZE)
+                .map(Value::as_int)
+                .unwrap_or(0);
+            let req_w = props.get(&Prop::WIDTH).map(Value::as_int).unwrap_or(0);
+            let req_h = props.get(&Prop::HEIGHT).map(Value::as_int).unwrap_or(0);
+            let btn_along = buttons
+                .map(|b| if horizontal { b.cell_size.0 } else { b.cell_size.1 } as i64)
+                .unwrap_or(0);
+            let (eff_w, eff_h) = if bar_size > 0 {
+                if horizontal {
+                    (if req_w > 0 { req_w } else { bar_size + btn_along * 2 }, req_h)
+                } else {
+                    (req_w, if req_h > 0 { req_h } else { bar_size + btn_along * 2 })
+                }
+            } else {
+                (req_w, req_h)
+            };
+            let size = crate::slider::slider_size(eff_w, eff_h, horizontal, bar, thumb, buttons);
+            if size.width > 0 {
+                props
+                    .entry(Prop::ORIGWIDTH)
+                    .or_insert(Value::Int(size.width as i64));
+                props.insert(Prop::WIDTH, Value::Int(size.width as i64));
+            }
+            if size.height > 0 {
+                props
+                    .entry(Prop::ORIGHEIGHT)
+                    .or_insert(Value::Int(size.height as i64));
+                props.insert(Prop::HEIGHT, Value::Int(size.height as i64));
+            }
+        } else if let Some(movie) = &movie {
+            props
+                .entry(Prop::ORIGWIDTH)
+                .or_insert(Value::Int(movie.width as i64));
+            props
+                .entry(Prop::ORIGHEIGHT)
+                .or_insert(Value::Int(movie.height as i64));
+            props
+                .entry(Prop::WIDTH)
+                .or_insert(Value::Int(movie.width as i64));
+            props
+                .entry(Prop::HEIGHT)
+                .or_insert(Value::Int(movie.height as i64));
+        } else if !src.is_empty()
             && let Some((w, h)) = self.slider_asset_size(&src)
         {
             props.entry(Prop::ORIGWIDTH).or_insert(Value::Int(w as i64));
@@ -190,7 +271,16 @@ impl Vm {
             props.entry(Prop::WIDTH).or_insert(Value::Int(w as i64));
             props.entry(Prop::HEIGHT).or_insert(Value::Int(h as i64));
         }
+        if kind == CmdType::Cinema {
+            // LiveMaker Cinema components do not expose PR_ALPHA; ignore any ALPHA prop.
+            props.remove(&Prop::ALPHA);
+        }
         self.scene.create(&name, Kind::from_cmd(c.kind), props);
+        if kind == CmdType::Cinema
+            && let Some(obj) = self.scene.get_mut(&name)
+        {
+            obj.is_cinema_component = true;
+        }
         // Después de create: ObjDel deja el slot en Gone y watch_anim no
         // encuentra objeto. Si corre antes, el GAL nuevo nace sin anim y
         // se queda en el frame 0 (las preview de PrevMenu no pasan por aquí).
