@@ -250,7 +250,9 @@ impl<B: RenderBackend> WebSession<B> {
                 if in_bounds(x, y) {
                     self.mouse = (x, y);
                 }
-                self.vm.set_mouse_wheel(delta_y > 0.0, delta_y < 0.0);
+                let up = delta_y > 0.0;
+                let down = delta_y < 0.0;
+                self.vm.set_mouse_wheel(up, down);
                 if delta_y != 0.0
                     && self.vm.modal_menu_interactive()
                     && let Some((name, choices)) = self.vm.modal_menu()
@@ -273,6 +275,9 @@ impl<B: RenderBackend> WebSession<B> {
                         delta_y.round() as i64,
                         &mut self.menu_sel,
                     );
+                } else if up || down {
+                    self.vm
+                        .wheel_at(f64::from(self.mouse.0), f64::from(self.mouse.1), up, down);
                 }
             }
             InputEvent::KeyDown { vk, repeat, text } => {

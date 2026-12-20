@@ -198,6 +198,14 @@ fn draw_edit_text<B: RenderBackend>(
     };
     let width = o.int(Prop::WIDTH, 0).max(1) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(1) as u32;
+    if let Some(bg) = o.get(Prop::COLOR).map(Value::as_int).filter(|c| *c >= 0) {
+        let [r, g, b, _] = tcolor(bg, 255);
+        backend.fill_rect(
+            Rect::new(x as f32, y as f32, width as f32, height as f32),
+            Color::rgba(r, g, b, alpha),
+            Blend::Blend,
+        );
+    }
     let text = o.str(Prop::TEXT);
     let px = o
         .get(Prop::FONTHEIGHT)
@@ -218,8 +226,14 @@ fn draw_edit_text<B: RenderBackend>(
     if stale {
         let items: Vec<TextItem> = text
             .chars()
-            .filter(|c| *c != '\r' && *c != '\n')
-            .map(|c| TextItem::Char(c.to_string()))
+            .filter(|c| *c != '\r')
+            .map(|c| {
+                if c == '\n' {
+                    TextItem::Newline
+                } else {
+                    TextItem::Char(c.to_string())
+                }
+            })
             .collect();
         let img = font.render(&items, width, height, px, color, false);
         if let Ok(texture) = backend.create_texture(img.w, img.h, &img.rgba, filter) {
@@ -238,8 +252,9 @@ fn draw_edit_text<B: RenderBackend>(
     }
     if focused {
         let caret_x = x as f32 + o.int(Prop::CARETX, 0).clamp(0, width as i64) as f32;
+        let caret_h = (px * 1.2).min(height as f32).max(1.0);
         backend.fill_rect(
-            Rect::new(caret_x, y as f32, 1.0, height as f32),
+            Rect::new(caret_x, y as f32, 1.0, caret_h),
             Color::rgba(color[0], color[1], color[2], alpha),
             Blend::Blend,
         );

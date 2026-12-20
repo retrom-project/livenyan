@@ -923,6 +923,7 @@ impl Vm {
         self.quake = None;
         self.slider_drag = None;
         self.hovered_object = None;
+        self.temp_var = None;
 
         // Re-request visual assets & restart repeating BGM / playing Movie channels from restored scene.
         let data = self.assets.data().clone();

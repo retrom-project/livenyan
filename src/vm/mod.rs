@@ -449,8 +449,8 @@ pub struct Vm {
     vfs_image_cache: std::cell::RefCell<HashMap<String, std::sync::Arc<crate::gal::Image>>>,
     /// Tamaño lógico de presentación de texturas SaveScreen almacenadas a tamaño del target.
     vfs_layout: HashMap<String, (u32, u32)>,
-    /// Variable temporal de sistema `@Temp` (`AssignTemp`).
-    temp_val: Value,
+    /// Variable temporal de sistema `@Temp` (`AssignTemp`): nombre de la variable enlazada.
+    temp_var: Option<String>,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -950,7 +950,7 @@ impl Vm {
             pending_savescreen: Vec::new(),
             vfs_image_cache: std::cell::RefCell::new(HashMap::new()),
             vfs_layout: HashMap::new(),
-            temp_val: Value::Empty,
+            temp_var: None,
         };
         // Seed scope-3 status globals from the project's `.lpb` settings table
         // (e.g., `ステータス最終セーブ番号 = -1`, `StatusBGMVolume = 1000`, etc.)
@@ -1074,6 +1074,11 @@ impl Vm {
     fn lookup(&self, name: &str) -> Option<&Value> {
         if name == "@SelStr" {
             Some(&self.selected_string)
+        } else if name == "@Temp" {
+            self.temp_var
+                .as_deref()
+                .filter(|target| *target != "@Temp")
+                .and_then(|target| self.lookup(target))
         } else {
             self.frames
                 .iter()
@@ -1090,6 +1095,14 @@ impl Vm {
     fn assign(&mut self, name: &str, v: Value) {
         if name == "@SelStr" {
             self.selected_string = v;
+            return;
+        }
+        if name == "@Temp" {
+            if let Some(target) = self.temp_var.clone()
+                && target != "@Temp"
+            {
+                self.assign(&target, v);
+            }
             return;
         }
         if name == "@ActiveCompo" {
@@ -1334,7 +1347,10 @@ impl Vm {
             .into_iter()
             .rev()
             .find(|o| {
-                if o.kind != Kind::Edit || !self.scene.effective_visible(o) {
+                if o.kind != Kind::Edit
+                    || o.ignores_mouse(crate::scene::MouseHit::Left)
+                    || !self.scene.effective_visible(o)
+                {
                     return false;
                 }
                 let (left, top) = self.scene.abs_pos(o);
@@ -1981,6 +1997,16 @@ impl Vm {
     pub fn set_mouse_wheel(&mut self, up: bool, down: bool) {
         self.wheel_up |= up;
         self.wheel_down |= down;
+        // LiveMaker maps mouse wheel down to virtual key 256 and wheel up to 257
+        // (`@KeyClick[256]` / `@KeyClick[257]`, used by LiveNovel dialogue & backlog).
+        if down {
+            self.key_clicks.insert(256);
+            self.key_repeats.insert(256);
+        }
+        if up {
+            self.key_clicks.insert(257);
+            self.key_repeats.insert(257);
+        }
     }
 
     pub fn is_hovered(&self, name: &str) -> bool {
@@ -2648,7 +2674,16 @@ impl Vm {
             "@WheelUp" => Value::Bool(self.wheel_up),
             "@WheelDown" => Value::Bool(self.wheel_down),
             "@SelStr" => self.selected_string.clone(),
-            "@Temp" => self.temp_val.clone(),
+            "@Temp" => self
+                .temp_var
+                .as_deref()
+                .filter(|target| *target != "@Temp")
+                .and_then(|target| {
+                    self.lookup(target)
+                        .cloned()
+                        .or_else(|| self.system_var(target))
+                })
+                .unwrap_or(Value::Empty),
             "@ActiveCompo" => Value::Str(self.active_component.clone()),
             "@LClick" => Value::Bool(self.mouse_left_click),
             "@RClick" => Value::Bool(self.mouse_right_click),

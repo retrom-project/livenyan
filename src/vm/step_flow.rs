@@ -390,6 +390,10 @@ impl Vm {
         if all_clear {
             // Stack clear ON: borra todo el stack y todas las auto-destroy.
             self.frames.clear();
+            self.modal_menus.clear();
+            self.queue.clear();
+            self.state = State::Running;
+            self.temp_var = None;
             if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
                 self.state = State::Ended;
             }
@@ -425,6 +429,10 @@ impl Vm {
         });
         self.global_scopes.retain(|_, scope| *scope == 3);
         self.frames.clear();
+        self.modal_menus.clear();
+        self.queue.clear();
+        self.state = State::Running;
+        self.temp_var = None;
         if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
             self.state = State::Ended;
         }

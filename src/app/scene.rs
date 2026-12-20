@@ -546,6 +546,11 @@ fn draw_edit_text(
     };
     let width = o.int(Prop::WIDTH, 0).max(1) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(1) as u32;
+    if let Some(bg) = o.get(Prop::COLOR).map(Value::as_int).filter(|c| *c >= 0) {
+        let [r, g, b, _] = tcolor(bg, 255);
+        canvas.set_draw_color(Color::RGBA(r, g, b, alpha));
+        let _ = canvas.fill_rect(FRect::new(x as f32, y as f32, width as f32, height as f32));
+    }
     let text = o.str(Prop::TEXT);
     let px = o
         .get(Prop::FONTHEIGHT)
@@ -567,7 +572,14 @@ fn draw_edit_text(
     if stale {
         let items: Vec<TextItem> = text
             .chars()
-            .map(|c| TextItem::Char(c.to_string()))
+            .filter(|c| *c != '\r')
+            .map(|c| {
+                if c == '\n' {
+                    TextItem::Newline
+                } else {
+                    TextItem::Char(c.to_string())
+                }
+            })
             .collect();
         let img = font.render(&items, raster.w, raster.h, raster.px, color, false);
         if let Some(texture) = upload(tc, img.w, img.h, &img.rgba, raster.filter) {
@@ -584,8 +596,9 @@ fn draw_edit_text(
     }
     if focused {
         let caret_x = x as f32 + o.int(Prop::CARETX, 0).clamp(0, width as i64) as f32;
+        let caret_h = (px * 1.2).min(height as f32).max(1.0);
         canvas.set_draw_color(Color::RGBA(color[0], color[1], color[2], alpha));
-        let _ = canvas.fill_rect(FRect::new(caret_x, y as f32, 1.0, height as f32));
+        let _ = canvas.fill_rect(FRect::new(caret_x, y as f32, 1.0, caret_h));
     }
     "edit"
 }

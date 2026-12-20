@@ -137,6 +137,57 @@ impl Vm {
         }
     }
 
+    /// Dispatches `Prop::ONWHEELUP` / `Prop::ONWHEELDOWN` on the topmost visible
+    /// hit object under `(x, y)` (falling back to `ROOT`), honoring `IGNOREMOUSE`.
+    pub fn wheel_at(&mut self, x: f64, y: f64, up: bool, down: bool) {
+        if self.modal_menu_interactive() {
+            return;
+        }
+        let mut props = Vec::new();
+        if up {
+            props.push(Prop::ONWHEELUP);
+        }
+        if down {
+            props.push(Prop::ONWHEELDOWN);
+        }
+        for prop in props {
+            let target = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .rev()
+                .find(|object| {
+                    let has_handler = object
+                        .get(prop)
+                        .is_some_and(|v| !v.as_str().trim().is_empty());
+                    if !has_handler
+                        || object.ignores_mouse(crate::scene::MouseHit::Hover)
+                        || !self.scene.effective_visible(object)
+                    {
+                        return false;
+                    }
+                    let (left, top, width, height) = if object.kind == Kind::Slider {
+                        self.slider_bounds(object)
+                    } else {
+                        let (width, height) = pointer_box(self, object);
+                        self.scene.placed_rect(object, width, height)
+                    };
+                    width > 0.0
+                        && height > 0.0
+                        && x >= left
+                        && y >= top
+                        && x < left + width
+                        && y < top + height
+                })
+                .map(|object| object.name.clone());
+            if let Some(name) = target {
+                self.fire(&name, prop, vec![]);
+            } else {
+                self.fire(ROOT, prop, vec![]);
+            }
+        }
+    }
+
     /// Script de escena: el marco más cercano que no es el bucle del cuadro de mensaje.
     fn click_scene(&self) -> &str {
         self.frames
@@ -446,7 +497,6 @@ impl Vm {
                 self.log_click(x, y, false, &name, kind, "drag", false, "");
                 return;
             }
-            self.focus_edit_at(x, y);
         }
         let props: &[u8] = if right {
             &[Prop::ONRBTNUP, Prop::ONRBTNDOWN]
@@ -475,6 +525,57 @@ impl Vm {
             .scene
             .hit_handler_with(x, y, props, mouse_hit, |object| pointer_box(self, object))
             .map(|o| (o.name.clone(), (o.int(Prop::PRIORITY, 0), o.seq)));
+        if !right {
+            let order: Vec<String> = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .map(|o| o.name.clone())
+                .collect();
+            let z_index = |name: &str| order.iter().position(|n| n == name).unwrap_or(0);
+            let edit_hit = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .rev()
+                .find(|o| {
+                    if o.kind != Kind::Edit
+                        || o.ignores_mouse(crate::scene::MouseHit::Left)
+                        || !self.scene.effective_visible(o)
+                    {
+                        return false;
+                    }
+                    let (left, top) = self.scene.abs_pos(o);
+                    let (width, height) =
+                        (o.int(Prop::WIDTH, 0) as f64, o.int(Prop::HEIGHT, 0) as f64);
+                    x >= left && y >= top && x < left + width && y < top + height
+                })
+                .map(|o| o.name.clone());
+            if let Some(edit_name) = edit_hit
+                && menu_hit
+                    .as_ref()
+                    .is_none_or(|(mn, _)| z_index(&edit_name) >= z_index(mn))
+                && object_hit
+                    .as_ref()
+                    .is_none_or(|(oname, _)| z_index(&edit_name) > z_index(oname) || oname == &edit_name)
+            {
+                self.focus_edit_at(x, y);
+                let has_mouse_handler = self.scene.get(&edit_name).is_some_and(|o| {
+                    [Prop::ONLBTNUP, Prop::ONLBTNDOWN]
+                        .iter()
+                        .any(|p| o.get(*p).is_some_and(|v| !v.as_str().trim().is_empty()))
+                });
+                if !has_mouse_handler {
+                    self.mouse_left_click = false;
+                    let kind = self.object_kind_name(&edit_name);
+                    self.log_click(x, y, false, &edit_name, kind, "focus-edit", false, "");
+                    return;
+                }
+            } else if !self.active_component.is_empty() {
+                let old = std::mem::take(&mut self.active_component);
+                self.fire(&old, Prop::ONFOCUSOUT, vec![]);
+            }
+        }
 
         if let Some((n, i)) = menu_hit
             && menu_key.is_some_and(|menu_key| {

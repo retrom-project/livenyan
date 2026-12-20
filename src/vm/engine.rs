@@ -27,12 +27,7 @@ impl Env for Vm {
         Some(match f {
             Func::ASSIGNTEMP => {
                 let name = s(0);
-                let value = self
-                    .lookup(&name)
-                    .cloned()
-                    .or_else(|| self.system_var(&name))
-                    .unwrap_or_default();
-                self.temp_val = value;
+                self.temp_var = (!name.is_empty() && name != "@Temp").then_some(name);
                 Value::Bool(true)
             }
             Func::GETITEM => {

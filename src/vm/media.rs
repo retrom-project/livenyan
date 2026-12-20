@@ -230,6 +230,25 @@ impl Vm {
     }
     pub(crate) fn start_play(&mut self, target: &str, plan: Vec<Pending>) {
         let now = self.now;
+        // LiveMaker `TextIns` replaces the target message box's previous text and
+        // pending playback (an empty `TpWord` clears the box).
+        if let Some(o) = self.scene.get_mut(target) {
+            o.text.clear();
+            o.shown = 0;
+            o.scroll_y = 0;
+            o.text_rev += 1;
+            o.props.insert(Prop::TEXT, Value::Str(String::new()));
+            o.play = None;
+        }
+        if plan.is_empty() {
+            if let Some(o) = self.scene.get_mut(target) {
+                o.props.insert(Prop::PLAYING, Value::Bool(false));
+                o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                o.props.insert(Prop::INDEX, Value::Int(0));
+                o.props.insert(Prop::COUNT, Value::Int(0));
+            }
+            return;
+        }
         let page_breaks = plan
             .iter()
             .filter(|item| matches!(item, Pending::Click))
@@ -240,27 +259,23 @@ impl Vm {
             .take_while(|item| !matches!(item, Pending::Click))
             .any(|item| matches!(item, Pending::Text { .. }));
         let added_pages = (page_breaks + usize::from(trailing_text)).max(1) as i64;
-        let had_play = self.play_of(target).is_some_and(|p| {
-            p.pos < p.cur.len() || !p.plan.is_empty() || p.waiting_click
-        });
         let mut plan = plan;
         // If no preceding events/waits gate the first text chunk (simple single-chunk TextIns),
         // record its leading history immediately so scripts querying history right after TextIns
         // see it, while keeping multi-page chunks after PAUSE/PAGE/MESON incremental.
-        let mut immediate_history = Vec::new();
-        if !had_play {
-            let mut idx = 0;
-            while idx < plan.len() {
-                if matches!(plan[idx], Pending::History { .. }) {
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            if idx > 0 {
-                immediate_history = plan.drain(0..idx).collect();
+        let mut idx = 0;
+        while idx < plan.len() {
+            if matches!(plan[idx], Pending::History { .. }) {
+                idx += 1;
+            } else {
+                break;
             }
         }
+        let immediate_history: Vec<Pending> = if idx > 0 {
+            plan.drain(0..idx).collect()
+        } else {
+            Vec::new()
+        };
         for pending in immediate_history {
             if let Pending::History {
                 page,
@@ -281,13 +296,8 @@ impl Vm {
         if let Some(o) = self.scene.get_mut(target) {
             o.props.insert(Prop::PLAYING, Value::Bool(true));
             o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
-            if !had_play {
-                o.props.insert(Prop::INDEX, Value::Int(0));
-                o.props.insert(Prop::COUNT, Value::Int(added_pages));
-            } else {
-                let prev = o.int(Prop::COUNT, 0);
-                o.props.insert(Prop::COUNT, Value::Int(prev + added_pages));
-            }
+            o.props.insert(Prop::INDEX, Value::Int(0));
+            o.props.insert(Prop::COUNT, Value::Int(added_pages));
         }
     }
 
@@ -767,7 +777,12 @@ impl Vm {
                 .map(|v| v.as_f64())
                 .unwrap_or(0.0)
                 .max(1.0);
-            let repeat = o.get(Prop::REPEAT).is_some_and(|v| v.truthy());
+            // LiveMaker Timer repeats unless explicitly one-shot (`REPEAT=0` or `AUTOSCRAP=1`).
+            // Preserve one-shot default when neither `REPEAT` nor `AUTOSCRAP` is specified.
+            let repeat = match o.get(Prop::REPEAT) {
+                Some(v) => v.truthy(),
+                None => o.get(Prop::AUTOSCRAP).is_some_and(|v| !v.truthy()),
+            };
             if !self.fire(&n, Prop::ONPLAYEND, vec![]) {
                 let _ = self.fire(&n, Prop::ONNOTIFY, vec![]);
             }

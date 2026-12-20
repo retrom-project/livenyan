@@ -69,7 +69,7 @@ impl Kind {
             CmdType::BoxNew => Kind::Box,
             CmdType::TileNew => Kind::Tile,
             CmdType::Button => Kind::Button,
-            CmdType::EditNew => Kind::Edit,
+            CmdType::EditNew | CmdType::MemoNew => Kind::Edit,
             CmdType::Caption | CmdType::CGCaption => Kind::Caption,
             CmdType::SliderNew | CmdType::ScrollbarNew | CmdType::GaugeNew => Kind::Slider,
             CmdType::Menu | CmdType::PrevMenuNew => Kind::Menu,

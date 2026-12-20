@@ -160,7 +160,7 @@ impl Vm {
         }
         if matches!(
             kind,
-            CmdType::ParticleNew | CmdType::FireNew | CmdType::MemoNew | CmdType::WaveNew
+            CmdType::ParticleNew | CmdType::FireNew | CmdType::WaveNew
         ) {
             self.warn(
                 &format!("unimpl:cmd {} (placeholder)", c.name()),

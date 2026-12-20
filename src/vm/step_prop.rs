@@ -60,6 +60,17 @@ impl Vm {
             self.clear_clock(obj);
             self.watch_anim(obj, &src);
         }
+        let v = if kind == Kind::Slider && p == Prop::VALUE {
+            if let Some(existing) = self.scene.get(obj) {
+                let min = existing.int(Prop::MIN, 0);
+                let max = existing.int(Prop::MAX, 100);
+                Value::Int(v.as_int().clamp(min.min(max), min.max(max)))
+            } else {
+                v
+            }
+        } else {
+            v
+        };
         let clear_text_pause = p == Prop::TEXTPAUSED && !v.truthy();
         let advance_message_page = p == Prop::INDEX && kind == Kind::Message;
         let show = p == Prop::VISIBLE && v.truthy();

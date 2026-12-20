@@ -2913,3 +2913,333 @@ fn status_flush_defers_during_wait_until_transition_and_flushes_when_idle() {
         "empty call stack at root is safe for background status flush"
     );
 }
+
+#[test]
+fn full_clear_flip_deletes_message_ui_subtrees_even_same_cohort_and_with_sound() {
+    let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
+    // Simulate a custom System Menu created in the current cohort (never marked
+    // presented because it contains a child MesNew) plus a click Sound created
+    // right before the reset Flip, plus a stale plate whose object is no longer on_back.
+    vm.scene.create("stale_bg", Kind::Image, HashMap::new());
+    vm.plates.push(["stale_bg".to_string()].into_iter().collect());
+    vm.scene.create("menu_bg", Kind::Movie, HashMap::new());
+    vm.scene.create(
+        "menu_tip",
+        Kind::Message,
+        HashMap::from([(Prop::PARENT, Value::Str("menu_bg".into()))]),
+    );
+    vm.scene.create("shield", Kind::Box, HashMap::new());
+    vm.scene.mark_presented(&["stale_bg".into(), "shield".into()]);
+    vm.scene
+        .create("click_se", Kind::Other(CmdType::Sound as u8), HashMap::new());
+
+    vm.step_flip(&flip_command(1, 0, true, 1, &[]));
+    assert!(
+        vm.scene.get("menu_bg").is_none(),
+        "same-cohort menu owning a tooltip MesNew must be deleted by full-clear Flip"
+    );
+    assert!(vm.scene.get("menu_tip").is_none());
+    assert!(vm.scene.get("shield").is_none());
+    assert!(vm.scene.get("stale_bg").is_none());
+}
+
+#[test]
+fn assign_temp_aliases_reads_writes_and_indexed_arrays_without_polluting_globals() {
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("st1".into(), 3);
+    vm.globals.insert("st1".into(), Value::Int(1));
+    vm.global_scopes.insert("rk189".into(), 3);
+    vm.globals.insert("rk189".into(), Value::Int(0));
+    vm.globals.insert(
+        "arr".into(),
+        Value::Array(vec![Value::Int(10), Value::Int(20)]),
+    );
+
+    // AssignTemp("st1"); @Temp = 4 writes directly to st1 without creating globals["@Temp"].
+    let bind_st1 = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("st1".into())],
+        }],
+    };
+    let _ = eval(&bind_st1, &mut vm);
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Int(1)));
+    vm.status_dirty = false;
+    vm.assign("@Temp", Value::Int(4));
+    assert_eq!(vm.globals.get("st1"), Some(&Value::Int(4)));
+    assert!(vm.status_dirty, "writing scope-3 alias via @Temp must mark status_dirty");
+    assert!(
+        !vm.globals.contains_key("@Temp"),
+        "@Temp must never be stored as a literal global variable"
+    );
+
+    // Rebinding to rk189 reads rk189 (0), not stale 4.
+    let bind_rk = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("rk189".into())],
+        }],
+    };
+    let _ = eval(&bind_rk, &mut vm);
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Int(0)));
+
+    // Indexed array read/write through @Temp[1] = 99 updates arr[1].
+    let bind_arr = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("arr".into())],
+        }],
+    };
+    let _ = eval(&bind_arr, &mut vm);
+    let set_idx = LiveParser {
+        entries: vec![
+            crate::lsb::OpeData {
+                op: crate::lsb::op::DIMTO,
+                name: "____slot".into(),
+                func: None,
+                operands: vec![Param::Var("@Temp".into()), Param::Int(1)],
+            },
+            crate::lsb::OpeData {
+                op: crate::lsb::op::TO,
+                name: "____slot".into(),
+                func: None,
+                operands: vec![Param::Int(99)],
+            },
+        ],
+    };
+    let _ = eval(&set_idx, &mut vm);
+    assert_eq!(
+        vm.globals.get("arr"),
+        Some(&Value::Array(vec![Value::Int(10), Value::Int(99)]))
+    );
+}
+
+#[test]
+fn text_ins_replaces_previous_text_and_empty_text_ins_clears() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "tip",
+        Kind::Message,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    let make_plan = |s: &str| {
+        if s.is_empty() {
+            vec![]
+        } else {
+            vec![crate::scene::Pending::Text {
+                items: s
+                    .chars()
+                    .map(|ch| crate::scene::TextItem::Char(ch.to_string()))
+                    .collect(),
+                already_read: false,
+            }]
+        }
+    };
+    vm.start_play("tip", make_plan("First tooltip"));
+    vm.now = 10_000.0;
+    vm.update_plays();
+    assert_eq!(vm.scene.get("tip").unwrap().str(Prop::TEXT), "First tooltip");
+
+    vm.start_play("tip", make_plan("Second tooltip"));
+    vm.now = 20_000.0;
+    vm.update_plays();
+    assert_eq!(
+        vm.scene.get("tip").unwrap().str(Prop::TEXT),
+        "Second tooltip",
+        "TextIns without prior TextClr on same target must replace rather than append"
+    );
+
+    vm.start_play("tip", make_plan(""));
+    assert_eq!(
+        vm.scene.get("tip").unwrap().str(Prop::TEXT),
+        "",
+        "Empty TextIns must clear existing text"
+    );
+    assert!(
+        !vm.scene
+            .get("tip")
+            .unwrap()
+            .get(Prop::PLAYING)
+            .is_some_and(Value::truthy)
+    );
+}
+
+#[test]
+fn mouse_wheel_sets_virtual_key_clicks_dispatches_onwheel_and_clamps_scrollbar() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "panel",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::IGNOREMOUSE, Value::Int(2)), // IM_CLICK: still receives wheel/hover
+            (Prop::ONWHEELUP, Value::Str("wheel_up.lsc".into())),
+            (Prop::ONWHEELDOWN, Value::Str("wheel_down.lsc".into())),
+        ]),
+    );
+    vm.scene.create(
+        "sb",
+        Kind::Slider,
+        HashMap::from([
+            (Prop::MIN, Value::Int(0)),
+            (Prop::MAX, Value::Int(100)),
+            (Prop::VALUE, Value::Int(50)),
+        ]),
+    );
+
+    vm.set_mouse_wheel(true, false);
+    assert!(vm.key_clicks.contains(&257), "wheel up must set @KeyClick[257]");
+    assert!(vm.key_repeats.contains(&257));
+    vm.wheel_at(50.0, 50.0, true, false);
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].obj, "panel");
+    assert_eq!(vm.queue[0].prop, Prop::ONWHEELUP);
+
+    vm.queue.clear();
+    vm.set_mouse_wheel(false, true);
+    assert!(vm.key_clicks.contains(&256), "wheel down must set @KeyClick[256]");
+    vm.wheel_at(50.0, 50.0, false, true);
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].prop, Prop::ONWHEELDOWN);
+
+    vm.apply_set_prop("sb", Prop::VALUE, Value::Int(-25));
+    assert_eq!(vm.scene.get("sb").unwrap().int(Prop::VALUE, -1), 0);
+    vm.apply_set_prop("sb", Prop::VALUE, Value::Int(250));
+    assert_eq!(vm.scene.get("sb").unwrap().int(Prop::VALUE, -1), 100);
+}
+
+#[test]
+fn memo_new_creates_editable_kind_edit_without_placeholder_warning() {
+    let mut vm = fixture_vm();
+    assert_eq!(Kind::from_cmd(CmdType::MemoNew as u8), Kind::Edit);
+    let str_expr = |s: &str| LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::TO,
+            name: String::new(),
+            func: None,
+            operands: vec![Param::Str(s.into())],
+        }],
+    };
+    let int_expr = |n: i32| LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::TO,
+            name: String::new(),
+            func: None,
+            operands: vec![Param::Int(n)],
+        }],
+    };
+    vm.scene.create(
+        "shield_parent",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::PRIORITY, Value::Int(200_000)),
+            (Prop::WIDTH, Value::Int(960)),
+            (Prop::HEIGHT, Value::Int(540)),
+        ]),
+    );
+    let cmd = Command {
+        kind: CmdType::MemoNew as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components",
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, str_expr("memo1")),
+                (Prop::PARENT, str_expr("shield_parent")),
+                (Prop::WIDTH, int_expr(300)),
+                (Prop::HEIGHT, int_expr(200)),
+                (Prop::PRIORITY, int_expr(2000)),
+                (Prop::VISIBLE, int_expr(1)),
+                (Prop::TEXT, str_expr("hello\nworld")),
+            ]),
+        )],
+    };
+    vm.step_obj_new(CmdType::MemoNew, &cmd);
+    let obj = vm.scene.get("memo1").expect("memo1 created");
+    assert_eq!(obj.kind, Kind::Edit);
+    assert_eq!(obj.str(Prop::TEXT), "hello\nworld");
+    assert!(
+        !vm.unimpl.keys().any(|k| k.contains("MemoNew")),
+        "MemoNew must not log an unimplemented placeholder warning"
+    );
+
+    // Even when an underlying Message box has a higher raw local PRIORITY (5000 > 2000),
+    // memo1 is drawn above it via shield_parent (PRIORITY=200000) and must consume clicks.
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::PRIORITY, Value::Int(5000)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(400)),
+            (Prop::ONNOTIFY, Value::Str("notify.lsc".into())),
+        ]),
+    );
+    vm.scene.get_mut("msg").unwrap().play = Some(crate::scene::Playback {
+        waiting_click: true,
+        ..Default::default()
+    });
+    vm.set_mouse_button(false, true);
+    vm.click_at(50.0, 50.0, false);
+    assert_eq!(vm.active_edit_name(), Some("memo1"));
+    assert!(
+        vm.scene
+            .get("msg")
+            .unwrap()
+            .play
+            .as_ref()
+            .unwrap()
+            .waiting_click,
+        "clicking MemoNew must not fall through to advance underlying dialogue"
+    );
+}
+
+#[test]
+fn timer_with_autoscrap_false_repeats_without_explicit_repeat_prop() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "watch_timer",
+        Kind::Other(CmdType::Timer as u8),
+        HashMap::from([
+            (Prop::DELAY, Value::Int(0)),
+            (Prop::PAUSED, Value::Bool(false)),
+            (Prop::AUTOSCRAP, Value::Bool(false)),
+            (Prop::ONNOTIFY, Value::Str("watch.lsc".into())),
+        ]),
+    );
+    vm.now = 10.0;
+    vm.timers.insert(
+        "watch_timer".into(),
+        TimerState {
+            due_at: 10.0,
+            paused_at: None,
+        },
+    );
+
+    vm.update_timers();
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].prop, Prop::ONNOTIFY);
+    assert!(
+        vm.timers.contains_key("watch_timer"),
+        "Timer with AUTOSCRAP=0 must remain scheduled for subsequent ticks"
+    );
+
+    vm.queue.clear();
+    vm.now = 26.0;
+    vm.update_timers();
+    assert_eq!(vm.queue.len(), 1);
+    assert!(vm.timers.contains_key("watch_timer"));
+}

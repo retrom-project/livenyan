@@ -188,32 +188,43 @@ impl Vm {
     }
 
     fn plan_flip(&mut self, stay: bool, delete: bool, targets: &[String]) -> super::FlipPlan {
-        let shown = if targets.is_empty() {
-            self.plate_names()
-        } else {
-            self.scene.names()
-        };
         let frame = self.scene.cohort();
+        let is_visual = |kind: crate::scene::Kind| {
+            matches!(
+                kind,
+                crate::scene::Kind::Image
+                    | crate::scene::Kind::Message
+                    | crate::scene::Kind::Box
+                    | crate::scene::Kind::Tile
+                    | crate::scene::Kind::Button
+                    | crate::scene::Kind::Slider
+                    | crate::scene::Kind::Edit
+                    | crate::scene::Kind::Caption
+                    | crate::scene::Kind::Menu
+                    | crate::scene::Kind::Movie
+            )
+        };
         let mut fresh: Vec<String> = if targets.is_empty() {
             let keep = self.scene.message_ui_names();
             self.scene
                 .live()
                 .filter(|object| {
-                    self.scene.born(&object.name) == frame
+                    is_visual(object.kind)
+                        && self.scene.born(&object.name) == frame
                         && !self.scene.was_presented(&object.name)
                         && !keep.contains(&object.name)
                 })
                 .map(|object| object.name.clone())
                 .collect()
         } else {
-            shown
-                .iter()
+            self.scene
+                .names()
+                .into_iter()
                 .filter(|name| {
                     self.scene.born(name) == frame
                         && !self.scene.was_presented(name)
                         && (stay || !flip_specified(&self.scene, name, targets))
                 })
-                .cloned()
                 .collect()
         };
         // Same-cohort ancestors of freshly created objects (e.g. a menu background
@@ -236,11 +247,37 @@ impl Vm {
             idx += 1;
         }
         let mut restore: Vec<String> = if fresh.is_empty() {
-            self.plates.pop().unwrap_or_default().into_iter().collect()
+            let mut popped = Vec::new();
+            while let Some(plate) = self.plates.pop() {
+                let live_back: Vec<String> = plate
+                    .into_iter()
+                    .filter(|name| self.scene.on_back(name))
+                    .collect();
+                if !live_back.is_empty() {
+                    popped = live_back;
+                    break;
+                }
+            }
+            popped
         } else {
             Vec::new()
         };
-        let message_ui = self.scene.message_ui_names();
+        // An empty-target FL_STAY + Delete Flip with neither fresh components nor
+        // a parked plate to restore (e.g. `ノベルシステム\■リセット.lsb`) is a
+        // full-scene wipe and must also clear message-box subtrees such as custom
+        // menus containing a tooltip `MesNew`.
+        let full_clear =
+            targets.is_empty() && stay && delete && fresh.is_empty() && restore.is_empty();
+        let message_ui = if full_clear {
+            std::collections::HashSet::new()
+        } else {
+            self.scene.message_ui_names()
+        };
+        let shown = if targets.is_empty() && !full_clear {
+            self.plate_names()
+        } else {
+            self.scene.names()
+        };
         restore.extend(
             message_ui
                 .iter()
@@ -252,12 +289,13 @@ impl Vm {
         let park: Vec<String> = shown
             .into_iter()
             .filter(|name| {
-                !fresh_set.contains(name)
-                    && (self.scene.born(name) != frame
-                        || self.scene.was_presented(name)
-                        || (!stay
-                            && !targets.is_empty()
-                            && flip_specified(&self.scene, name, targets)))
+                full_clear
+                    || (!fresh_set.contains(name)
+                        && (self.scene.born(name) != frame
+                            || self.scene.was_presented(name)
+                            || (!stay
+                                && !targets.is_empty()
+                                && flip_specified(&self.scene, name, targets))))
             })
             .filter(|name| {
                 let selected = flip_specified(&self.scene, name, targets);
