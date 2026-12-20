@@ -325,7 +325,11 @@ pub fn prepare_display_items(items: &[TextItem]) -> Cow<'_, [TextItem]> {
     if guard.codepage.is_none() && guard.replacements.is_empty() {
         return Cow::Borrowed(items);
     }
-    if !guard.replacements.is_empty() && !items.iter().any(|i| matches!(i, TextItem::Image { .. })) {
+    if !guard.replacements.is_empty()
+        && !items
+            .iter()
+            .any(|i| matches!(i, TextItem::Image { .. } | TextItem::Style(_)))
+    {
         let mut joined = String::new();
         for item in items {
             match item {
@@ -337,7 +341,7 @@ pub fn prepare_display_items(items: &[TextItem]) -> Cow<'_, [TextItem]> {
                         }
                     }
                 }
-                TextItem::Image { .. } => {}
+                TextItem::Image { .. } | TextItem::Style(_) => {}
             }
         }
         if let Some(replaced) = guard.replacements.get(&joined) {
@@ -680,11 +684,11 @@ impl TextRenderer {
 
     pub fn size_for_cell_height(&self, height: f32) -> f32 {
         match &self.backend {
-            FontBackend::Outline { primary: font, .. } => {
-                use ab_glyph::{Font, ScaleFont};
-                let scaled = font.as_scaled(1.0);
-                em_size_for_cell_height(height, scaled.ascent() - scaled.descent())
-                    * self.outline_size_scale
+            FontBackend::Outline { .. } => {
+                // LiveMaker FONTHEIGHT maps directly to Windows GDI CreateFont(-FONTHEIGHT),
+                // i.e. the EM square height. Dividing by Noto Sans CJK's hhea ratio (1.448)
+                // shrank glyphs by ~31% relative to native Windows rendering.
+                (height * self.outline_size_scale).max(1.0)
             }
             // Pixel: `px` = altura de celda pedida; el raster escala desde cell_height nativo.
             FontBackend::Pixel { .. } => height,
@@ -692,14 +696,28 @@ impl TextRenderer {
     }
 
     pub fn measure_text_width(&mut self, text: &str, px: f32) -> f32 {
-        let prepared = prepare_display_text(text);
-        self.measure_text_width_raw(&prepared, px)
+        self.measure_text_width_styled(text, px, 0)
     }
 
-    pub(crate) fn measure_text_width_raw(&mut self, text: &str, px: f32) -> f32 {
+    pub fn measure_text_width_styled(&mut self, text: &str, px: f32, font_style: u8) -> f32 {
+        let prepared = prepare_display_text(text);
+        self.measure_text_width_raw_styled(&prepared, px, font_style)
+    }
+
+    pub(crate) fn measure_text_width_raw_styled(
+        &mut self,
+        text: &str,
+        px: f32,
+        font_style: u8,
+    ) -> f32 {
+        let bold_extra = if (font_style & STYLE_BOLD) != 0 {
+            bold_extra_advance(px)
+        } else {
+            0.0
+        };
         text.chars()
             .filter(|&c| c != '\r' && c != '\n')
-            .map(|character| self.glyph(character, px).advance)
+            .map(|character| self.glyph(character, px).advance + bold_extra)
             .sum()
     }
 
@@ -724,49 +742,163 @@ impl TextRenderer {
         line_space: f32,
         images: &HashMap<String, Arc<crate::gal::Image>>,
     ) -> (f32, f32) {
+        self.pen_after_styled(items, width, px, line_space, 0, images)
+    }
+
+    /// Pluma al final del texto con `line_space` y `font_style` explícitos (idéntico al layout de render).
+    pub fn pen_after_styled(
+        &mut self,
+        items: &[TextItem],
+        width: f32,
+        px: f32,
+        line_space: f32,
+        font_style: u8,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> (f32, f32) {
         let prepared = prepare_display_items(items);
         let (_, line_h) = self.line_metrics(px);
         let line_step = (line_h + line_space.max(0.0)).max(1.0);
-        let w = width.max(1.0);
-        let (mut x, mut y) = (0.0f32, 0.0f32);
-        for item in prepared.iter() {
+        let lines = self.layout_items(&prepared, width.max(1.0), px, line_h, font_style, images);
+        let last_idx = lines.len().saturating_sub(1);
+        let x = lines.last().map(|l| l.width).unwrap_or(0.0);
+        let y = last_idx as f32 * line_step;
+        (x, y)
+    }
+
+    /// Total rendered pixel height of `items` wrapped to `width` (for `@HistoryCount` / `CallHist`).
+    pub fn measure_total_height(
+        &mut self,
+        items: &[TextItem],
+        width: f32,
+        px: f32,
+        line_space: f32,
+        font_style: u8,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> u32 {
+        if items.is_empty() {
+            return 0;
+        }
+        let prepared = prepare_display_items(items);
+        let (_, line_h) = self.line_metrics(px);
+        let line_step = (line_h + line_space.max(0.0)).max(1.0);
+        let lines = self.layout_items(&prepared, width.max(1.0), px, line_h, font_style, images);
+        (lines.len() as f32 * line_step).ceil().max(0.0) as u32
+    }
+
+    fn layout_items(
+        &mut self,
+        items: &[TextItem],
+        max_w: f32,
+        px: f32,
+        line_h: f32,
+        base_style: u8,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> Vec<LayoutLine> {
+        let mut lines = vec![LayoutLine::default()];
+        let mut cur_color: Option<u32> = None;
+        let mut cur_style: u8 = base_style;
+        let push_char = |lines: &mut Vec<LayoutLine>,
+                         ch: char,
+                         advance: f32,
+                         color: Option<u32>,
+                         style: u8| {
+            let elem = LayoutElem::Char {
+                ch,
+                advance,
+                color,
+                font_style: style,
+            };
+            let line = lines.last_mut().unwrap();
+            if line.width + advance > max_w && !line.elems.is_empty() {
+                // CJK kinsoku (行頭禁則): avoid starting a wrapped line with a closing bracket
+                // or punctuation mark by pulling the preceding non-kinsoku char onto the new line.
+                if is_kinsoku_line_start(ch) && line.elems.len() >= 2 {
+                    let mut moved = Vec::new();
+                    while line.elems.len() >= 2 && moved.len() < 2 {
+                        let prev = line.elems.pop().unwrap();
+                        line.width -= prev.advance();
+                        let keep_pulling = matches!(
+                            prev,
+                            LayoutElem::Char { ch: pc, .. } if is_kinsoku_line_start(pc)
+                        );
+                        moved.push(prev);
+                        if !keep_pulling {
+                            break;
+                        }
+                    }
+                    moved.reverse();
+                    let mut next_line = LayoutLine::default();
+                    for m in moved {
+                        next_line.width += m.advance();
+                        next_line.elems.push(m);
+                    }
+                    next_line.width += advance;
+                    next_line.elems.push(elem);
+                    lines.push(next_line);
+                } else {
+                    lines.push(LayoutLine {
+                        width: advance,
+                        elems: vec![elem],
+                    });
+                }
+            } else {
+                line.width += advance;
+                line.elems.push(elem);
+            }
+        };
+
+        for item in items {
             match item {
                 TextItem::Newline => {
-                    x = 0.0;
-                    y += line_step;
+                    lines.push(LayoutLine::default());
+                }
+                TextItem::Style(st) => {
+                    cur_color = st.color;
+                    cur_style = st.font_style.unwrap_or(base_style);
                 }
                 TextItem::Char(text) => {
-                    for character in text.chars() {
-                        if character == '\r' {
+                    let bold_extra = if (cur_style & STYLE_BOLD) != 0 {
+                        bold_extra_advance(px)
+                    } else {
+                        0.0
+                    };
+                    for c in text.chars() {
+                        if c == '\r' {
                             continue;
                         }
-                        if character == '\n' {
-                            x = 0.0;
-                            y += line_step;
+                        if c == '\n' {
+                            lines.push(LayoutLine::default());
                             continue;
                         }
-                        let advance = self.glyph(character, px).advance;
-                        if x + advance > w && x > 0.0 {
-                            x = 0.0;
-                            y += line_step;
-                        }
-                        x += advance;
+                        let advance = self.glyph(c, px).advance + bold_extra;
+                        push_char(&mut lines, c, advance, cur_color, cur_style);
                     }
                 }
-                TextItem::Image { source, .. } => {
+                TextItem::Image { source, align } => {
                     let Some(image) = images.get(source) else {
                         continue;
                     };
-                    let advance = inline_image_size(image, line_h).0;
-                    if x + advance > w && x > 0.0 {
-                        x = 0.0;
-                        y += line_step;
+                    let (iw, ih) = inline_image_size(image, line_h);
+                    let elem = LayoutElem::Image {
+                        source: source.clone(),
+                        align: *align,
+                        w: iw,
+                        h: ih,
+                    };
+                    let line = lines.last_mut().unwrap();
+                    if line.width + iw > max_w && !line.elems.is_empty() {
+                        lines.push(LayoutLine {
+                            width: iw,
+                            elems: vec![elem],
+                        });
+                    } else {
+                        line.width += iw;
+                        line.elems.push(elem);
                     }
-                    x += advance;
                 }
             }
         }
-        (x, y)
+        lines
     }
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
@@ -774,8 +906,9 @@ impl TextRenderer {
             FontBackend::Outline { primary: font, .. } => {
                 use ab_glyph::{Font, ScaleFont};
                 let sf = font.as_scaled(px);
-                let ascent = sf.ascent();
-                let line_h = (sf.ascent() - sf.descent() + sf.line_gap()).max(px) * 1.1;
+                // Clamp Noto CJK's oversized hhea ascent (1.16*em) to match GDI CJK baseline.
+                let ascent = sf.ascent().min(px * 0.88);
+                let line_h = px.max(1.0);
                 (ascent, line_h)
             }
             FontBackend::Pixel { font, .. } => {
@@ -785,7 +918,7 @@ impl TextRenderer {
                     1.0
                 };
                 let ascent = f32::from(font.ascent) * scale;
-                (ascent, px * 1.1)
+                (ascent, px.max(1.0))
             }
         }
     }
@@ -864,11 +997,7 @@ impl TextRenderer {
                         cov: g.cov,
                     }
                 } else if let Some((primary, secondary)) = fallback {
-                    use ab_glyph::{Font, ScaleFont};
-                    let scaled = primary.as_scaled(1.0);
-                    let outline_px =
-                        em_size_for_cell_height(px, scaled.ascent() - scaled.descent());
-                    Self::rasterize_outline(primary, secondary.as_ref(), c, outline_px)
+                    Self::rasterize_outline(primary, secondary.as_ref(), c, px)
                 } else {
                     Glyph {
                         advance: 0.0,
@@ -1004,112 +1133,182 @@ impl TextRenderer {
         align: u8,
         images: &HashMap<String, Arc<crate::gal::Image>>,
     ) -> Rendered {
+        self.render_styled_raw(
+            items,
+            w,
+            h,
+            px,
+            line_space,
+            color,
+            0,
+            shadow,
+            shadow_color,
+            border,
+            border_color,
+            align,
+            0,
+            images,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_styled(
+        &mut self,
+        items: &[TextItem],
+        w: u32,
+        h: u32,
+        px: f32,
+        line_space: f32,
+        color: [u8; 4],
+        font_style: u8,
+        shadow: bool,
+        shadow_color: [u8; 4],
+        border: bool,
+        border_color: [u8; 4],
+        align: u8,
+        scroll_y: i32,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> Rendered {
+        let prepared = prepare_display_items(items);
+        self.render_styled_raw(
+            &prepared,
+            w,
+            h,
+            px,
+            line_space,
+            color,
+            font_style,
+            shadow,
+            shadow_color,
+            border,
+            border_color,
+            align,
+            scroll_y,
+            images,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_styled_raw(
+        &mut self,
+        items: &[TextItem],
+        w: u32,
+        h: u32,
+        px: f32,
+        line_space: f32,
+        color: [u8; 4],
+        font_style: u8,
+        shadow: bool,
+        shadow_color: [u8; 4],
+        border: bool,
+        border_color: [u8; 4],
+        align: u8,
+        scroll_y: i32,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> Rendered {
         let (w, h) = (w.max(1), h.max(1));
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         let (ascent, line_h) = self.line_metrics(px);
         let line_step = (line_h + line_space.max(0.0)).max(1.0);
-        let mut line_widths = vec![0.0f32];
-        for item in items {
-            match item {
-                TextItem::Newline => line_widths.push(0.0),
-                TextItem::Char(text) => {
-                    for c in text.chars() {
-                        if c == '\r' {
+        let lines = self.layout_items(items, w as f32, px, line_h, font_style, images);
+
+        let blend_px = |rgba: &mut [u8], px_: i32, py_: i32, cov: u32, col: [u8; 4]| {
+            if cov == 0 || px_ < 0 || py_ < 0 || px_ >= w as i32 || py_ >= h as i32 {
+                return;
+            }
+            let o = ((py_ as u32 * w + px_ as u32) * 4) as usize;
+            let sa = cov * col[3] as u32 / 255;
+            let da = rgba[o + 3] as u32;
+            let oa = sa + da * (255 - sa) / 255;
+            if oa == 0 {
+                return;
+            }
+            for c in 0..3 {
+                rgba[o + c] = ((col[c] as u32 * sa
+                    + rgba[o + c] as u32 * da * (255 - sa) / 255)
+                    / oa) as u8;
+            }
+            rgba[o + 3] = oa as u8;
+        };
+
+        let blit_glyph =
+            |rgba: &mut [u8], g: &Glyph, pen_x: f32, top: f32, col: [u8; 4], style: u8| {
+                let bold = (style & STYLE_BOLD) != 0;
+                let italic = (style & STYLE_ITALIC) != 0;
+                let baseline = (top + ascent).round() as i32;
+                let base_gx = pen_x.round() as i32 + g.ox;
+                let base_gy = baseline + g.oy;
+                let passes: &[i32] = if bold { &[0, 1] } else { &[0] };
+                for &dx_pass in passes {
+                    for row in 0..g.h {
+                        let py_ = base_gy + row as i32;
+                        if py_ < 0 || py_ >= h as i32 {
                             continue;
                         }
-                        if c == '\n' {
-                            line_widths.push(0.0);
-                            continue;
-                        }
-                        let advance = self.glyph(c, px).advance;
-                        let line = line_widths.last_mut().unwrap();
-                        if *line + advance > w as f32 && *line > 0.0 {
-                            line_widths.push(advance);
+                        let shear = if italic {
+                            ((baseline - py_) as f32 * 0.22).round() as i32
                         } else {
-                            *line += advance;
+                            0
+                        };
+                        for colx in 0..g.w {
+                            let cov = g.cov[row * g.w + colx] as u32;
+                            if cov == 0 {
+                                continue;
+                            }
+                            let px_ = base_gx + colx as i32 + dx_pass + shear;
+                            blend_px(rgba, px_, py_, cov, col);
                         }
                     }
                 }
-                TextItem::Image { source, .. } => {
-                    if let Some(image) = images.get(source) {
-                        let advance = inline_image_size(image, line_h).0;
-                        let line = line_widths.last_mut().unwrap();
-                        if *line + advance > w as f32 && *line > 0.0 {
-                            line_widths.push(advance);
-                        } else {
-                            *line += advance;
-                        }
-                    }
+            };
+
+        let draw_hline = |rgba: &mut [u8], x0: i32, x1: i32, y0: i32, thick: i32, col: [u8; 4]| {
+            let x_start = x0.max(0);
+            let x_end = x1.min(w as i32);
+            if x_start >= x_end {
+                return;
+            }
+            for dy in 0..thick.max(1) {
+                let py_ = y0 + dy;
+                if py_ < 0 || py_ >= h as i32 {
+                    continue;
+                }
+                for px_ in x_start..x_end {
+                    blend_px(rgba, px_, py_, 255, col);
                 }
             }
-        }
-        let line_offset = |i: usize| {
-            let remaining = (w as f32 - line_widths.get(i).copied().unwrap_or(0.0)).max(0.0);
-            match align {
+        };
+
+        let line_thick = (px / 14.0).round().max(1.0) as i32;
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            let y = line_idx as f32 * line_step - scroll_y as f32;
+            if y + line_step <= 0.0 {
+                continue;
+            }
+            if y >= h as f32 {
+                break;
+            }
+            let remaining = (w as f32 - line.width).max(0.0);
+            let mut x = match align {
                 1 => remaining / 2.0,
                 2 => remaining,
                 _ => 0.0,
-            }
-        };
-        let (mut line, mut x, mut y) = (0usize, line_offset(0), 0.0f32);
-        let blit = |rgba: &mut [u8], g: &Glyph, pen_x: f32, top: f32, col: [u8; 4]| {
-            let gx = pen_x.round() as i32 + g.ox;
-            let gy = (top + ascent).round() as i32 + g.oy;
-            for row in 0..g.h {
-                for colx in 0..g.w {
-                    let cov = g.cov[row * g.w + colx] as u32;
-                    if cov == 0 {
-                        continue;
-                    }
-                    let (px_, py_) = (gx + colx as i32, gy + row as i32);
-                    if px_ < 0 || py_ < 0 || px_ >= w as i32 || py_ >= h as i32 {
-                        continue;
-                    }
-                    let o = ((py_ as u32 * w + px_ as u32) * 4) as usize;
-                    let sa = cov * col[3] as u32 / 255;
-                    let da = rgba[o + 3] as u32;
-                    let oa = sa + da * (255 - sa) / 255;
-                    if oa == 0 {
-                        continue;
-                    }
-                    for c in 0..3 {
-                        rgba[o + c] = ((col[c] as u32 * sa
-                            + rgba[o + c] as u32 * da * (255 - sa) / 255)
-                            / oa) as u8;
-                    }
-                    rgba[o + 3] = oa as u8;
-                }
-            }
-        };
-        'outer: for it in items {
-            match it {
-                TextItem::Newline => {
-                    line += 1;
-                    x = line_offset(line);
-                    y += line_step;
-                }
-                TextItem::Char(s) => {
-                    for c in s.chars() {
-                        if c == '\r' {
-                            continue;
-                        }
-                        if c == '\n' {
-                            line += 1;
-                            x = line_offset(line);
-                            y += line_step;
-                            continue;
-                        }
-                        let g = self.glyph(c, px);
-                        if x + g.advance > w as f32 && x > 0.0 {
-                            line += 1;
-                            x = line_offset(line);
-                            y += line_step;
-                        }
-                        if y > h as f32 {
-                            break 'outer;
-                        }
+            };
+            for elem in &line.elems {
+                match elem {
+                    LayoutElem::Char {
+                        ch,
+                        advance,
+                        color: override_color,
+                        font_style: elem_style,
+                    } => {
+                        let g = self.glyph(*ch, px);
+                        let draw_col = override_color
+                            .map(|c| tcolor(c as i64, color[3]))
+                            .unwrap_or(color);
                         if shadow {
-                            blit(&mut rgba, &g, x + 2.0, y + 2.0, shadow_color);
+                            blit_glyph(&mut rgba, &g, x + 2.0, y + 2.0, shadow_color, *elem_style);
                         }
                         if border {
                             for (dx, dy) in [
@@ -1122,45 +1321,164 @@ impl TextRenderer {
                                 (-1.0, 1.0),
                                 (1.0, 1.0),
                             ] {
-                                blit(&mut rgba, &g, x + dx, y + dy, border_color);
+                                blit_glyph(
+                                    &mut rgba,
+                                    &g,
+                                    x + dx,
+                                    y + dy,
+                                    border_color,
+                                    *elem_style,
+                                );
                             }
                         }
-                        blit(&mut rgba, &g, x, y, color);
-                        x += g.advance;
+                        blit_glyph(&mut rgba, &g, x, y, draw_col, *elem_style);
+                        let x0 = x.round() as i32;
+                        let x1 = (x + *advance).round() as i32;
+                        if (*elem_style & STYLE_UNDERLINE) != 0 {
+                            let uy = (y + ascent + (px * 0.08).max(1.0)).round() as i32;
+                            if shadow {
+                                draw_hline(&mut rgba, x0 + 2, x1 + 2, uy + 2, line_thick, shadow_color);
+                            }
+                            draw_hline(&mut rgba, x0, x1, uy, line_thick, draw_col);
+                        }
+                        if (*elem_style & STYLE_STRIKEOUT) != 0 {
+                            let sy = (y + ascent * 0.62).round() as i32;
+                            draw_hline(&mut rgba, x0, x1, sy, line_thick, draw_col);
+                        }
+                        x += *advance;
                     }
-                }
-                TextItem::Image { source, .. } => {
-                    let Some(image) = images.get(source) else {
-                        continue;
-                    };
-                    let (image_w, image_h) = inline_image_size(image, line_h);
-                    if x + image_w > w as f32 && x > 0.0 {
-                        line += 1;
-                        x = line_offset(line);
-                        y += line_step;
+                    LayoutElem::Image {
+                        source,
+                        align: img_align,
+                        w: iw,
+                        h: ih,
+                    } => {
+                        if let Some(image) = images.get(source) {
+                            blit_inline_image(
+                                &mut rgba,
+                                (w, h),
+                                image,
+                                (
+                                    x.round() as i32,
+                                    (y + inline_image_vertical_offset(*img_align, line_h, *ih))
+                                        .round() as i32,
+                                ),
+                                (iw.round().max(1.0) as u32, ih.round().max(1.0) as u32),
+                            );
+                        }
+                        x += *iw;
                     }
-                    if y > h as f32 {
-                        break 'outer;
-                    }
-                    blit_inline_image(
-                        &mut rgba,
-                        (w, h),
-                        image,
-                        (
-                            x.round() as i32,
-                            (y + inline_image_vertical_offset(align, line_h, image_h)).round()
-                                as i32,
-                        ),
-                        (
-                            image_w.round().max(1.0) as u32,
-                            image_h.round().max(1.0) as u32,
-                        ),
-                    );
-                    x += image_w;
                 }
             }
         }
         Rendered::new(w, h, rgba).expect("text rasterizer creates a valid RGBA image")
+    }
+}
+
+const STYLE_BOLD: u8 = 1;
+const STYLE_ITALIC: u8 = 2;
+const STYLE_UNDERLINE: u8 = 4;
+const STYLE_STRIKEOUT: u8 = 8;
+
+fn bold_extra_advance(px: f32) -> f32 {
+    if px >= 12.0 { 1.0 } else { 0.5 }
+}
+
+/// CJK kinsoku (行頭禁則文字): characters that should not start a wrapped line.
+fn is_kinsoku_line_start(c: char) -> bool {
+    matches!(
+        c,
+        '」' | '』'
+            | '）'
+            | '】'
+            | '》'
+            | '〉'
+            | '〕'
+            | '｝'
+            | '〗'
+            | '〙'
+            | '〛'
+            | '］'
+            | ')'
+            | ']'
+            | '}'
+            | '。'
+            | '、'
+            | '，'
+            | '．'
+            | '.'
+            | ','
+            | '：'
+            | '；'
+            | ':'
+            | ';'
+            | '？'
+            | '！'
+            | '?'
+            | '!'
+            | '・'
+            | 'ー'
+            | '〜'
+            | '～'
+            | '…'
+            | '‥'
+            | '々'
+            | 'ゝ'
+            | 'ゞ'
+            | 'ヽ'
+            | 'ヾ'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ヮ'
+            | 'ヵ'
+            | 'ヶ'
+    )
+}
+
+#[derive(Default)]
+struct LayoutLine {
+    width: f32,
+    elems: Vec<LayoutElem>,
+}
+
+enum LayoutElem {
+    Char {
+        ch: char,
+        advance: f32,
+        color: Option<u32>,
+        font_style: u8,
+    },
+    Image {
+        source: String,
+        align: u8,
+        w: f32,
+        h: f32,
+    },
+}
+
+impl LayoutElem {
+    fn advance(&self) -> f32 {
+        match self {
+            LayoutElem::Char { advance, .. } => *advance,
+            LayoutElem::Image { w, .. } => *w,
+        }
     }
 }
 
@@ -1420,7 +1738,7 @@ mod tests {
             .map(|it| match it {
                 TextItem::Newline => "\n",
                 TextItem::Char(s) => s.as_str(),
-                TextItem::Image { .. } => "",
+                TextItem::Image { .. } | TextItem::Style(_) => "",
             })
             .collect();
         assert_eq!(flat, "line1\nline2");
@@ -1498,5 +1816,141 @@ mod tests {
         let img_emb = renderer.render(&embedded, 200, 80, 20.0, [255, 255, 255, 255], false);
         let img_exp = renderer.render(&explicit, 200, 80, 20.0, [255, 255, 255, 255], false);
         assert_eq!(img_emb.rgba, img_exp.rgba);
+    }
+
+    #[test]
+    fn font_style_bold_italic_underline_and_inline_color() {
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(outline_path).unwrap();
+        let outline =
+            ab_glyph::FontArc::from(ab_glyph::FontVec::try_from_vec_and_index(bytes, 0).unwrap());
+        let mut renderer = TextRenderer::from_font_arc(outline, None, "Test".into());
+        let items = vec![TextItem::Char("H".into())];
+        let empty = HashMap::new();
+        let regular = renderer.render_styled(
+            &items, 64, 48, 24.0, 0.0, [255, 255, 255, 255], 0, false, [0; 4], false, [0; 4], 0, 0,
+            &empty,
+        );
+        let bold = renderer.render_styled(
+            &items, 64, 48, 24.0, 0.0, [255, 255, 255, 255], super::STYLE_BOLD, false, [0; 4],
+            false, [0; 4], 0, 0, &empty,
+        );
+        let italic = renderer.render_styled(
+            &items, 64, 48, 24.0, 0.0, [255, 255, 255, 255], super::STYLE_ITALIC, false, [0; 4],
+            false, [0; 4], 0, 0, &empty,
+        );
+        let underline = renderer.render_styled(
+            &items, 64, 48, 24.0, 0.0, [255, 255, 255, 255], super::STYLE_UNDERLINE, false,
+            [0; 4], false, [0; 4], 0, 0, &empty,
+        );
+        let alpha_sum = |img: &crate::rgba::RgbaImage| -> u64 {
+            img.rgba.chunks_exact(4).map(|p| u64::from(p[3])).sum()
+        };
+        assert!(alpha_sum(&bold) > alpha_sum(&regular), "bold must thicken glyph");
+        assert_ne!(italic.rgba, regular.rgba, "italic must slant glyph");
+        assert!(alpha_sum(&underline) > alpha_sum(&regular), "underline must draw stroke");
+
+        // Inline TextItem::Style overrides RGB color without affecting subsequent reset
+        let colored_items = vec![
+            TextItem::Style(crate::scene::TextStyle {
+                color: Some(0x00FF_AAAA), // BGR -> RGB (0xAA, 0xAA, 0xFF)
+                font_style: None,
+            }),
+            TextItem::Char("H".into()),
+        ];
+        let colored = renderer.render_styled(
+            &colored_items, 64, 48, 24.0, 0.0, [255, 255, 255, 255], 0, false, [0; 4], false,
+            [0; 4], 0, 0, &empty,
+        );
+        let has_blue_tint = colored
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[3] > 200 && p[2] > p[0] + 40);
+        assert!(has_blue_tint, "inline TextItem::Style color must tint glyph");
+    }
+
+    #[test]
+    fn cjk_kinsoku_avoids_orphan_closing_bracket() {
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(outline_path).unwrap();
+        let outline =
+            ab_glyph::FontArc::from(ab_glyph::FontVec::try_from_vec_and_index(bytes, 0).unwrap());
+        let mut renderer = TextRenderer::from_font_arc(outline, None, "Test".into());
+        let empty = HashMap::new();
+        // Choose width fitting 3 'W's cleanly but not 3 'W's + '」'
+        let w3 = renderer.measure_text_width_raw_styled("WWW", 20.0, 0);
+        let items: Vec<TextItem> = "WWW」".chars().map(|c| TextItem::Char(c.to_string())).collect();
+        let lines = renderer.layout_items(&items, w3 + 1.0, 20.0, 0.0, 0, &empty);
+        assert_eq!(lines.len(), 2);
+        let line2_chars: Vec<char> = lines[1]
+            .elems
+            .iter()
+            .filter_map(|r| match r {
+                super::LayoutElem::Char { ch, .. } => Some(*ch),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            line2_chars,
+            vec!['W', '」'],
+            "kinsoku must pull preceding char onto line 2 instead of stranding orphan '」'"
+        );
+    }
+
+    #[test]
+    fn scroll_y_shifts_rendered_lines_upward() {
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let bytes = std::fs::read(outline_path).unwrap();
+        let outline =
+            ab_glyph::FontArc::from(ab_glyph::FontVec::try_from_vec_and_index(bytes, 0).unwrap());
+        let mut renderer = TextRenderer::from_font_arc(outline, None, "Test".into());
+        let empty = HashMap::new();
+        let items = vec![
+            TextItem::Char("A".into()),
+            TextItem::Newline,
+            TextItem::Newline,
+            TextItem::Newline,
+            TextItem::Char("B".into()),
+        ];
+        let top = renderer.render_styled(
+            &items, 64, 30, 20.0, 0.0, [255, 255, 255, 255], 0, false, [0; 4], false, [0; 4], 0, 0,
+            &empty,
+        );
+        let scrolled = renderer.render_styled(
+            &items, 64, 30, 20.0, 0.0, [255, 255, 255, 255], 0, false, [0; 4], false, [0; 4], 0,
+            60, &empty,
+        );
+        assert_ne!(top.rgba, scrolled.rgba);
+        assert!(scrolled.rgba.chunks_exact(4).any(|p| p[3] > 0));
     }
 }

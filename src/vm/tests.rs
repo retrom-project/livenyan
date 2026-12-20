@@ -1468,7 +1468,7 @@ fn applies_catalog_translation_to_static_textins() {
                 .map(|item| match item {
                     TextItem::Char(character) => character.as_str(),
                     TextItem::Newline => "\n",
-                    TextItem::Image { .. } => "",
+                    TextItem::Image { .. } | TextItem::Style(_) => "",
                 })
                 .collect();
             break;
@@ -1525,7 +1525,7 @@ fn translates_selected_menu_values_when_inserted_into_text() {
         .map(|item| match item {
             TextItem::Char(character) => character.as_str(),
             TextItem::Newline => "\n",
-            TextItem::Image { .. } => "",
+            TextItem::Image { .. } | TextItem::Style(_) => "",
         })
         .collect::<String>();
     assert_eq!(observed, "●Mostrar cortes");
@@ -2545,4 +2545,154 @@ fn scope3_var_new_preserves_restored_status_value() {
         Some(&Value::Bool(true)),
         "scope-3 status global loaded before boot must not be reset by VarNew"
     );
+}
+
+#[test]
+fn caption_click_hitbox_hits_caption_without_clicking_through_ignored_message_box() {
+    let mut vm = fixture_vm();
+    // Underlying dialogue box with IGNOREMOUSE=1 waiting for click
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(10)),
+            (Prop::TOP, Value::Int(10)),
+            (Prop::WIDTH, Value::Int(580)),
+            (Prop::HEIGHT, Value::Int(480)),
+            (Prop::PRIORITY, Value::Int(1100)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    let tp = crate::lsb::TpWord {
+        body: vec![
+            Glyph::Char {
+                ch: "A".into(),
+                decorator: -1,
+                link: -1,
+                speed: 0,
+                condition: -1,
+            },
+            Glyph::Event {
+                event: "\u{1}PAUSE\r\n".into(),
+            },
+            Glyph::Char {
+                ch: "B".into(),
+                decorator: -1,
+                link: -1,
+                speed: 0,
+                condition: -1,
+            },
+        ],
+        ..crate::lsb::TpWord::default()
+    };
+    vm.run_text("メッセージボックス", &tp, false, false, false);
+    vm.update_plays();
+    assert!(
+        vm.play_of("メッセージボックス")
+            .is_some_and(|p| p.waiting_click)
+    );
+    // Clickable System Menu Caption (WIDTH/HEIGHT omitted -> 0, computed from text metrics)
+    vm.scene.create(
+        "テキストログ",
+        Kind::Caption,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(50)),
+            (Prop::TOP, Value::Int(60)),
+            (Prop::FONTHEIGHT, Value::Int(30)),
+            (Prop::TEXT, Value::Str("テキストログ".into())),
+            (Prop::PRIORITY, Value::Int(2000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONLBTNUP, Value::Str("open_backlog.lsb".into())),
+        ]),
+    );
+    vm.sync_caption_metrics("テキストログ");
+    assert!(vm.get_prop("テキストログ", Prop::WIDTH).as_int() > 80);
+
+    vm.click_at(80.0, 72.0, false);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "テキストログ" && ev.prop == Prop::ONLBTNUP),
+        "clicking Caption must fire ONLBTNUP"
+    );
+    assert!(
+        vm.play_of("メッセージボックス")
+            .is_some_and(|p| p.waiting_click),
+        "click on Caption must NOT click through to IGNOREMOUSE=1 Message box"
+    );
+}
+
+#[test]
+fn history_count_and_call_hist_scroll_to_bottom() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "履歴用メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::WIDTH, Value::Int(500)),
+            (Prop::HEIGHT, Value::Int(100)),
+            (Prop::FONTHEIGHT, Value::Int(25)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    for i in 0..10 {
+        vm.append_history(
+            "p".into(),
+            vec![TextItem::Char(format!("Line {i}"))],
+        );
+    }
+    let total_px = vm.get_var("@HistoryCount").as_int();
+    assert!(
+        total_px >= 200,
+        "@HistoryCount must report total history pixel height (got {total_px})"
+    );
+    let scroll_pos = (total_px - 100).max(0);
+    let cmd = crate::lsb::Command {
+        kind: CmdType::CallHist as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![
+            (
+                "Target".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Str("履歴用メッセージボックス".into())],
+                    }],
+                }),
+            ),
+            (
+                "Index".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Int(scroll_pos as i32)],
+                    }],
+                }),
+            ),
+            (
+                "Count".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Int(100)],
+                    }],
+                }),
+            ),
+        ],
+    };
+    vm.step_call_hist(&cmd);
+    let hist_obj = vm.scene.get("履歴用メッセージボックス").unwrap();
+    assert_eq!(hist_obj.scroll_y, scroll_pos as i32);
+    assert!(!hist_obj.text.is_empty());
 }

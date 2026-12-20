@@ -281,6 +281,9 @@ impl Vm {
         {
             obj.is_cinema_component = true;
         }
+        if kind == CmdType::Caption {
+            self.sync_caption_metrics(&name);
+        }
         // Después de create: ObjDel deja el slot en Gone y watch_anim no
         // encuentra objeto. Si corre antes, el GAL nuevo nace sin anim y
         // se queda en el frame 0 (las preview de PrevMenu no pasan por aquí).

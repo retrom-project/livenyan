@@ -9,7 +9,9 @@ use crate::assets::{IMAGE_EXTS, SOUND_EXTS};
 use crate::lsb::CmdType;
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
-use crate::scene::{Anim, Kind, Obj, ObjSnapshot, Pending, Playback, Scene, SceneSnapshot, TextItem};
+use crate::scene::{
+    Anim, Kind, Obj, ObjSnapshot, Pending, Playback, Scene, SceneSnapshot, TextItem, TextStyle,
+};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -162,6 +164,11 @@ impl Writer {
                 self.u8(2);
                 self.str(source);
                 self.u8(*align);
+            }
+            TextItem::Style(style) => {
+                self.u8(3);
+                self.u32(style.color.unwrap_or(u32::MAX));
+                self.u8(style.font_style.unwrap_or(u8::MAX));
             }
         }
     }
@@ -401,6 +408,14 @@ impl<'a> Reader<'a> {
                 source: self.str()?,
                 align: self.u8()?,
             }),
+            3 => {
+                let c = self.u32()?;
+                let s = self.u8()?;
+                Ok(TextItem::Style(TextStyle {
+                    color: (c != u32::MAX).then_some(c),
+                    font_style: (s != u8::MAX).then_some(s),
+                }))
+            }
             tag => Err(format!("bad TextItem tag {tag}")),
         }
     }

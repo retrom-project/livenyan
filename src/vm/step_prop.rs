@@ -64,6 +64,15 @@ impl Vm {
         let advance_message_page = p == Prop::INDEX && kind == Kind::Message;
         let show = p == Prop::VISIBLE && v.truthy();
         let ok = self.scene.set(obj, p, v);
+        if ok
+            && kind == Kind::Caption
+            && matches!(
+                p,
+                Prop::TEXT | Prop::FONTHEIGHT | Prop::FONTSTYLE | Prop::FONTNAME | Prop::LINESPACE
+            )
+        {
+            self.sync_caption_metrics(obj);
+        }
         if ok && p == Prop::ONPLAYEND {
             self.object_defined(obj);
         }

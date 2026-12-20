@@ -634,8 +634,40 @@ impl Vm {
                 );
             }
             // Permisos de menú/save: el novel system reacciona vía ONNOTIFY (como MESON).
-            "SYSMENUON" | "SYSMENUOFF" | "SAVELOADON" | "SAVELOADOFF" => {
-                self.fire(boxname, Prop::ONNOTIFY, vec![Value::Str(name.to_string())]);
+            "SYSMENUON"
+            | "SYSMENUOFF"
+            | "SYSMENUENABLE"
+            | "SYSMENUDISABLE"
+            | "SAVELOADON"
+            | "SAVELOADOFF"
+            | "SAVELOADENABLE"
+            | "SAVELOADDISABLE" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                self.fire(boxname, Prop::ONNOTIFY, params);
+            }
+            // LiveNovel WAIT: args = [ms, mode("NORMAL"|"CLICK"), skip("SKIP"|"NORMAL")]
+            "WAIT" => {
+                let ms = args
+                    .first()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let click_skips = args
+                    .get(1)
+                    .is_some_and(|s| !s.trim().eq_ignore_ascii_case("NORMAL"));
+                let skippable = args
+                    .get(2)
+                    .map(|s| s.trim().eq_ignore_ascii_case("SKIP"))
+                    .unwrap_or(true);
+                let now = self.now;
+                if ms > 0.0
+                    && !(self.opts.trace || (self.skip && skippable))
+                    && let Some(p) = self.play_mut(boxname)
+                {
+                    p.next = now + ms;
+                    p.click_skips_wait = click_skips;
+                }
             }
             "OPENURL" => {
                 let url = args.first().map(String::as_str).unwrap_or("");
@@ -704,7 +736,7 @@ impl Vm {
                     stop_until: None,
                 });
             }
-            "STOPQUAKE" => {
+            "STOPQUAKE" | "QUAKESTOP" => {
                 let time = args
                     .first()
                     .and_then(|s| s.parse::<f64>().ok())

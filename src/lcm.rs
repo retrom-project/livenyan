@@ -554,8 +554,8 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             let _flag0 = r.take(1)?[0];
             let _font_name = r.string()?;
             let font_height = r.int()?;
-            let font_style = r.int()?;
-            let _flag1 = r.take(1)?[0];
+            let _char_space = r.int()?;
+            let font_style_byte = r.take(1)?[0];
             let color = r.int()?;
             let _flag2 = r.take(1)?[0];
             if !(1..=MAX_FONT_HEIGHT).contains(&font_height) {
@@ -564,7 +564,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             TrackContent::Text {
                 value,
                 font_height: font_height as u32,
-                font_style,
+                font_style: i32::from(font_style_byte),
                 color,
             }
         };
@@ -714,7 +714,9 @@ impl Movie {
                         x: active.x as f32,
                         y: active.y as f32,
                         alpha: active.alpha,
-                        font_height: *font_height,
+                        font_height: ((*font_height as f64) * active.scale_y)
+                            .round()
+                            .max(1.0) as u32,
                         font_style: *font_style,
                         color: *color,
                     },

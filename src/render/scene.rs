@@ -277,6 +277,7 @@ fn draw_caption_text<B: RenderBackend>(
     let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
     let line_count = text.lines().count().max(1) as u32;
     let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), 255);
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
     let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
     let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
     let mut selected = if !family.is_empty() {
@@ -288,10 +289,16 @@ fn draw_caption_text<B: RenderBackend>(
     let measured_width = if width == 0 {
         selected.as_deref_mut().map(|renderer| {
             let px = renderer.size_for_cell_height(font_height);
+            let italic_pad = if (font_style & 2) != 0 {
+                (font_height * 0.25).ceil() as u32
+            } else {
+                0
+            };
             text.lines()
-                .map(|line| renderer.measure_text_width_raw(line, px))
+                .map(|line| renderer.measure_text_width_raw_styled(line, px, font_style))
                 .fold(0.0f32, f32::max)
                 .ceil() as u32
+                + italic_pad
         })
     } else {
         None
@@ -308,8 +315,8 @@ fn draw_caption_text<B: RenderBackend>(
         if height > 0 {
             height
         } else {
-            let step = (font_height * 1.15 + line_space).ceil().max(1.0) as u32;
-            line_count.saturating_mul(step).saturating_add(4).max(1)
+            let step = (font_height + line_space).ceil().max(1.0) as u32;
+            line_count.saturating_mul(step).saturating_add(6).max(1)
         },
     );
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -322,7 +329,7 @@ fn draw_caption_text<B: RenderBackend>(
         font_color,
         align,
         shadow,
-        o.int(Prop::FONTSTYLE, 0),
+        font_style,
     )
         .hash(&mut hasher);
     let style = hasher.finish() as usize;
@@ -344,18 +351,20 @@ fn draw_caption_text<B: RenderBackend>(
             .collect();
         if let Some(renderer) = selected {
             let px = renderer.size_for_cell_height(font_height);
-            let rendered = renderer.render_aligned_with_images_spaced_raw(
+            let rendered = renderer.render_styled_raw(
                 &items,
                 bounds.0,
                 bounds.1,
                 px,
                 line_space,
                 font_color,
+                font_style,
                 shadow,
                 [0, 0, 0, font_color[3] / 2 + 64],
                 false,
                 [0, 0, 0, 255],
                 align,
+                0,
                 &std::collections::HashMap::new(),
             );
             if let Ok(texture) =
@@ -435,16 +444,20 @@ fn draw_message_text<B: RenderBackend>(
         .get(Prop::FONTBORDERCOLOR)
         .map(|v| tcolor(v.as_int(), 255))
         .unwrap_or([0, 0, 0, 255]);
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let scroll_y = o.scroll_y;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
         family.as_str(),
         font_height.to_bits(),
         line_space.to_bits(),
         color,
+        font_style,
         shadow,
         shadow_color,
         border,
         border_color,
+        scroll_y,
         w,
         h,
     )
@@ -472,18 +485,20 @@ fn draw_message_text<B: RenderBackend>(
         };
         let renderer = selected.unwrap_or(font);
         let px = renderer.size_for_cell_height(font_height);
-        let img = renderer.render_aligned_with_images_spaced(
+        let img = renderer.render_styled(
             &items,
             w,
             h,
             px,
             line_space,
             color,
+            font_style,
             shadow,
             shadow_color,
             border,
             border_color,
             0,
+            scroll_y,
             &images,
         );
         if let Ok(t) = backend.create_texture(img.w, img.h, &img.rgba, filter) {
@@ -657,14 +672,21 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                         .chars()
                         .map(|c| TextItem::Char(c.to_string()))
                         .collect();
-                    let rendered = renderer.render_aligned(
+                    let rendered = renderer.render_styled(
                         &items,
                         width,
                         height,
                         px,
+                        0.0,
                         tcolor(text.color as i64, 255),
+                        text.font_style.clamp(0, 15) as u8,
                         false,
+                        [0, 0, 0, 0],
+                        false,
+                        [0, 0, 0, 255],
                         0,
+                        0,
+                        &std::collections::HashMap::new(),
                     );
                     if let Ok(texture) =
                         backend.create_texture(rendered.w, rendered.h, &rendered.rgba, filter)

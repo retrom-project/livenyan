@@ -284,8 +284,10 @@ impl<B: RenderBackend> WebSession<B> {
                         {
                             let i = self.menu_sel.min(choices.len().saturating_sub(1));
                             self.vm.choose(i);
-                        } else {
+                            self.vm.consume_key_click(vk_usize);
+                        } else if !self.vm.idle_handles_key_page_click() {
                             self.vm.click();
+                            self.vm.consume_key_click(vk_usize);
                         }
                     }
                     _ => {}

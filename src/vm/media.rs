@@ -31,7 +31,7 @@ fn message_text_string(items: &[TextItem]) -> String {
         match item {
             TextItem::Char(ch) => s.push_str(ch),
             TextItem::Newline => s.push_str("\r\n"),
-            TextItem::Image { .. } => {}
+            TextItem::Image { .. } | TextItem::Style(_) => {}
         }
     }
     s
@@ -99,6 +99,7 @@ impl Vm {
         let text = message_text_string(&items);
         let family = object.str(Prop::FONTNAME);
         let font_h = object.int(Prop::FONTHEIGHT, 22).max(1) as f64;
+        let font_style = object.int(Prop::FONTSTYLE, 0) as u8;
         let linespace = object.int(Prop::LINESPACE, 0) as f64;
         let obj_w = object.int(Prop::WIDTH, 0);
         let (abs_x, _) = self.scene.abs_pos(object);
@@ -119,13 +120,21 @@ impl Vm {
             .message_font(&family)
             .map(|renderer| {
                 let px = renderer.size_for_cell_height(font_h as f32);
-                renderer.pen_after_spaced(&items, max_w, px, linespace.max(0.0) as f32, &images)
+                renderer.pen_after_styled(
+                    &items,
+                    max_w,
+                    px,
+                    linespace.max(0.0) as f32,
+                    font_style,
+                    &images,
+                )
             })
             .map(|(x, y)| (f64::from(x), f64::from(y)))
             .unwrap_or_else(|| {
                 let draw_h =
                     font_h * f64::from(crate::text::outline_size_scale_for_fallback(&family));
-                estimate_message_pen(&text, draw_h, font_h + linespace, f64::from(max_w))
+                let prepared = crate::text::prepare_display_text(&text);
+                estimate_message_pen(&prepared, draw_h, font_h + linespace, f64::from(max_w))
             });
         let Some(object) = self.scene.get_mut(name) else {
             return;
@@ -142,7 +151,7 @@ impl Vm {
             .insert(Prop::CARETHEIGHT, Value::Int(font_h.round() as i64));
     }
 
-    fn message_font(&mut self, family: &str) -> Option<&mut crate::text::TextRenderer> {
+    pub(super) fn message_font(&mut self, family: &str) -> Option<&mut crate::text::TextRenderer> {
         if !self.menu_fonts.contains_key(family) {
             let loaded = crate::text::TextRenderer::load_family(
                 family,
@@ -456,8 +465,11 @@ impl Vm {
                         p.pos = p.cur.len();
                     } else {
                         while p.pos < p.cur.len() && p.next <= self.now {
+                            let is_style = matches!(p.cur[p.pos], TextItem::Style(_));
                             p.pos += 1;
-                            p.next += 1000.0 / cps;
+                            if !is_style {
+                                p.next += 1000.0 / cps;
+                            }
                         }
                     }
                     let add: Vec<TextItem> = p.cur[start..p.pos].to_vec();
@@ -518,6 +530,7 @@ impl Vm {
                         if let Some(o) = self.scene.get_mut(&n) {
                             o.text.clear();
                             o.shown = 0;
+                            o.scroll_y = 0;
                             o.text_rev += 1;
                         }
                         self.sync_message_text_prop(&n);

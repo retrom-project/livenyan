@@ -1,7 +1,7 @@
 use super::{HistoryEntry, Pending, State, Vm};
 use crate::assets::IMAGE_EXTS;
 use crate::lsb::tpword::{Glyph, brk};
-use crate::scene::{Kind, TextItem};
+use crate::scene::{Kind, TextItem, TextStyle};
 use std::collections::HashMap;
 
 /// Nombre del evento de sistema LiveNovel en un `Notify` (`\x01NAME\r\n...`).
@@ -115,6 +115,19 @@ impl Vm {
         let mut plan: Vec<Pending> = vec![];
         let mut cur: Vec<TextItem> = vec![];
         let mut history_items: Vec<TextItem> = vec![];
+        let mut last_live_style = TextStyle::default();
+        let mut last_hist_style = TextStyle::default();
+        let decorator_style = |decor_idx: i32| -> TextStyle {
+            let Some(d) = (decor_idx >= 0)
+                .then(|| tw.decorators.get(decor_idx as usize))
+                .flatten()
+            else {
+                return TextStyle::default();
+            };
+            let color = (d.raw[0] < 0x0100_0000).then_some(d.raw[0]);
+            let font_style = (d.raw[2] > 0 && d.raw[2] < 16).then_some(d.raw[2] as u8);
+            TextStyle { color, font_style }
+        };
         let flush = |plan: &mut Vec<Pending>, cur: &mut Vec<TextItem>| {
             if !cur.is_empty() {
                 plan.push(Pending::Text {
@@ -131,11 +144,25 @@ impl Vm {
         });
         for g in &tw.body {
             match g {
-                Glyph::Char { ch, condition, .. } => {
+                Glyph::Char {
+                    ch,
+                    decorator,
+                    condition,
+                    ..
+                } => {
+                    let style = decorator_style(*decorator);
                     if matches_live(*condition) {
+                        if style != last_live_style {
+                            cur.push(TextItem::Style(style));
+                            last_live_style = style;
+                        }
                         cur.push(TextItem::Char(ch.clone()));
                     }
                     if keep_history && matches_history(*condition) {
+                        if style != last_hist_style {
+                            history_items.push(TextItem::Style(style));
+                            last_hist_style = style;
+                        }
                         history_items.push(TextItem::Char(ch.clone()));
                     }
                 }
@@ -191,23 +218,37 @@ impl Vm {
                     brk::PAGE if !has_chars => {
                         flush(&mut plan, &mut cur);
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
                     }
                     brk::PAGE => {
-                        let had_visible = !cur.is_empty();
+                        let had_visible = cur
+                            .iter()
+                            .any(|it| !matches!(it, TextItem::Style(_)));
                         flush(&mut plan, &mut cur);
                         if had_visible && !plan_has_trailing_click_wait(&plan) {
                             plan.push(Pending::Click);
                         }
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
+                        if keep_history
+                            && !history_items.is_empty()
+                            && !matches!(history_items.last(), Some(TextItem::Newline))
+                        {
+                            history_items.push(TextItem::Newline);
+                        }
                     }
                     // <CLR> / other breaks: clear without an implied click-wait.
                     _ => {
                         flush(&mut plan, &mut cur);
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
                     }
                 },
                 Glyph::Event { event } => {
                     flush(&mut plan, &mut cur);
+                    if system_text_event_name(event) == Some("TEXTCLEAR") {
+                        last_live_style = TextStyle::default();
+                    }
                     plan.push(Pending::Notify(event.clone()));
                 }
                 Glyph::Img {
@@ -1215,5 +1256,163 @@ mod tests {
         );
         assert_eq!(vm.expand_system_event_arg("#1"), "#1");
         assert_eq!(vm.expand_system_event_arg("#12"), "#12");
+    }
+
+    #[test]
+    fn tpword_decorators_preserve_inline_colors_in_dialogue_and_backlog() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        let text = crate::lsb::TpWord {
+            decorators: vec![
+                crate::lsb::tpword::Decorator {
+                    raw: [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0xFFFF_FFFF],
+                    ruby: String::new(),
+                },
+                crate::lsb::tpword::Decorator {
+                    raw: [0x00FF_AAAA, 0xFFFF_FFFF, 1, 0xFFFF_FFFF],
+                    ruby: String::new(),
+                },
+            ],
+            body: vec![
+                Glyph::Char {
+                    ch: "春".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return { kind: super::brk::PAGE },
+                Glyph::Char {
+                    ch: "花".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+
+        vm.run_text("msg", &text, false, true, false);
+        vm.update_plays();
+        let msg = vm.scene.get("msg").unwrap();
+        assert!(
+            msg.text.iter().any(|it| matches!(
+                it,
+                TextItem::Style(st) if st.color == Some(0x00FF_AAAA) && st.font_style == Some(1)
+            )),
+            "dialogue must preserve inline TpWord decorator color/style: {:?}",
+            msg.text
+        );
+        let hist = &vm.history.back().unwrap().text;
+        assert!(
+            hist.iter()
+                .any(|it| matches!(it, TextItem::Style(st) if st.color == Some(0x00FF_AAAA))),
+            "backlog must preserve inline decorator colors: {hist:?}"
+        );
+        assert!(
+            hist.iter().any(|it| matches!(it, TextItem::Newline)),
+            "backlog must separate brk::PAGE turns with a newline: {hist:?}"
+        );
+    }
+
+    #[test]
+    fn wait_sysevent_pauses_and_respects_click_mode_and_quakestop() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        vm.now = 100.0;
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}WAIT\r\n2000\r\nNORMAL\r\nNORMAL".into(),
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}WAIT\r\n2000\r\nCLICK\r\nSKIP".into(),
+                },
+                Glyph::Char {
+                    ch: "C".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+        vm.run_text("msg", &text, false, false, false);
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        // NORMAL wait must NOT be skipped by click
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        // Advancing past 2000ms reaches B and enters CLICK wait
+        vm.now = 2200.0;
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("AB".into()));
+        // CLICK wait IS skipped by click
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("ABC".into()));
+
+        // QUAKESTOP clears active quake
+        vm.system_text_event(
+            "msg",
+            "QUAKE",
+            &["bg".into(), "Q".into(), "0".into(), "10".into(), "10".into(), "5000".into(), "50".into()],
+        );
+        assert!(vm.quake.is_some());
+        vm.system_text_event("msg", "QUAKESTOP", &["0".into()]);
+        assert!(vm.quake.is_none());
     }
 }

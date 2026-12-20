@@ -1,4 +1,4 @@
-use super::{HistoryEntry, State, Vm};
+use super::{State, Vm};
 use crate::lsb::Command;
 use crate::lsb::expr::{Value, eval};
 use crate::lsb::names::Prop;
@@ -75,6 +75,7 @@ impl Vm {
         if let Some(o) = self.scene.get_mut(&t) {
             o.text.clear();
             o.shown = 0;
+            o.scroll_y = 0;
             o.text_rev += 1;
             o.props.insert(Prop::TEXT, Value::Str(String::new()));
             if let Some(play) = o.play.as_mut()
@@ -398,43 +399,22 @@ impl Vm {
         self.history_formats.insert(name, target);
     }
 
-    /// CallHist: vuelca entradas del historial en el objeto de mensaje.
+    /// CallHist: vuelca entradas del historial en el objeto de mensaje con desplazamiento vertical.
     pub(crate) fn step_call_hist(&mut self, c: &Command) {
         let target = self.eval(c.expr("Target")).as_str();
-        let index = self.eval(c.expr("Index")).as_int().max(0) as usize;
-        let count = self.eval(c.expr("Count")).as_int();
+        let index = self.eval(c.expr("Index")).as_int().max(0);
+        let _count = self.eval(c.expr("Count")).as_int();
         let cut_break = self.eval_bool(c.expr("CutBreak"), false);
         let format_name = c
             .expr("FormatName")
             .map(|expr| eval(expr, self).as_str())
             .unwrap_or_default();
-        let entries: Vec<HistoryEntry> = self
-            .history
-            .iter()
-            .skip(index)
-            .take(count.max(0) as usize)
-            .cloned()
-            .collect();
-        let mut text = Vec::new();
-        let mut previous_page: Option<String> = None;
-        for (entry_index, entry) in entries.into_iter().enumerate() {
-            if entry_index > 0 {
-                text.push(TextItem::Newline);
-                if !cut_break
-                    && previous_page
-                        .as_deref()
-                        .is_some_and(|page| page != entry.page)
-                {
-                    text.push(TextItem::Newline);
-                }
-            }
-            text.extend(entry.text);
-            previous_page = Some(entry.page);
-        }
+        let text = self.build_history_items(cut_break);
         if self.scene.get(&target).is_some() {
             if let Some(obj) = self.scene.get_mut(&target) {
                 obj.text = text;
                 obj.shown = obj.text.len();
+                obj.scroll_y = index as i32;
                 obj.text_rev += 1;
             }
         } else {
@@ -449,5 +429,144 @@ impl Vm {
                 &format!("CallHist history format {format_name:?} is not registered"),
             );
         }
+    }
+
+    pub(crate) fn build_history_items(&self, cut_break: bool) -> Vec<TextItem> {
+        let mut text = Vec::new();
+        let mut previous_page: Option<&str> = None;
+        for (entry_index, entry) in self.history.iter().enumerate() {
+            if entry_index > 0 {
+                if !matches!(text.last(), Some(TextItem::Newline)) {
+                    text.push(TextItem::Newline);
+                }
+                if !cut_break
+                    && previous_page.is_some_and(|page| page != entry.page.as_str())
+                {
+                    text.push(TextItem::Newline);
+                }
+            }
+            text.extend(entry.text.iter().cloned());
+            previous_page = Some(entry.page.as_str());
+        }
+        text
+    }
+
+    /// Computes total rendered pixel height of the formatted history buffer (for `@HistoryCount`
+    /// and `GetHistoryCount(format_name)`).
+    pub(crate) fn history_pixel_height(&mut self, format_name: Option<&str>) -> i64 {
+        if self.history.is_empty() {
+            return 0;
+        }
+        let items = self.build_history_items(false);
+        let target_name = format_name
+            .and_then(|fmt| self.history_formats.get(fmt).cloned())
+            .or_else(|| {
+                self.scene
+                    .get("履歴用メッセージボックス")
+                    .map(|_| "履歴用メッセージボックス".to_string())
+            });
+        let (width, font_h, line_space, font_style, family) = if let Some(ref name) = target_name
+            && let Some(obj) = self.scene.get(name)
+        {
+            (
+                obj.int(Prop::WIDTH, 600).max(1) as f32,
+                obj.int(Prop::FONTHEIGHT, 24).max(1) as f32,
+                obj.int(Prop::LINESPACE, 0).max(0) as f32,
+                obj.int(Prop::FONTSTYLE, 0) as u8,
+                obj.str(Prop::FONTNAME),
+            )
+        } else {
+            let box_w = self
+                .lookup("履歴用ボックス幅")
+                .map(Value::as_int)
+                .filter(|&v| v > 16)
+                .map(|v| (v - 16) as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::WIDTH, 580).max(1) as f32)
+                })
+                .unwrap_or(580.0);
+            let fh = self
+                .lookup("履歴用フォントサイズ")
+                .map(Value::as_int)
+                .filter(|&v| v > 0)
+                .map(|v| v as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::FONTHEIGHT, 24).max(1) as f32)
+                })
+                .unwrap_or(24.0);
+            let ls = self
+                .lookup("履歴用行間")
+                .map(Value::as_int)
+                .filter(|&v| v >= 0)
+                .map(|v| v as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::LINESPACE, 0).max(0) as f32)
+                })
+                .unwrap_or(0.0);
+            let fam = self
+                .scene
+                .get("メッセージボックス")
+                .map(|o| o.str(Prop::FONTNAME))
+                .unwrap_or_default();
+            (box_w, fh, ls, 0u8, fam)
+        };
+        let mut images = std::collections::HashMap::new();
+        for item in &items {
+            if let TextItem::Image { source, .. } = item
+                && let Some(crate::assets::Asset::Image(image)) = self.assets.try_get(source)
+            {
+                images.insert(source.clone(), image);
+            }
+        }
+        if let Some(renderer) = self.message_font(&family) {
+            let px = renderer.size_for_cell_height(font_h);
+            return i64::from(renderer.measure_total_height(
+                &items,
+                width,
+                px,
+                line_space,
+                font_style,
+                &images,
+            ));
+        }
+        // Fallback line count estimation when no font renderer is loaded
+        let mut lines = 1i64;
+        let mut cur_w = 0.0f64;
+        let step = f64::from(font_h + line_space).max(1.0);
+        for item in &items {
+            match item {
+                TextItem::Newline => {
+                    lines += 1;
+                    cur_w = 0.0;
+                }
+                TextItem::Char(s) => {
+                    let prepared = crate::text::prepare_display_text(s);
+                    for c in prepared.chars() {
+                        if c == '\r' {
+                            continue;
+                        }
+                        if c == '\n' {
+                            lines += 1;
+                            cur_w = 0.0;
+                            continue;
+                        }
+                        let cw = f64::from(font_h) * super::caption_char_width(c);
+                        if cur_w + cw > f64::from(width) && cur_w > 0.0 {
+                            lines += 1;
+                            cur_w = 0.0;
+                        }
+                        cur_w += cw;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (lines as f64 * step).ceil() as i64
     }
 }

@@ -49,6 +49,11 @@ fn pointer_box(vm: &Vm, object: &crate::scene::Obj) -> (f64, f64) {
                 .or_else(|| vm.savescreen_layout(&src))
                 .or_else(|| vm.vfs_image(&src).map(|img| (img.w, img.h)))
         }
+        Kind::Caption => {
+            let w = vm.get_prop(&object.name, Prop::WIDTH).as_int().max(0) as u32;
+            let h = vm.get_prop(&object.name, Prop::HEIGHT).as_int().max(0) as u32;
+            (w > 0 && h > 0).then_some((w, h))
+        }
         _ => None,
     };
     crate::scene::pointer_box(
@@ -162,10 +167,9 @@ impl Vm {
         }
         if self.scene.live().any(|object| {
             self.message_box_accepts_click(object)
-                && object
-                    .play
-                    .as_ref()
-                    .is_some_and(|play| play.click_skips_wait && play.wait_for.is_some())
+                && object.play.as_ref().is_some_and(|play| {
+                    play.click_skips_wait && (play.wait_for.is_some() || play.next > self.now)
+                })
         }) {
             return "skip-wait";
         }
@@ -185,9 +189,9 @@ impl Vm {
     }
 
     /// True when a visible message box is waiting on a page/pause cursor and its
-    /// `ONIDLE` (`アイドル時.lsb`) will natively consume `@LClick` to advance.
-    fn idle_handles_page_click(&self) -> bool {
-        if !self.mouse_left_click || self.click_advance() != "page" {
+    /// `ONIDLE` (`アイドル時.lsb`) will natively consume `@LClick` or `@KeyClick[13]` to advance.
+    pub(crate) fn idle_handles_key_page_click(&self) -> bool {
+        if self.click_advance() != "page" {
             return false;
         }
         if self.scene.get("メッセージカーソル").is_none() {
@@ -195,12 +199,16 @@ impl Vm {
         }
         self.scene.draw_order().into_iter().any(|object| {
             object.kind == Kind::Message
-                && self.scene.effective_visible(object)
+                && self.message_box_accepts_click(object)
                 && object.play.as_ref().is_some_and(|play| play.waiting_click)
                 && object
                     .get(Prop::ONIDLE)
                     .is_some_and(|value| !value.as_str().trim().is_empty())
         })
+    }
+
+    fn idle_handles_page_click(&self) -> bool {
+        self.mouse_left_click && self.idle_handles_key_page_click()
     }
 
     /// Comando del script de escena (no el bucle del cuadro de mensaje) y si el menú de elección existe.
@@ -617,6 +625,9 @@ impl Vm {
                         false,
                         &extra.join(" "),
                     );
+                    if !right {
+                        self.mouse_left_click = false;
+                    }
                     fired = true;
                     break;
                 }

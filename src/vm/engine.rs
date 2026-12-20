@@ -2,6 +2,9 @@ use super::*;
 
 impl Env for Vm {
     fn get_var(&mut self, name: &str) -> Value {
+        if name == "@HistoryCount" {
+            return Value::Int(self.history_pixel_height(None));
+        }
         match self.lookup(name) {
             Some(v) => v.clone(),
             None => match self.system_var(name) {
@@ -101,7 +104,13 @@ impl Env for Vm {
                     .any(|objs| objs.iter().any(|o| o.name == s(0))),
             ),
             Func::FILEEXISTS => Value::Bool(self.assets.data().find(&s(0)).is_some()),
-            Func::GETHISTORYCOUNT => Value::Int(self.history.len() as i64),
+            Func::GETHISTORYCOUNT => {
+                if let Some(fmt) = a.first().map(Value::as_str).filter(|s| !s.is_empty()) {
+                    Value::Int(self.history_pixel_height(Some(&fmt)))
+                } else {
+                    Value::Int(self.history.len() as i64)
+                }
+            }
             Func::GETGROUPINDEX => {
                 let (group, item_name) = self
                     .prevmenu_button(&s(0), a.get(1))

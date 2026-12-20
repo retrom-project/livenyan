@@ -1074,9 +1074,12 @@ impl Vm {
         matches!(self.state, State::Ended)
     }
 
-    /// True when a message box can accept a click (visible, or hidden while no
-    /// event handler such as `閉じる` is currently waiting on `@LClick`).
+    /// True when a message box can accept a click (visible, not ignoring mouse clicks,
+    /// or hidden while no event handler such as `閉じる` is currently waiting on `@LClick`).
     pub(crate) fn message_box_accepts_click(&self, object: &crate::scene::Obj) -> bool {
+        if object.ignores_mouse(crate::scene::MouseHit::Left) {
+            return false;
+        }
         self.scene.effective_visible(object)
             || !self.frames.iter().any(|f| f.saved_state.is_some())
     }
@@ -1148,12 +1151,16 @@ impl Vm {
         if released {
             return;
         }
+        let now = self.now;
         let mut skipped_wait = false;
         for name in self.play_names() {
             let Some(playback) = self.play_mut(&name) else {
                 continue;
             };
-            if playback.click_skips_wait && playback.wait_for.take().is_some() {
+            if playback.click_skips_wait
+                && (playback.wait_for.take().is_some() || playback.next > now)
+            {
+                playback.next = now;
                 playback.click_skips_wait = false;
                 skipped_wait = true;
             }
@@ -1797,6 +1804,10 @@ impl Vm {
         }
     }
 
+    pub(crate) fn consume_key_click(&mut self, key: usize) {
+        self.key_clicks.remove(&key);
+    }
+
     /// Repetición de tecla (el flanco ya se registró). `@KeyRepeat`, no `@KeyClick`.
     pub fn set_key_repeat(&mut self, key: usize) {
         if key < KEY_SLOTS {
@@ -2363,6 +2374,50 @@ impl Vm {
         }
     }
 
+    /// Measures a `Caption` object's rendered `(width, height)` using the active font and
+    /// `prepare_display_text`, and caches the result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp`
+    /// and click hit-testing (`pointer_box`) stay pixel-accurate immediately after creation/edit.
+    pub(crate) fn sync_caption_metrics(&mut self, name: &str) {
+        let Some(o) = self.scene.get(name) else {
+            return;
+        };
+        if o.kind != Kind::Caption {
+            return;
+        }
+        let raw_text = o.str(Prop::TEXT);
+        let family = o.str(Prop::FONTNAME);
+        let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f32;
+        let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
+        let font_style = o.int(Prop::FONTSTYLE, 0) as u8;
+        let prepared = crate::text::prepare_display_text(&raw_text);
+        let line_count = prepared.lines().count().max(1) as i64;
+        let measured_w = if prepared.is_empty() {
+            0i64
+        } else if let Some(renderer) = self.message_font(&family) {
+            let px = renderer.size_for_cell_height(font_h);
+            prepared
+                .lines()
+                .map(|line| renderer.measure_text_width_raw_styled(line, px, font_style))
+                .fold(0.0f32, f32::max)
+                .ceil() as i64
+        } else {
+            prepared
+                .lines()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| f64::from(font_h) * caption_char_width(c))
+                        .sum::<f64>()
+                })
+                .fold(0.0f64, f64::max)
+                .ceil() as i64
+        };
+        let measured_h = (line_count as f32 * (font_h + line_space)).ceil() as i64;
+        if let Some(obj) = self.scene.get_mut(name) {
+            obj.props.insert(Prop::ORIGWIDTH, Value::Int(measured_w));
+            obj.props.insert(Prop::ORIGHEIGHT, Value::Int(measured_h));
+        }
+    }
+
     /// GetProp con valores por defecto del tipo adecuado: cadena vacía para propiedades de
     /// texto (PARENT, SOURCE, eventos...), VISIBLE=false si el objeto no existe
     /// (LiveNovel: `__vis = GetProp(土台, VISIBLE)` tras ObjDel de historial → caja
@@ -2407,8 +2462,12 @@ impl Vm {
         if let Some(o) = self.scene.get(obj) {
             if matches!(p, Prop::WIDTH | Prop::ORIGWIDTH) {
                 if o.kind == Kind::Caption {
-                    let text = o.str(Prop::TEXT);
-                    let font_h = o.int(Prop::FONTHEIGHT, 18).max(1) as f64;
+                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int).filter(|&w| w > 0) {
+                        return Value::Int(ow);
+                    }
+                    let raw = o.str(Prop::TEXT);
+                    let text = crate::text::prepare_display_text(&raw);
+                    let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f64;
                     let max_w = text
                         .lines()
                         .map(|line| {
@@ -2427,8 +2486,12 @@ impl Vm {
                 }
             } else if matches!(p, Prop::HEIGHT | Prop::ORIGHEIGHT) {
                 if o.kind == Kind::Caption {
-                    let text = o.str(Prop::TEXT);
-                    let font_h = o.int(Prop::FONTHEIGHT, 18).max(1);
+                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int).filter(|&h| h > 0) {
+                        return Value::Int(oh);
+                    }
+                    let raw = o.str(Prop::TEXT);
+                    let text = crate::text::prepare_display_text(&raw);
+                    let font_h = o.int(Prop::FONTHEIGHT, 24).max(1);
                     let linespace = o.int(Prop::LINESPACE, 0);
                     let lines = text.lines().count().max(1) as i64;
                     return Value::Int(lines * (font_h + linespace));

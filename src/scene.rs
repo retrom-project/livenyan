@@ -78,11 +78,20 @@ impl Kind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextStyle {
+    /// Delphi TColor (`0x00BBGGRR`), `None` inherits the message box `FONTCOLOR`.
+    pub color: Option<u32>,
+    /// Delphi `TFontStyles` bitmask (`1`=bold, `2`=italic, `4`=underline, `8`=strikeout).
+    pub font_style: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextItem {
     Char(String),
     Newline,
     Image { source: String, align: u8 },
+    Style(TextStyle),
 }
 
 /// Elementos pendientes de la reproducción de texto de un objeto de mensaje.
@@ -156,6 +165,8 @@ pub struct Obj {
     pub ended_unnotified: bool,
     /// Created by `CmdType::Cinema` (LiveCinema components do not expose `PR_ALPHA`).
     pub is_cinema_component: bool,
+    /// Vertical scroll offset in pixels for `CallHist` / scrollable message boxes.
+    pub scroll_y: i32,
 }
 
 impl Obj {
@@ -177,6 +188,7 @@ impl Obj {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            scroll_y: 0,
         }
     }
 
@@ -1204,6 +1216,7 @@ mod tests {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            scroll_y: 0,
         }
     }
 
