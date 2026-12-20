@@ -454,10 +454,16 @@ impl Vm {
     }
 
     pub(crate) fn step_while_loop(&mut self, script: &Lsb, c: &Command) -> usize {
+        const MAX_WHILE_BACK_EDGES_PER_TICK: u32 = 1024;
         self.eval(c.expr("Calc"));
         let next = Self::loop_target(script, c.u32("Start").unwrap_or(0), CmdType::While);
-        // LiveMaker es cooperativo: cada vuelta cede el frame (eventos, texto, timers)
-        self.yielded = true;
+        // LiveMaker runs structured While data loops synchronously within a frame
+        // (using Wait/DoEvent for frame pacing); cap back-edges per tick so a
+        // busy-polling While loop still yields cleanly to timers/input/rendering.
+        self.while_back_edges = self.while_back_edges.saturating_add(1);
+        if self.while_back_edges >= MAX_WHILE_BACK_EDGES_PER_TICK {
+            self.yielded = true;
+        }
         next
     }
 

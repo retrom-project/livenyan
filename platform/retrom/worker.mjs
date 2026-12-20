@@ -191,8 +191,12 @@ async function start(message) {
   scheduleTick(performance.now());
 }
 
+const RPC_MESSAGE_TYPES = new Set(["pause", "resume", "export", "screenshot"]);
+
 globalThis.onmessage = async (event) => {
   const message = event.data;
+  const expectsResult =
+    typeof message?.id === "number" && RPC_MESSAGE_TYPES.has(message?.type);
   try {
     if (message.type === "start") {
       await start(message);
@@ -212,7 +216,7 @@ globalThis.onmessage = async (event) => {
         if (message.bitmap) {
           try {
             if (!stopped && engine && typeof engine.uploadVideoFrame === "function") {
-              engine.uploadVideoFrame(message.id, message.bitmap);
+              engine.uploadVideoFrame(message.videoId, message.bitmap);
             }
           } finally {
             message.bitmap.close?.();
@@ -221,7 +225,7 @@ globalThis.onmessage = async (event) => {
         break;
       case "video-ended":
         if (!stopped && engine && typeof engine.notifyVideoEnded === "function") {
-          engine.notifyVideoEnded(message.id);
+          engine.notifyVideoEnded(message.videoId);
           flushVideoCommands();
         }
         break;
@@ -265,9 +269,9 @@ globalThis.onmessage = async (event) => {
       default:
         throw new Error("LIVENYAN_COMMAND_INVALID");
     }
-    if (message.id) post({type: "result", id: message.id, value});
+    if (expectsResult) post({type: "result", id: message.id, value});
   } catch (error) {
-    if (message.id) post({type: "result", id: message.id, error: String(error?.message || error)});
+    if (expectsResult) post({type: "result", id: message.id, error: String(error?.message || error)});
     else fail(error);
   }
 };

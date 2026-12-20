@@ -2696,3 +2696,220 @@ fn history_count_and_call_hist_scroll_to_bottom() {
     assert_eq!(hist_obj.scroll_y, scroll_pos as i32);
     assert!(!hist_obj.text.is_empty());
 }
+
+#[test]
+fn while_loop_completes_data_iteration_within_single_tick() {
+    let mut vm = fixture_vm();
+    let script = Arc::new(crate::lsb::Lsb {
+        name: "while_data.lsb".into(),
+        version: 117,
+        flags: 0,
+        command_params: vec![],
+        commands: vec![
+            crate::lsb::Command {
+                kind: CmdType::WhileInit as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 1,
+                fields: vec![(
+                    "Calc".into(),
+                    crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                        entries: vec![crate::lsb::OpeData {
+                            op: crate::lsb::op::TO,
+                            name: "i".into(),
+                            func: None,
+                            operands: vec![crate::lsb::Param::Int(0)],
+                        }],
+                    }),
+                )],
+            },
+            crate::lsb::Command {
+                kind: CmdType::While as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 2,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::SMALL,
+                                name: "____arg".into(),
+                                func: None,
+                                operands: vec![
+                                    crate::lsb::Param::Var("i".into()),
+                                    crate::lsb::Param::Int(400),
+                                ],
+                            }],
+                        }),
+                    ),
+                    ("End".into(), crate::lsb::Field::U32(3)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::WhileLoop as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 3,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![
+                                        crate::lsb::Param::Var("i".into()),
+                                        crate::lsb::Param::Int(1),
+                                    ],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "i".into(),
+                                    func: None,
+                                    operands: vec![crate::lsb::Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    ),
+                    ("Start".into(), crate::lsb::Field::U32(1)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::Calc as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 4,
+                fields: vec![(
+                    "Calc".into(),
+                    crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                        entries: vec![crate::lsb::OpeData {
+                            op: crate::lsb::op::TO,
+                            name: "done".into(),
+                            func: None,
+                            operands: vec![crate::lsb::Param::Flag(true)],
+                        }],
+                    }),
+                )],
+            },
+        ],
+    });
+    vm.frames = vec![Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: None,
+        sender: None,
+        event_prop: None,
+        auto_scrap_sender: false,
+    }];
+    vm.state = State::Running;
+    vm.update(16.0, 20_000);
+    assert_eq!(vm.get_var("i"), Value::Int(400));
+    assert_eq!(vm.get_var("done"), Value::Bool(true));
+}
+
+#[test]
+fn while_loop_yields_bounded_busy_poll_without_exhausting_budget() {
+    let mut vm = fixture_vm();
+    let script = Arc::new(crate::lsb::Lsb {
+        name: "while_poll.lsb".into(),
+        version: 117,
+        flags: 0,
+        command_params: vec![],
+        commands: vec![
+            crate::lsb::Command {
+                kind: CmdType::While as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 1,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::EQUAL,
+                                name: "____arg".into(),
+                                func: None,
+                                operands: vec![
+                                    crate::lsb::Param::Var("stop".into()),
+                                    crate::lsb::Param::Flag(false),
+                                ],
+                            }],
+                        }),
+                    ),
+                    ("End".into(), crate::lsb::Field::U32(2)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::WhileLoop as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 2,
+                fields: vec![
+                    ("Calc".into(), crate::lsb::Field::Expr(Default::default())),
+                    ("Start".into(), crate::lsb::Field::U32(0)),
+                ],
+            },
+        ],
+    });
+    vm.set_var("stop", Value::Bool(false));
+    vm.frames = vec![Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: None,
+        sender: None,
+        event_prop: None,
+        auto_scrap_sender: false,
+    }];
+    vm.state = State::Running;
+    let steps = vm.update(16.0, 20_000);
+    assert!(steps < 20_000, "busy poll should yield before frame budget");
+    assert!(vm.budget_location.is_none());
+    vm.set_var("stop", Value::Bool(true));
+    vm.update(32.0, 20_000);
+    assert!(vm.frames.is_empty());
+}
+
+#[test]
+fn status_flush_defers_during_wait_until_transition_and_flushes_when_idle() {
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("メタシナリオ完了".into(), 3);
+    vm.globals
+        .insert("メタシナリオ完了".into(), Value::Bool(true));
+    vm.status_dirty = true;
+    vm.state = State::WaitUntil {
+        until: 1000.0,
+        skippable: false,
+    };
+    assert!(
+        !vm.is_idle_for_status_flush(),
+        "timed WaitUntil transition must not trigger background status flush"
+    );
+    vm.state = State::WaitText {
+        target: "メッセージボックス".into(),
+    };
+    assert!(
+        vm.is_idle_for_status_flush(),
+        "WaitText interactive wait is safe for background status flush"
+    );
+    vm.frames.clear();
+    vm.state = State::Running;
+    assert!(
+        vm.is_idle_for_status_flush(),
+        "empty call stack at root is safe for background status flush"
+    );
+}

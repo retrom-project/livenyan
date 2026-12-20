@@ -66,3 +66,39 @@ test("bridge rejects invalid overlayRoots and textCodepagePath outside active ov
     globalThis.fetch = prevFetch;
   }
 });
+
+test("worker ignores fire-and-forget video messages without emitting RPC results", async () => {
+  const prevPostMessage = globalThis.postMessage;
+  const prevOnMessage = globalThis.onmessage;
+  const posted = [];
+  globalThis.postMessage = (message) => posted.push(message);
+  try {
+    await import(`./worker.mjs?test=${Date.now()}`);
+    assert.equal(typeof globalThis.onmessage, "function");
+    let closed = false;
+    await globalThis.onmessage({
+      data: {
+        type: "video-frame",
+        videoId: 1,
+        id: 1,
+        bitmap: {close: () => { closed = true; }},
+      },
+    });
+    assert.equal(closed, true);
+    await globalThis.onmessage({
+      data: {type: "video-ended", videoId: 1, id: 1},
+    });
+    assert.deepEqual(
+      posted.filter((m) => m.type === "result"),
+      [],
+    );
+    await globalThis.onmessage({data: {type: "pause", id: 1}});
+    const results = posted.filter((m) => m.type === "result");
+    assert.equal(results.length, 1);
+    assert.equal(results[0].id, 1);
+    assert.equal(results[0].error, undefined);
+  } finally {
+    globalThis.postMessage = prevPostMessage;
+    globalThis.onmessage = prevOnMessage;
+  }
+});

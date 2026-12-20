@@ -380,6 +380,7 @@ pub struct Vm {
     pub skip: bool,
     pub queue: std::collections::VecDeque<ObjEvent>,
     yielded: bool,
+    while_back_edges: u32,
     budget_location: Option<String>,
     last_budget_report_ms: f64,
     pressed_keys: HashSet<usize>,
@@ -903,6 +904,7 @@ impl Vm {
             skip: false,
             queue: Default::default(),
             yielded: false,
+            while_back_edges: 0,
             budget_location: None,
             last_budget_report_ms: f64::NEG_INFINITY,
             pressed_keys: HashSet::new(),
@@ -1145,6 +1147,29 @@ impl Vm {
             .filter(|(k, _)| self.global_scopes.get(*k) == Some(&3))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// `true` when the VM is at a stable interactive/idle point (not mid-script,
+    /// mid-transition `WaitUntil`, or inside an event handler) so background
+    /// `statussavedata` persistence cannot capture transient transition flags.
+    fn is_idle_for_status_flush(&self) -> bool {
+        if self.frames.is_empty() {
+            return true;
+        }
+        if self.frames.iter().any(|f| f.saved_state.is_some()) {
+            return false;
+        }
+        match self.state {
+            State::WaitText { .. } | State::Menu { .. } | State::Ended => true,
+            State::WaitUntil { .. } => false,
+            State::Running => self.frames.last().is_some_and(|frame| {
+                frame
+                    .script
+                    .commands
+                    .get(frame.pc)
+                    .is_some_and(|cmd| CmdType::from(cmd.kind) == CmdType::Wait)
+            }),
+        }
     }
 
     fn eval(&mut self, e: Option<&LiveParser>) -> Value {
@@ -1824,6 +1849,7 @@ impl Vm {
         self.fire_idle_events();
         self.dispatch_events();
         self.yielded = false;
+        self.while_back_edges = 0;
         let mut n = 0;
         let mut budget_location = None;
         let mut sampled_locations: HashMap<String, u64> = HashMap::new();
@@ -1867,7 +1893,8 @@ impl Vm {
         self.update_plays();
         if self.status_dirty
             && crate::save::has_virtual_save_store()
-            && (self.frames.is_empty() || now - self.last_status_flush_ms >= 2000.0)
+            && self.is_idle_for_status_flush()
+            && (matches!(self.state, State::Ended) || now - self.last_status_flush_ms >= 5000.0)
         {
             self.flush_status();
         }

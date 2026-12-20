@@ -316,14 +316,14 @@ export async function create(options) {
       video = createVideoManager({
         records: derivedMedia.records,
         readFile,
-        onFrame: (id, bitmap) => {
+        onFrame: (videoId, bitmap) => {
           if (stopped) {
             bitmap.close?.();
             return;
           }
-          worker.postMessage({type: "video-frame", id, bitmap}, [bitmap]);
+          worker.postMessage({type: "video-frame", videoId, bitmap}, [bitmap]);
         },
-        onEnded: (id) => notify("video-ended", {id}),
+        onEnded: (videoId) => notify("video-ended", {videoId}),
         onError: (error) => {
           console.warn("livenyan video:", error);
         },
