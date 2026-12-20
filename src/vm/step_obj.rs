@@ -190,12 +190,8 @@ impl Vm {
                 .map(Value::as_int)
                 .unwrap_or(0)
                 == 0;
-            let bar = crate::slider::SliderPart::new(
+            let (bar, thumb, buttons) = crate::slider::SliderPart::parts(
                 self.slider_asset_size(&src),
-                2,
-                horizontal,
-            );
-            let thumb = crate::slider::SliderPart::new(
                 self.slider_asset_size(
                     props
                         .get(&Prop::THUMBSOURCE)
@@ -203,10 +199,6 @@ impl Vm {
                         .unwrap_or_default()
                         .as_str(),
                 ),
-                3,
-                horizontal,
-            );
-            let buttons = crate::slider::SliderPart::new(
                 self.slider_asset_size(
                     props
                         .get(&Prop::BUTTONSOURCE)
@@ -214,7 +206,6 @@ impl Vm {
                         .unwrap_or_default()
                         .as_str(),
                 ),
-                6,
                 horizontal,
             );
             let bar_size = props

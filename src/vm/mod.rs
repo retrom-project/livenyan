@@ -1446,7 +1446,6 @@ impl Vm {
         if matches!(self.state, State::Ended)
             || self.menu_is_modal()
             || self.frames.iter().any(|f| f.saved_state.is_some())
-            || !self.queue.is_empty()
         {
             return;
         }

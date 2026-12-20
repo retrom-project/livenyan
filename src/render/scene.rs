@@ -540,6 +540,14 @@ fn ancestor_clip_rect(vm: &Vm, o: &Obj) -> Option<Rect> {
         if has_w && has_h {
             let pw = po.int(Prop::WIDTH, po.int(Prop::ORIGWIDTH, 0)).max(0) as f64;
             let ph = po.int(Prop::HEIGHT, po.int(Prop::ORIGHEIGHT, 0)).max(0) as f64;
+            // Skipped/unprobed Movie or unloaded Image/Cinema parents have 0x0 size and must
+            // never scissor away their children (e.g. Title Screen & Loading Tip over skipped WMV).
+            // Only Box parents legitimately animate WIDTH/HEIGHT to 0 to collapse children.
+            if po.kind != Kind::Box && (pw <= 0.0 || ph <= 0.0) {
+                parent_name = po.str(Prop::PARENT);
+                guard += 1;
+                continue;
+            }
             let (px, py, rw, rh) = vm.scene.placed_rect(po, pw, ph);
             let (qx, qy) = vm.quake_draw_offset(&po.name);
             let r = Rect::new((px + qx) as f32, (py + qy) as f32, rw as f32, rh as f32);
@@ -877,9 +885,8 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                     .as_ref()
                     .and_then(|key| gfx.images.get(key))
                     .map(|(_, w, h)| (*w, *h));
-                let bar_part = SliderPart::new(bar_size, 2, horizontal);
-                let thumb_part = SliderPart::new(thumb_size, 3, horizontal);
-                let button_part = SliderPart::new(button_size, 6, horizontal);
+                let (bar_part, thumb_part, button_part) =
+                    SliderPart::parts(bar_size, thumb_size, button_size, horizontal);
                 let size = slider_size(ow, oh, horizontal, bar_part, thumb_part, button_part);
                 let (width, height) = (size.width, size.height);
                 if width == 0 || height == 0 {
@@ -1359,5 +1366,75 @@ pub(crate) fn draw_scene<B: RenderBackend>(
             Color::rgba(r, g, b, a),
             Blend::Blend,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archive::GameData;
+    use crate::vm::Options;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[test]
+    fn ancestor_clip_rect_skips_zero_sized_movie_but_clips_sized_button_and_box() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (960, 540),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        // Skipped WMV movie parent with 0x0 size must NOT clip children
+        vm.scene.create(
+            "タイトルループ",
+            Kind::Movie,
+            HashMap::from([
+                (Prop::ORIGWIDTH, Value::Int(0)),
+                (Prop::ORIGHEIGHT, Value::Int(0)),
+                (Prop::VISIBLE, Value::Bool(true)),
+            ]),
+        );
+        vm.scene.create(
+            "開始",
+            Kind::Button,
+            HashMap::from([
+                (Prop::PARENT, Value::Str("タイトルループ".into())),
+                (Prop::LEFT, Value::Int(100)),
+                (Prop::TOP, Value::Int(200)),
+                (Prop::WIDTH, Value::Int(260)),
+                (Prop::HEIGHT, Value::Int(40)),
+                (Prop::VISIBLE, Value::Bool(true)),
+            ]),
+        );
+        vm.scene.create(
+            "ノイズ",
+            Kind::Image,
+            HashMap::from([
+                (Prop::PARENT, Value::Str("開始".into())),
+                (Prop::VISIBLE, Value::Bool(true)),
+            ]),
+        );
+        let btn = vm.scene.get("開始").unwrap();
+        assert!(
+            ancestor_clip_rect(&vm, btn).is_none(),
+            "0x0 skipped Movie parent must not clip child buttons"
+        );
+        let noise = vm.scene.get("ノイズ").unwrap();
+        let clip = ancestor_clip_rect(&vm, noise).expect("sized Button parent must clip child");
+        assert_eq!((clip.x, clip.y, clip.w, clip.h), (100.0, 200.0, 260.0, 40.0));
     }
 }

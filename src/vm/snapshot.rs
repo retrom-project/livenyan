@@ -192,6 +192,19 @@ impl Writer {
                 self.u8(4);
                 self.str(s);
             }
+            Pending::History {
+                page,
+                items,
+                new_entry,
+            } => {
+                self.u8(5);
+                self.str(page);
+                self.bool(*new_entry);
+                self.u32(items.len() as u32);
+                for it in items {
+                    self.text_item(it);
+                }
+            }
         }
     }
     fn obj(&mut self, o: &Obj, archived: bool, born: u64, presented: bool) {
@@ -437,6 +450,20 @@ impl<'a> Reader<'a> {
             2 => Ok(Pending::Click),
             3 => Ok(Pending::Pause),
             4 => Ok(Pending::Notify(self.str()?)),
+            5 => {
+                let page = self.str()?;
+                let new_entry = self.bool()?;
+                let n = self.u32()? as usize;
+                let mut items = Vec::with_capacity(n.min(1024));
+                for _ in 0..n {
+                    items.push(self.text_item()?);
+                }
+                Ok(Pending::History {
+                    page,
+                    items,
+                    new_entry,
+                })
+            }
             tag => Err(format!("bad Pending tag {tag}")),
         }
     }

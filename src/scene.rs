@@ -109,6 +109,12 @@ pub enum Pending {
     Pause,
     /// Evento en línea (TWdOpeEvent) -> ONNOTIFY.
     Notify(String),
+    /// Incremental backlog history record emitted when the corresponding text chunk plays.
+    History {
+        page: String,
+        items: Vec<TextItem>,
+        new_entry: bool,
+    },
 }
 
 /// Reproducción de texto del mensaje. Vive en el objeto: al borrarlo, se va con él.

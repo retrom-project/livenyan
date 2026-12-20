@@ -8,11 +8,47 @@ pub struct SliderPart {
 
 impl SliderPart {
     pub fn new(size: Option<(u32, u32)>, expected_frames: u32, horizontal: bool) -> Option<Self> {
+        Self::new_with_cross_hint(size, expected_frames, horizontal, None)
+    }
+
+    pub fn new_with_cross_hint(
+        size: Option<(u32, u32)>,
+        expected_frames: u32,
+        horizontal: bool,
+        cross_hint: Option<u32>,
+    ) -> Option<Self> {
         let (w, h) = size?;
         if w == 0 || h == 0 {
             return None;
         }
-        let axis_size = if horizontal { w } else { h };
+        // LiveMaker slider/scrollbar sprite sheets (even for vertical ORIENTATION=1 scrollbars,
+        // e.g. 履歴スクロールバー 32x402, つまみ 48x16, 矢印 96x16) store multi-state frames
+        // horizontally side-by-side. Preserve vertical-sheet splitting when frames are stacked
+        // along Y (e.g. 6x300, 16x39, 16x96).
+        let frames_horizontal = if horizontal {
+            true
+        } else if expected_frames > 1 {
+            let horiz_div = w >= expected_frames && w % expected_frames == 0;
+            let vert_div = h >= expected_frames && h % expected_frames == 0;
+            if let Some(cross) = cross_hint.filter(|&c| c > 0) {
+                if horiz_div && w / expected_frames == cross {
+                    true
+                } else if vert_div && w <= cross {
+                    false
+                } else {
+                    horiz_div && w > h
+                }
+            } else if horiz_div && w > h {
+                true
+            } else if vert_div {
+                false
+            } else {
+                horiz_div
+            }
+        } else {
+            false
+        };
+        let axis_size = if frames_horizontal { w } else { h };
         let frames = if axis_size >= expected_frames && axis_size % expected_frames == 0 {
             expected_frames
         } else if expected_frames == 6 && axis_size >= 2 && axis_size % 2 == 0 {
@@ -20,7 +56,7 @@ impl SliderPart {
         } else {
             1
         };
-        let cell_size = if horizontal {
+        let cell_size = if frames_horizontal {
             (w / frames, h)
         } else {
             (w, h / frames)
@@ -29,8 +65,27 @@ impl SliderPart {
             source_size: (w, h),
             cell_size,
             frames,
-            horizontal,
+            horizontal: frames_horizontal,
         })
+    }
+
+    /// Resolve `(bar, thumb, buttons)` together so vertical scrollbars with horizontal
+    /// 2-frame track sheets (e.g. `32x402` paired with `16x16` thumb/arrows) split along X.
+    pub fn parts(
+        bar_size: Option<(u32, u32)>,
+        thumb_size: Option<(u32, u32)>,
+        button_size: Option<(u32, u32)>,
+        horizontal: bool,
+    ) -> (Option<Self>, Option<Self>, Option<Self>) {
+        let thumb = Self::new(thumb_size, 3, horizontal);
+        let buttons = Self::new(button_size, 6, horizontal);
+        let cross_hint = thumb
+            .map(|p| if horizontal { p.cell_size.1 } else { p.cell_size.0 })
+            .or_else(|| {
+                buttons.map(|p| if horizontal { p.cell_size.1 } else { p.cell_size.0 })
+            });
+        let bar = Self::new_with_cross_hint(bar_size, 2, horizontal, cross_hint);
+        (bar, thumb, buttons)
     }
 
     pub fn source_rect(self, frame: u32) -> (i32, i32, u32, u32) {
@@ -142,6 +197,30 @@ mod tests {
             SliderSize {
                 width: 120,
                 height: 200
+            }
+        );
+    }
+
+    #[test]
+    fn splits_horizontal_strips_on_vertical_scrollbar() {
+        let (bar, thumb, buttons) = SliderPart::parts(
+            Some((32, 402)),
+            Some((48, 16)),
+            Some((96, 16)),
+            false,
+        );
+        let bar = bar.unwrap();
+        let thumb = thumb.unwrap();
+        let buttons = buttons.unwrap();
+        assert_eq!(bar.cell_size, (16, 402));
+        assert_eq!(thumb.cell_size, (16, 16));
+        assert_eq!(buttons.cell_size, (16, 16));
+        assert_eq!(buttons.source_rect(3), (48, 0, 16, 16));
+        assert_eq!(
+            slider_size(0, 480, false, Some(bar), Some(thumb), Some(buttons)),
+            SliderSize {
+                width: 16,
+                height: 480
             }
         );
     }

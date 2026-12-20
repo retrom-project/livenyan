@@ -1552,6 +1552,7 @@ pub fn tcolor(v: i64, alpha: u8) -> [u8; 4] {
     ]
 }
 
+#[cfg(test)]
 fn em_size_for_cell_height(height: f32, cell_height: f32) -> f32 {
     if height.is_finite() && height > 0.0 && cell_height.is_finite() && cell_height > 0.0 {
         height / cell_height

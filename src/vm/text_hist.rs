@@ -19,7 +19,7 @@ fn system_text_event_name(event: &str) -> Option<&str> {
 fn plan_has_trailing_click_wait(plan: &[Pending]) -> bool {
     for pending in plan.iter().rev() {
         match pending {
-            Pending::Clear => continue,
+            Pending::Clear | Pending::History { .. } => continue,
             Pending::Notify(event) if system_text_event_name(event) == Some("TEXTCLEAR") => {
                 continue;
             }
@@ -44,6 +44,25 @@ impl Vm {
                 self.history.pop_front();
             }
         }
+    }
+
+    pub(crate) fn record_history_chunk(
+        &mut self,
+        page: String,
+        items: Vec<TextItem>,
+        new_entry: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if !new_entry
+            && let Some(last) = self.history.back_mut()
+            && last.page == page
+        {
+            last.text.extend(items);
+            return;
+        }
+        self.append_history(page, items);
     }
 
     pub(crate) fn run_text(
@@ -114,9 +133,15 @@ impl Vm {
         };
         let mut plan: Vec<Pending> = vec![];
         let mut cur: Vec<TextItem> = vec![];
-        let mut history_items: Vec<TextItem> = vec![];
+        let mut hist_buf: Vec<TextItem> = vec![];
+        let mut hist_new_entry = true;
         let mut last_live_style = TextStyle::default();
         let mut last_hist_style = TextStyle::default();
+        let page = self
+            .frames
+            .last()
+            .map(|frame| frame.script.name.clone())
+            .unwrap_or_default();
         let decorator_style = |decor_idx: i32| -> TextStyle {
             let Some(d) = (decor_idx >= 0)
                 .then(|| tw.decorators.get(decor_idx as usize))
@@ -128,7 +153,25 @@ impl Vm {
             let font_style = (d.raw[2] > 0 && d.raw[2] < 16).then_some(d.raw[2] as u8);
             TextStyle { color, font_style }
         };
-        let flush = |plan: &mut Vec<Pending>, cur: &mut Vec<TextItem>| {
+        let flush = |plan: &mut Vec<Pending>,
+                     cur: &mut Vec<TextItem>,
+                     hist_buf: &mut Vec<TextItem>,
+                     hist_new_entry: &mut bool| {
+            if keep_history && !hist_buf.is_empty() {
+                let has_content = hist_buf
+                    .iter()
+                    .any(|it| !matches!(it, TextItem::Style(_)));
+                if has_content {
+                    plan.push(Pending::History {
+                        page: page.clone(),
+                        items: std::mem::take(hist_buf),
+                        new_entry: *hist_new_entry,
+                    });
+                    *hist_new_entry = false;
+                } else {
+                    hist_buf.clear();
+                }
+            }
             if !cur.is_empty() {
                 plan.push(Pending::Text {
                     items: std::mem::take(cur),
@@ -160,10 +203,10 @@ impl Vm {
                     }
                     if keep_history && matches_history(*condition) {
                         if style != last_hist_style {
-                            history_items.push(TextItem::Style(style));
+                            hist_buf.push(TextItem::Style(style));
                             last_hist_style = style;
                         }
-                        history_items.push(TextItem::Char(ch.clone()));
+                        hist_buf.push(TextItem::Char(ch.clone()));
                     }
                 }
                 Glyph::Var { name, .. } => {
@@ -184,7 +227,7 @@ impl Vm {
                         };
                         cur.push(item.clone());
                         if keep_history {
-                            history_items.push(item);
+                            hist_buf.push(item);
                         }
                     }
                 }
@@ -192,15 +235,15 @@ impl Vm {
                     brk::LINE => {
                         cur.push(TextItem::Newline);
                         if keep_history {
-                            history_items.push(TextItem::Newline);
+                            hist_buf.push(TextItem::Newline);
                         }
                     }
                     // <PS> sin letras (solo tags CG/audio): no es pausa de lectura.
                     brk::PAUSE if !has_chars => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                     }
                     brk::PAUSE => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         plan.push(Pending::Pause);
                     }
                     // <PG> con diálogo: clic + 改ページ (script.html). Si ya hubo
@@ -216,7 +259,7 @@ impl Vm {
                     // el último `<PG>` tras STOPSND dejaba el cuadro
                     // vacío esperando un clic fantasma).
                     brk::PAGE if !has_chars => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         plan.push(Pending::Clear);
                         last_live_style = TextStyle::default();
                     }
@@ -224,28 +267,24 @@ impl Vm {
                         let had_visible = cur
                             .iter()
                             .any(|it| !matches!(it, TextItem::Style(_)));
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         if had_visible && !plan_has_trailing_click_wait(&plan) {
                             plan.push(Pending::Click);
                         }
                         plan.push(Pending::Clear);
                         last_live_style = TextStyle::default();
-                        if keep_history
-                            && !history_items.is_empty()
-                            && !matches!(history_items.last(), Some(TextItem::Newline))
-                        {
-                            history_items.push(TextItem::Newline);
-                        }
+                        last_hist_style = TextStyle::default();
+                        hist_new_entry = true;
                     }
                     // <CLR> / other breaks: clear without an implied click-wait.
                     _ => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         plan.push(Pending::Clear);
                         last_live_style = TextStyle::default();
                     }
                 },
                 Glyph::Event { event } => {
-                    flush(&mut plan, &mut cur);
+                    flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                     if system_text_event_name(event) == Some("TEXTCLEAR") {
                         last_live_style = TextStyle::default();
                     }
@@ -271,7 +310,7 @@ impl Vm {
                             cur.push(item.clone());
                         }
                         if hist {
-                            history_items.push(item);
+                            hist_buf.push(item);
                         }
                     } else {
                         self.warn(
@@ -283,7 +322,7 @@ impl Vm {
                 _ => {}
             }
         }
-        flush(&mut plan, &mut cur);
+        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
         if log::log_enabled!(log::Level::Debug) {
             let tags: Vec<String> = tw
                 .body
@@ -303,14 +342,6 @@ impl Vm {
                 })
                 .collect();
             log::debug!("TextIns {target}: {} glyphs, tags {tags:?}", tw.body.len());
-        }
-        if keep_history {
-            let page = self
-                .frames
-                .last()
-                .map(|frame| frame.script.name.clone())
-                .unwrap_or_default();
-            self.append_history(page, history_items);
         }
         self.start_play(target, plan);
         if wait
@@ -1328,10 +1359,80 @@ mod tests {
                 .any(|it| matches!(it, TextItem::Style(st) if st.color == Some(0x00FF_AAAA))),
             "backlog must preserve inline decorator colors: {hist:?}"
         );
-        assert!(
-            hist.iter().any(|it| matches!(it, TextItem::Newline)),
-            "backlog must separate brk::PAGE turns with a newline: {hist:?}"
+        // Unread second page ("花") must NOT be dumped into backlog before the page break advances
+        assert_eq!(
+            vm.history.len(),
+            1,
+            "future unread page after brk::PAGE must not appear in backlog yet"
         );
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.history.len(), 2);
+        let combined = vm.build_history_items(false);
+        assert!(
+            combined.iter().any(|it| matches!(it, TextItem::Newline)),
+            "backlog must separate brk::PAGE turns with a newline: {combined:?}"
+        );
+    }
+
+    #[test]
+    fn textpaused_holds_playback_until_cleared() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}PAUSE\r\n".into(),
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+        vm.run_text("msg", &text, false, false, false);
+        // Simulate MESON holding TEXTPAUSED=1 before playback starts
+        vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(true));
+        vm.update_plays();
+        assert_eq!(
+            vm.get_prop("msg", Prop::TEXT),
+            Value::Str(String::new()),
+            "TEXTPAUSED=1 must hold text playback until cleared"
+        );
+        // MESON finishes and clears TEXTPAUSED=0 -> chunk 1 plays and stops at PAUSE
+        vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(false));
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        assert!(vm.play_of("msg").unwrap().waiting_click);
     }
 
     #[test]

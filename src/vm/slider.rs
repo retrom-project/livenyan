@@ -150,22 +150,11 @@ impl Vm {
         object: &crate::scene::Obj,
         horizontal: bool,
     ) -> (Option<SliderPart>, Option<SliderPart>, Option<SliderPart>) {
-        (
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::SOURCE).as_str()),
-                2,
-                horizontal,
-            ),
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::THUMBSOURCE).as_str()),
-                3,
-                horizontal,
-            ),
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::BUTTONSOURCE).as_str()),
-                6,
-                horizontal,
-            ),
+        SliderPart::parts(
+            self.slider_asset_size(object.str(Prop::SOURCE).as_str()),
+            self.slider_asset_size(object.str(Prop::THUMBSOURCE).as_str()),
+            self.slider_asset_size(object.str(Prop::BUTTONSOURCE).as_str()),
+            horizontal,
         )
     }
 

@@ -243,6 +243,34 @@ impl Vm {
         let had_play = self.play_of(target).is_some_and(|p| {
             p.pos < p.cur.len() || !p.plan.is_empty() || p.waiting_click
         });
+        let mut plan = plan;
+        // If no preceding events/waits gate the first text chunk (simple single-chunk TextIns),
+        // record its leading history immediately so scripts querying history right after TextIns
+        // see it, while keeping multi-page chunks after PAUSE/PAGE/MESON incremental.
+        let mut immediate_history = Vec::new();
+        if !had_play {
+            let mut idx = 0;
+            while idx < plan.len() {
+                if matches!(plan[idx], Pending::History { .. }) {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if idx > 0 {
+                immediate_history = plan.drain(0..idx).collect();
+            }
+        }
+        for pending in immediate_history {
+            if let Pending::History {
+                page,
+                items,
+                new_entry,
+            } = pending
+            {
+                self.record_history_chunk(page, items, new_entry);
+            }
+        }
         let Some(p) = self.ensure_play(target) else {
             return;
         };
@@ -430,34 +458,56 @@ impl Vm {
                 };
                 self.play_debug(&n, &st);
             }
+            let event_busy = self.frames.iter().any(|f| {
+                f.sender.as_deref() == Some(n.as_str())
+                    && matches!(f.event_prop, Some(Prop::ONNOTIFY | Prop::ONPLAYEND))
+            }) || self.queue.iter().any(|ev| {
+                ev.obj == n
+                    && (ev.prop == Prop::ONPLAYEND
+                        || (ev.prop == Prop::ONNOTIFY
+                            && ev.params.first().map(Value::as_str).as_deref() != Some("PAUSE")))
+            });
             let Some(mut playback) = self.scene.get_mut(&n).and_then(|object| object.play.take())
             else {
                 continue;
             };
             loop {
-                let (shown, instant, parent) = match self.scene.get(&n) {
+                let (shown, instant, text_paused, parent) = match self.scene.get(&n) {
                     Some(object) => (
                         object.visible(),
                         object
                             .get(Prop::TEXTDELAY)
                             .is_some_and(|delay| delay.as_int() < 0),
+                        object.get(Prop::TEXTPAUSED).is_some_and(Value::truthy),
                         object.str(Prop::PARENT),
                     ),
-                    None => (false, false, String::new()),
+                    None => (false, false, false, String::new()),
                 };
                 // Caja oculta (ella o un padre, p.ej. 土台): no saltar el clic.
                 let shown = shown && parent_chain_visible(&self.scene, &parent);
                 let cps = cps_of(self, &n);
                 let p = &mut playback;
+                if event_busy {
+                    break;
+                }
                 if p.next > self.now + 1.0 && p.pos >= p.cur.len() {
                     break; // espera temporizada (WAIT de efecto con tiempo)
                 }
                 if p.waiting_click {
                     if shown && (self.skip || instant) {
                         p.waiting_click = false;
+                        if text_paused
+                            && let Some(o) = self.scene.get_mut(&n)
+                        {
+                            o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                        }
                     } else {
                         break;
                     }
+                } else if text_paused {
+                    // Hold text playback while ONNOTIFY handlers (MESON/MESOFF/TEXTPAUSE)
+                    // have explicitly paused this message box via Prop::TEXTPAUSED = 1.
+                    break;
                 }
                 if p.pos < p.cur.len() {
                     let start = p.pos;
@@ -534,6 +584,13 @@ impl Vm {
                             o.text_rev += 1;
                         }
                         self.sync_message_text_prop(&n);
+                    }
+                    Some(Pending::History {
+                        page,
+                        items,
+                        new_entry,
+                    }) => {
+                        self.record_history_chunk(page, items, new_entry);
                     }
                     None => {
                         finished = true;

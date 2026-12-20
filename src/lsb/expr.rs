@@ -16,6 +16,18 @@ pub enum Value {
     Array(Vec<Value>),
 }
 
+/// Parse a LiveMaker/Delphi integer string (decimal or `$`-prefixed hexadecimal, e.g. `"$FF80FF"`).
+pub fn parse_lm_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    if let Some(hex) = s.strip_prefix('$') {
+        i64::from_str_radix(hex, 16).ok()
+    } else if let Some(hex) = s.strip_prefix("-$") {
+        i64::from_str_radix(hex, 16).ok().map(|v| -v)
+    } else {
+        s.parse::<i64>().ok()
+    }
+}
+
 impl Value {
     pub fn truthy(&self) -> bool {
         match self {
@@ -32,7 +44,7 @@ impl Value {
             Value::Int(i) => *i,
             Value::Float(f) => *f as i64,
             Value::Bool(b) => *b as i64,
-            Value::Str(s) => s.trim().parse().unwrap_or(0),
+            Value::Str(s) => parse_lm_int(s).unwrap_or(0),
             _ => 0,
         }
     }
@@ -41,7 +53,12 @@ impl Value {
             Value::Int(i) => *i as f64,
             Value::Float(f) => *f,
             Value::Bool(b) => *b as i64 as f64,
-            Value::Str(s) => s.trim().parse().unwrap_or(0.0),
+            Value::Str(s) => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .or_else(|| parse_lm_int(s).map(|v| v as f64))
+                .unwrap_or(0.0),
             _ => 0.0,
         }
     }
@@ -109,7 +126,9 @@ fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
             if s.is_empty() {
                 Some(0.0)
             } else {
-                s.parse::<f64>().ok()
+                s.parse::<f64>()
+                    .ok()
+                    .or_else(|| parse_lm_int(s).map(|v| v as f64))
             }
         }
         value if value.is_num() => Some(value.as_f64()),
@@ -136,9 +155,9 @@ fn numeric_value(value: &Value) -> Value {
         return value.clone();
     };
     let s = s.trim();
-    s.parse::<i64>()
+    parse_lm_int(s)
         .map(Value::Int)
-        .or_else(|_| s.parse::<f64>().map(Value::Float))
+        .or_else(|| s.parse::<f64>().ok().map(Value::Float))
         .unwrap_or(Value::Int(0))
 }
 
@@ -168,17 +187,38 @@ fn set_nested_array(slot: &mut Value, indices: &[usize], val: Value) {
     set_nested_array(&mut arr[first], rest, val);
 }
 
-fn resize_nested_array(slot: &mut Value, dims: &[usize]) {
+fn typed_default(value: &Value) -> Value {
+    match value {
+        Value::Int(_) => Value::Int(0),
+        Value::Float(_) => Value::Float(0.0),
+        Value::Bool(_) => Value::Bool(false),
+        Value::Str(_) => Value::Str(String::new()),
+        Value::Array(items) => items.first().map(typed_default).unwrap_or(Value::Empty),
+        Value::Empty => Value::Empty,
+    }
+}
+
+fn resize_nested_array_with_default(slot: &mut Value, dims: &[usize], default: &Value) {
     let Some((&first, rest)) = dims.split_first() else {
         return;
     };
     let arr = ensure_array(slot);
-    arr.resize(first, Value::Empty);
+    let fill = if rest.is_empty() {
+        default.clone()
+    } else {
+        Value::Empty
+    };
+    arr.resize(first, fill);
     if !rest.is_empty() {
         for elem in arr.iter_mut() {
-            resize_nested_array(elem, rest);
+            resize_nested_array_with_default(elem, rest, default);
         }
     }
+}
+
+fn resize_nested_array(slot: &mut Value, dims: &[usize]) {
+    let default = typed_default(slot);
+    resize_nested_array_with_default(slot, dims, &default);
 }
 
 /// Evalúa una expresión. Las temporales `____*` viven solo durante la evaluación.
@@ -1036,10 +1076,21 @@ mod tests {
             env.0["slots"],
             Value::Array(vec![
                 Value::Int(1),
-                Value::Empty,
-                Value::Empty,
-                Value::Empty
+                Value::Int(0),
+                Value::Int(0),
+                Value::Int(0)
             ])
+        );
+    }
+
+    #[test]
+    fn delphi_dollar_hex_strings_parse_as_integers_and_compare_numerically() {
+        assert_eq!(Value::Str("$FF80FF".into()).as_int(), 0x00FF_80FF);
+        assert_eq!(Value::Str("-$10".into()).as_int(), -16);
+        assert_eq!(Value::Str("$FF80FF".into()).as_f64(), 0x00FF_80FF as f64);
+        assert_ne!(
+            cmp(&Value::Str("$FF80FF".into()), &Value::Int(0)),
+            std::cmp::Ordering::Equal
         );
     }
 }

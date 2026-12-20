@@ -1395,9 +1395,8 @@ pub(super) fn draw_scene(
                     .as_ref()
                     .and_then(|key| gfx.images.get(key))
                     .map(|(_, w, h)| (*w, *h));
-                let bar_part = SliderPart::new(bar_size, 2, horizontal);
-                let thumb_part = SliderPart::new(thumb_size, 3, horizontal);
-                let button_part = SliderPart::new(button_size, 6, horizontal);
+                let (bar_part, thumb_part, button_part) =
+                    SliderPart::parts(bar_size, thumb_size, button_size, horizontal);
                 let size = slider_size(ow, oh, horizontal, bar_part, thumb_part, button_part);
                 let (width, height) = (size.width, size.height);
                 if width == 0 || height == 0 {
