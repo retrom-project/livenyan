@@ -98,7 +98,7 @@ impl Vm {
             .resolve(&src, VIDEO_EXTS)
             .ok_or_else(|| format!("video asset not found: {src:?}"))
             .and_then(|file| {
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 let data = self
                     .assets
                     .data()

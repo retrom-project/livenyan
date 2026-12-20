@@ -96,14 +96,28 @@ pub struct Game {
 }
 
 impl Game {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path, cfg: &crate::config::Config) -> Result<Self, String> {
         let data = GameData::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "game".into());
+        Self::open_data(path.to_path_buf(), &stem, data, cfg)
+    }
+
+    pub fn open_data(
+        path: PathBuf,
+        default_stem: &str,
+        data: Arc<GameData>,
+        cfg: &crate::config::Config,
+    ) -> Result<Self, String> {
         let project = data
             .names()
             .iter()
             .find(|n| n.to_lowercase().ends_with(".lpb"))
             .and_then(|n| {
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 let bytes = data.read(n).ok()?;
                 log::info!(
                     "load project {n}: {} bytes in {:.1} ms",
@@ -113,10 +127,11 @@ impl Game {
                 Some(bytes)
             })
             .and_then(|d| parse_lpb(&d).map_err(|e| log::warn!("lpb: {e}")).ok());
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "game".into());
+        let stem = if default_stem.is_empty() {
+            "game".to_string()
+        } else {
+            default_stem.to_string()
+        };
         let title = project
             .as_ref()
             .map(|p| p.name.clone())
@@ -167,7 +182,7 @@ impl Game {
             logical_source
         );
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             data,
             project,
             title,

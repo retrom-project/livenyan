@@ -2272,38 +2272,12 @@ impl Vm {
                     .map(|f| f.params.len() as i64)
                     .unwrap_or(0),
             ),
-            "@Year" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let days = (s / 86400) as i64;
-                let year = 1970 + days * 400 / 146097;
-                Value::Str(format!("{year}"))
-            }
-            "@Month" => Value::Int(10),
-            "@Day" => Value::Int(25),
-            "@Hour" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int(((s % 86400) / 3600) as i64)
-            }
-            "@Min" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int(((s % 3600) / 60) as i64)
-            }
-            "@Sec" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int((s % 60) as i64)
-            }
+            "@Year" => Value::Str(format!("{}", crate::clock::calendar_now().0)),
+            "@Month" => Value::Int(crate::clock::calendar_now().1),
+            "@Day" => Value::Int(crate::clock::calendar_now().2),
+            "@Hour" => Value::Int(crate::clock::calendar_now().3),
+            "@Min" => Value::Int(crate::clock::calendar_now().4),
+            "@Sec" => Value::Int(crate::clock::calendar_now().5),
             "StatusSoundON" => Value::Bool(true),
             "StatusSEVolume" => self.lookup("SE音量").cloned().unwrap_or(Value::Int(1000)),
             "ステータスフルスクリーン" => Value::Bool(false),

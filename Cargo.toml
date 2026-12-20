@@ -5,25 +5,32 @@ license = "GPL-3.0-or-later"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+name = "livenyan"
+path = "src/main.rs"
+required-features = ["desktop"]
+
 [dependencies]
 ab_glyph = "0.2.32"
-clap = { version = "4.6.7", features = ["derive"] }
-crossbeam-channel = "0.5.17"
+clap = { version = "4.6.7", features = ["derive"], optional = true }
+crossbeam-channel = { version = "0.5.17", optional = true }
 encoding_rs = "0.8.35"
-env_logger = "0.11.11"
+env_logger = { version = "0.11.11", optional = true }
 flate2 = "1.1.10"
 hound = "3.5.1"
 image = { version = "0.25.9", default-features = false, features = ["jpeg", "png"] }
 lewton = "0.10.2"
 log = "0.4.34"
-sdl3 = { version = "0.20.0", features = ["unsafe_textures"] }
+sdl3 = { version = "0.20.0", features = ["unsafe_textures"], optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
+symphonia = { version = "0.5.5", default-features = false, features = ["mp3"] }
 toml = "1.1.8"
 
 [features]
-default = []
+default = ["desktop"]
+desktop = ["dep:clap", "dep:crossbeam-channel", "dep:env_logger", "dep:sdl3"]
 # Compila SDL3 desde fuente y lo enlaza estáticamente (útil en Windows o sin SDL3 del sistema)
-static-sdl = ["sdl3/build-from-source-static"]
+static-sdl = ["desktop", "sdl3/build-from-source-static"]
 
 [profile.release]
 lto = "thin"

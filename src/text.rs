@@ -4,9 +4,41 @@ use crate::lft::{LivePixelFont, PixelFontCatalog};
 use crate::scene::TextItem;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+struct HostFontState {
+    primary: Option<(ab_glyph::FontArc, String)>,
+    fallback: Option<(ab_glyph::FontArc, String)>,
+}
+
+static HOST_FONTS: OnceLock<Mutex<HostFontState>> = OnceLock::new();
+
+fn host_fonts_cell() -> &'static Mutex<HostFontState> {
+    HOST_FONTS.get_or_init(|| {
+        Mutex::new(HostFontState {
+            primary: None,
+            fallback: None,
+        })
+    })
+}
+
+/// Registers in-memory outline fonts supplied by a browser/host runtime (no `fc-match` / `std::fs`).
+pub fn set_host_fonts(
+    primary: Option<(ab_glyph::FontArc, String)>,
+    fallback: Option<(ab_glyph::FontArc, String)>,
+) {
+    let mut guard = host_fonts_cell().lock().unwrap();
+    guard.primary = primary;
+    guard.fallback = fallback;
+}
+
+pub fn host_default_font() -> Option<(ab_glyph::FontArc, String)> {
+    let guard = host_fonts_cell().lock().unwrap();
+    guard.primary.clone().or_else(|| guard.fallback.clone())
+}
 
 /// Rutas habituales si fontconfig no está disponible.
+#[cfg(not(target_arch = "wasm32"))]
 const FALLBACKS: &[&str] = &[
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -22,6 +54,7 @@ const FALLBACKS: &[&str] = &[
 ];
 
 /// Busca una fuente con soporte japonés: config > fontconfig > rutas conocidas.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn find_font(cfg_path: Option<&Path>, cfg_index: u32) -> Option<(PathBuf, u32)> {
     if let Some(p) = cfg_path {
         return Some((p.to_path_buf(), cfg_index));
@@ -44,6 +77,12 @@ pub fn find_font(cfg_path: Option<&Path>, cfg_index: u32) -> Option<(PathBuf, u3
         .map(|p| (p.to_path_buf(), 0))
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn find_font(_cfg_path: Option<&Path>, _cfg_index: u32) -> Option<(PathBuf, u32)> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn find_font_family(family: &str) -> Option<(PathBuf, u32, f32)> {
     let run_match = |query: &str| -> Option<(String, PathBuf, u32)> {
         let out = std::process::Command::new("fc-match")
@@ -72,6 +111,11 @@ pub fn find_font_family(family: &str) -> Option<(PathBuf, u32, f32)> {
     run_match(font_family_fallback_query(family))
         .map(|(_, path, index)| (path, index, scale))
         .or_else(|| find_font(None, 0).map(|(path, index)| (path, index, 1.0)))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn find_font_family(_family: &str) -> Option<(PathBuf, u32, f32)> {
+    None
 }
 
 fn normalize_font_family(family: &str) -> String {
@@ -118,12 +162,16 @@ fn outline_family_query(family: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn font_family_fallback_query(family: &str) -> &'static str {
     outline_family_query(family).unwrap_or("Noto Sans CJK JP:style=Medium:lang=ja")
 }
 
 enum FontBackend {
-    Outline(ab_glyph::FontVec),
+    Outline {
+        primary: ab_glyph::FontArc,
+        fallback: Option<ab_glyph::FontArc>,
+    },
     Pixel(Arc<LivePixelFont>),
 }
 
@@ -156,11 +204,33 @@ impl TextRenderer {
         let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
-            backend: FontBackend::Outline(font),
+            backend: FontBackend::Outline {
+                primary: ab_glyph::FontArc::from(font),
+                fallback: None,
+            },
             face: path.display().to_string(),
             outline_size_scale: 1.0,
             cache: HashMap::new(),
         })
+    }
+
+    pub fn from_bytes(bytes: Vec<u8>, index: u32, face: String) -> Result<Self, String> {
+        let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
+            .map_err(|e| format!("{face}: {e}"))?;
+        Ok(Self::from_font_arc(ab_glyph::FontArc::from(font), None, face))
+    }
+
+    pub fn from_font_arc(
+        primary: ab_glyph::FontArc,
+        fallback: Option<ab_glyph::FontArc>,
+        face: String,
+    ) -> Self {
+        Self {
+            backend: FontBackend::Outline { primary, fallback },
+            face,
+            outline_size_scale: 1.0,
+            cache: HashMap::new(),
+        }
     }
 
     pub fn load_lft(font: Arc<LivePixelFont>) -> Self {
@@ -181,7 +251,7 @@ impl TextRenderer {
         matches!(self.backend, FontBackend::Pixel(_))
     }
 
-    /// Resuelve `FONTNAME`: primero catálogo `.lft`, luego TTF del sistema.
+    /// Resuelve `FONTNAME`: primero catálogo `.lft`, luego fuentes host (Web) o TTF del sistema.
     pub fn load_family(
         family: &str,
         catalog: &PixelFontCatalog,
@@ -195,6 +265,21 @@ impl TextRenderer {
             let renderer = Self::load_lft(pixel);
             log::info!("font family {family:?} using {}", renderer.face());
             return Some(renderer);
+        }
+        if outline_override.is_none() {
+            let guard = host_fonts_cell().lock().unwrap();
+            if let Some((primary, face)) = guard.primary.clone() {
+                let fallback = guard.fallback.as_ref().map(|(f, _)| f.clone());
+                drop(guard);
+                let mut renderer = Self::from_font_arc(primary, fallback, face);
+                renderer.outline_size_scale = outline_size_scale_for_fallback(family);
+                return Some(renderer);
+            } else if let Some((fallback, face)) = guard.fallback.clone() {
+                drop(guard);
+                let mut renderer = Self::from_font_arc(fallback, None, face);
+                renderer.outline_size_scale = outline_size_scale_for_fallback(family);
+                return Some(renderer);
+            }
         }
         let outline = outline_override
             .map(|(path, index)| (path, index, 1.0))
@@ -224,7 +309,7 @@ impl TextRenderer {
 
     pub fn size_for_cell_height(&self, height: f32) -> f32 {
         match &self.backend {
-            FontBackend::Outline(font) => {
+            FontBackend::Outline { primary: font, .. } => {
                 use ab_glyph::{Font, ScaleFont};
                 let scaled = font.as_scaled(1.0);
                 em_size_for_cell_height(height, scaled.ascent() - scaled.descent())
@@ -287,7 +372,7 @@ impl TextRenderer {
 
     fn line_metrics(&self, px: f32) -> (f32, f32) {
         match &self.backend {
-            FontBackend::Outline(font) => {
+            FontBackend::Outline { primary: font, .. } => {
                 use ab_glyph::{Font, ScaleFont};
                 let sf = font.as_scaled(px);
                 let ascent = sf.ascent();
@@ -312,10 +397,22 @@ impl TextRenderer {
             return g.clone();
         }
         let glyph = match &self.backend {
-            FontBackend::Outline(font) => {
+            FontBackend::Outline { primary, fallback } => {
                 use ab_glyph::{Font, ScaleFont};
+                let primary_id = primary.glyph_id(c);
+                let (font, id) = if primary_id.0 != 0 {
+                    (primary, primary_id)
+                } else if let Some(fb) = fallback {
+                    let fb_id = fb.glyph_id(c);
+                    if fb_id.0 != 0 {
+                        (fb, fb_id)
+                    } else {
+                        (primary, primary_id)
+                    }
+                } else {
+                    (primary, primary_id)
+                };
                 let sf = font.as_scaled(px);
-                let id = font.glyph_id(c);
                 let advance = sf.h_advance(id);
                 let g = id.with_scale_and_position(px, ab_glyph::point(0.0, 0.0));
                 match font.outline_glyph(g) {

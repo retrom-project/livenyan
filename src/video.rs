@@ -1,47 +1,28 @@
-use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{
-    self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
-};
-use std::thread::{self, JoinHandle};
-use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::fs::OpenOptions;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::mpsc::{
+        self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError, TrySendError,
+    };
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Debug)]
-pub enum Message {
-    Frame(DecodedFrame),
-    Finished(Result<(), String>),
-}
+    pub use super::{DecodedFrame, Message, OutputSize};
 
-#[derive(Debug)]
-pub struct DecodedFrame {
-    pub pixels: Arc<[u8]>,
-    pub pts_seconds: f64,
-    pub duplicate: bool,
-}
-
-/// Tamaño de salida del decoder.
-pub enum OutputSize {
-    /// Escalar/pad a este tamaño (tests / override explícito).
-    Exact(u32, u32),
-    /// Probe + frames a tamaño nativo (sin scale).
-    Source,
-    /// Tamaño nativo ya conocido (sin probe ni scale).
-    KnownNative(u32, u32),
-}
-
-pub struct Decoder {
-    frames: Receiver<Message>,
-    first_frame: Option<DecodedFrame>,
-    stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-    temp_file: PathBuf,
-}
+    pub struct Decoder {
+        frames: Receiver<Message>,
+        first_frame: Option<DecodedFrame>,
+        stop: Arc<AtomicBool>,
+        worker: Option<JoinHandle<()>>,
+        temp_file: PathBuf,
+    }
 
 /// Ancho×alto nativos (ffprobe ligero). Preferir [`Decoder::start`] con
 /// [`OutputSize::Source`] en el hot path para no escribir el temp dos veces.
@@ -412,7 +393,7 @@ fn read_frame_pts<R: Read>(pipe: R, sender: Sender<f64>) -> Result<String, Strin
     Ok(output)
 }
 
-fn parse_showinfo_pts(line: &str) -> Option<f64> {
+pub(super) fn parse_showinfo_pts(line: &str) -> Option<f64> {
     let (_, value) = line.split_once("pts_time:")?;
     let value = value.split_whitespace().next()?;
     let pts = value.parse::<f64>().ok()?;
@@ -434,8 +415,60 @@ fn send_message(sender: &SyncSender<Message>, mut message: Message, stop: &Atomi
         }
     }
 }
+}
 
-#[cfg(test)]
+#[derive(Debug)]
+pub enum Message {
+    Frame(DecodedFrame),
+    Finished(Result<(), String>),
+}
+
+#[derive(Debug)]
+pub struct DecodedFrame {
+    pub pixels: std::sync::Arc<[u8]>,
+    pub pts_seconds: f64,
+    pub duplicate: bool,
+}
+
+/// Tamaño de salida del decoder.
+pub enum OutputSize {
+    /// Escalar/pad a este tamaño (tests / override explícito).
+    Exact(u32, u32),
+    /// Probe + frames a tamaño nativo (sin scale).
+    Source,
+    /// Tamaño nativo ya conocido (sin probe ni scale).
+    KnownNative(u32, u32),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::{Decoder, probe_size};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use native::parse_showinfo_pts;
+
+#[cfg(target_arch = "wasm32")]
+pub fn probe_size(_data: &[u8]) -> Result<(u32, u32), String> {
+    Err("external video probe (ffprobe) is not supported in browser".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub struct Decoder;
+
+#[cfg(target_arch = "wasm32")]
+impl Decoder {
+    pub fn start(
+        _data: &[u8],
+        _size: OutputSize,
+        _repeat: bool,
+    ) -> Result<(Self, u32, u32), String> {
+        Err("external video playback (ffmpeg) is not supported in browser".into())
+    }
+
+    pub fn try_recv(&mut self) -> Result<Message, std::sync::mpsc::TryRecvError> {
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::{Decoder, Message, OutputSize};
     use std::process::{Command, Stdio};

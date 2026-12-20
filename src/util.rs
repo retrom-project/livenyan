@@ -1,20 +1,73 @@
 //! Utilidades: E/S posicional multiplataforma, CP932, rutas XDG.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Decodifica CP932 (Windows-31J / MS Shift-JIS).
-pub fn cp932(b: &[u8]) -> String {
-    encoding_rs::SHIFT_JIS
-        .decode_without_bom_handling(b)
-        .0
-        .into_owned()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TextEncoding {
+    Auto = 0,
+    Sjis = 1,
+    Gbk = 2,
+    Utf8 = 3,
 }
 
-/// Codifica a CP932 (Windows-31J / MS Shift-JIS).
+static ACTIVE_ENCODING: AtomicU8 = AtomicU8::new(TextEncoding::Auto as u8);
+
+pub fn set_text_encoding(encoding: TextEncoding) {
+    ACTIVE_ENCODING.store(encoding as u8, Ordering::Relaxed);
+}
+
+pub fn text_encoding() -> TextEncoding {
+    match ACTIVE_ENCODING.load(Ordering::Relaxed) {
+        1 => TextEncoding::Sjis,
+        2 => TextEncoding::Gbk,
+        3 => TextEncoding::Utf8,
+        _ => TextEncoding::Auto,
+    }
+}
+
+pub fn parse_text_encoding(value: &str) -> TextEncoding {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "sjis" | "cp932" | "shift-jis" | "shift_jis" => TextEncoding::Sjis,
+        "gbk" | "cp936" | "gb18030" => TextEncoding::Gbk,
+        "utf8" | "utf-8" => TextEncoding::Utf8,
+        _ => TextEncoding::Auto,
+    }
+}
+
+/// Decodifica texto del motor según `TextEncoding` (CP932 / Shift-JIS por defecto).
+pub fn cp932(b: &[u8]) -> String {
+    match text_encoding() {
+        TextEncoding::Auto | TextEncoding::Sjis => encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling(b)
+            .0
+            .into_owned(),
+        TextEncoding::Gbk => encoding_rs::GBK
+            .decode_without_bom_handling(b)
+            .0
+            .into_owned(),
+        TextEncoding::Utf8 => match std::str::from_utf8(b) {
+            Ok(s) => s.to_owned(),
+            Err(_) => encoding_rs::SHIFT_JIS
+                .decode_without_bom_handling(b)
+                .0
+                .into_owned(),
+        },
+    }
+}
+
+/// Codifica texto según `TextEncoding` (CP932 / Shift-JIS por defecto).
 pub fn to_cp932(s: &str) -> Vec<u8> {
-    encoding_rs::SHIFT_JIS.encode(s).0.into_owned()
+    match text_encoding() {
+        TextEncoding::Auto | TextEncoding::Sjis => encoding_rs::SHIFT_JIS.encode(s).0.into_owned(),
+        TextEncoding::Gbk => encoding_rs::GBK.encode(s).0.into_owned(),
+        TextEncoding::Utf8 => s.as_bytes().to_vec(),
+    }
 }
 
 #[cfg(unix)]

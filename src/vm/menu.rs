@@ -393,7 +393,7 @@ impl Vm {
             log::warn!("PrevMenu {name}: {src:?} not found");
             return;
         };
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let parsed = data
             .read(&file)
             .map_err(|e| e.to_string())

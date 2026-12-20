@@ -5,12 +5,68 @@
 //! Nunca escribe en los ficheros del juego.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::util::{cp932, read_at};
+use crate::util::cp932;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::util::read_at;
+
+/// Posicional read-only byte source (native `File`, in-memory `Vec<u8>`, or browser sync Range reader).
+pub trait ByteSource: Send + Sync {
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct FileByteSource {
+    file: File,
+    len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileByteSource {
+    fn open(path: &Path) -> io::Result<Arc<dyn ByteSource>> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Arc::new(Self { file, len }))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ByteSource for FileByteSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        read_at(&self.file, buf, offset)
+    }
+}
+
+impl ByteSource for Vec<u8> {
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if end > self.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.copy_from_slice(&self[start..end]);
+        Ok(())
+    }
+}
 
 pub const SPLIT_PART_SIZE: u64 = 1 << 30;
 const XOR_SEED: u32 = 0x75D6_EE39;
@@ -284,22 +340,33 @@ pub struct VfArchive {
     pub is_exe: bool,
     pub archive_offset: u64,
     pub entries: Vec<Entry>,
-    parts: Vec<File>,
+    parts: Vec<Arc<dyn ByteSource>>,
     split: bool,
 }
 
 impl VfArchive {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let f = File::open(path)?;
-        let len = f.metadata()?.len();
+    /// Opens a VF archive from a generic positional `ByteSource` and an optional part lookup
+    /// callback (used for `.ext`/`.dat` + `.001`, `.002`… split archives).
+    pub fn open_source<F>(
+        path: PathBuf,
+        primary: Arc<dyn ByteSource>,
+        mut open_part: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&str) -> Option<Arc<dyn ByteSource>>,
+    {
+        let len = primary.len();
+        if len < 2 {
+            return Err(bad("file too small"));
+        }
         let mut head = [0u8; 2];
-        read_at(&f, &mut head, 0)?;
+        primary.read_exact_at(&mut head, 0)?;
         let (is_exe, archive_offset) = if &head == b"MZ" {
             let mut tail = [0u8; 6];
             if len < 6 {
                 return Err(bad("file too small"));
             }
-            read_at(&f, &mut tail, len - 6)?;
+            primary.read_exact_at(&mut tail, len - 6)?;
             if &tail[4..6] != b"lv" {
                 return Err(bad("EXE does not contain a LiveMaker archive"));
             }
@@ -318,7 +385,7 @@ impl VfArchive {
         let (version, entries) = loop {
             let n = want.min(len - archive_offset) as usize;
             let mut buf = vec![0u8; n];
-            read_at(&f, &mut buf, archive_offset)?;
+            primary.read_exact_at(&mut buf, archive_offset)?;
             match parse_directory(&buf) {
                 Ok(r) => break r,
                 Err(e)
@@ -330,34 +397,34 @@ impl VfArchive {
                 Err(e) => return Err(e),
             }
         };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        let (base_no_ext, ext) = match path_str.rsplit_once('.') {
+            Some((b, e)) => (b, e.to_ascii_lowercase()),
+            None => (path_str.as_str(), String::new()),
+        };
         let mut parts = Vec::new();
         let split = !is_exe && (ext == "dat" || ext == "ext");
         if split {
-            let base = path.with_extension("");
             if ext == "ext" {
-                let dat = base.with_extension("dat");
-                parts
-                    .push(File::open(&dat).map_err(|_| bad(format!("missing {}", dat.display())))?);
+                let dat_name = format!("{base_no_ext}.dat");
+                let dat = open_part(&dat_name)
+                    .ok_or_else(|| bad(format!("missing {dat_name}")))?;
+                parts.push(dat);
             } else {
-                parts.push(f.try_clone()?);
+                parts.push(primary);
             }
             for i in 1..100 {
-                let p = PathBuf::from(format!("{}.{:03}", base.display(), i));
-                match File::open(&p) {
-                    Ok(pf) => parts.push(pf),
-                    Err(_) => break,
+                let part_name = format!("{base_no_ext}.{i:03}");
+                match open_part(&part_name) {
+                    Some(pf) => parts.push(pf),
+                    None => break,
                 }
             }
         } else {
-            parts.push(f);
+            parts.push(primary);
         }
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             version,
             is_exe,
             archive_offset,
@@ -367,11 +434,19 @@ impl VfArchive {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let primary = FileByteSource::open(path)?;
+        Self::open_source(path.to_path_buf(), primary, |part_path| {
+            FileByteSource::open(Path::new(part_path)).ok()
+        })
+    }
+
     pub fn read_raw(&self, e: &Entry) -> io::Result<Vec<u8>> {
         let mut out = vec![0u8; e.size as usize];
         let mut off = self.archive_offset + e.offset;
         if !self.split {
-            read_at(&self.parts[0], &mut out, off)?;
+            self.parts[0].read_exact_at(&mut out, off)?;
             return Ok(out);
         }
         let mut done = 0usize;
@@ -383,7 +458,7 @@ impl VfArchive {
                 .parts
                 .get(idx)
                 .ok_or_else(|| bad("missing split part"))?;
-            read_at(part, &mut out[done..done + n], within)?;
+            part.read_exact_at(&mut out[done..done + n], within)?;
             done += n;
             off += n as u64;
         }
@@ -395,10 +470,16 @@ impl VfArchive {
     }
 }
 
-/// Fuente de datos del juego: archivo VF o directorio extraído.
+/// Fuente de datos del juego: archivo VF, directorio extraído o sistema de ficheros del host.
 pub enum Source {
     Vf(VfArchive),
     Dir(PathBuf),
+    Host {
+        vf: Option<VfArchive>,
+        /// Loose files keyed by normalized backslash lowercase path.
+        loose: HashMap<String, Arc<dyn ByteSource>>,
+        label: String,
+    },
 }
 
 /// Índice unificado con búsqueda insensible a mayúsculas y separadores.
@@ -415,7 +496,39 @@ pub fn normalize(name: &str) -> String {
         .to_lowercase()
 }
 
+fn is_retrom_metadata_path(path: &str) -> bool {
+    path.replace('\\', "/")
+        .split('/')
+        .find(|part| !part.is_empty() && *part != ".")
+        .is_some_and(|first| first.eq_ignore_ascii_case(".retrom"))
+}
+
+fn is_container_or_system_file(rel_path: &str) -> bool {
+    let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(base, "save.dat" | "install.dat" | "install.exe" | "uninstall.exe") {
+        return true;
+    }
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        if matches!(ext, "exe" | "dll" | "dat" | "ext") {
+            return true;
+        }
+        if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn vf_looks_like_game_archive(vf: &VfArchive) -> bool {
+    vf.entries.iter().any(|e| {
+        let lower = e.name.to_ascii_lowercase();
+        lower.ends_with(".lpb") || lower.ends_with(".lsb")
+    })
+}
+
 impl GameData {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> io::Result<Arc<Self>> {
         if path.is_dir() {
             // ¿Hay un .exe o .dat con archivo dentro? Si no, se trata como extraído.
@@ -453,6 +566,144 @@ impl GameData {
             return Ok(Arc::new(Self::from_dir(path)?));
         }
         Ok(Arc::new(Self::from_vf(VfArchive::open(path)?)))
+    }
+
+    /// Opens a LiveMaker game from a host-provided read-only file listing (`.exe`, `.dat`,
+    /// split `.ext`/`.dat` + `.001`…, or loose extracted files). Ignores `.retrom/` metadata.
+    pub fn open_host(files: Vec<(String, Arc<dyn ByteSource>)>) -> io::Result<Arc<Self>> {
+        let mut clean_files: Vec<(String, Arc<dyn ByteSource>)> = files
+            .into_iter()
+            .filter(|(p, _)| !is_retrom_metadata_path(p))
+            .map(|(p, s)| (p.replace('\\', "/").trim_start_matches("./").to_string(), s))
+            .filter(|(p, _)| !p.is_empty())
+            .collect();
+        clean_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let lookup_by_lower: HashMap<String, Arc<dyn ByteSource>> = clean_files
+            .iter()
+            .map(|(p, s)| (p.to_ascii_lowercase(), s.clone()))
+            .collect();
+
+        // Archive candidates at any depth (shallowest first, then .ext > .dat > .exe; skip save/install archives).
+        let mut candidates: Vec<(usize, u8, String, Arc<dyn ByteSource>)> = clean_files
+            .iter()
+            .filter_map(|(p, s)| {
+                let lower = p.to_ascii_lowercase();
+                let base = lower.rsplit('/').next().unwrap_or(&lower);
+                if matches!(
+                    base,
+                    "save.dat" | "install.dat" | "install.exe" | "uninstall.exe"
+                ) {
+                    return None;
+                }
+                let prio = if base.ends_with(".ext") {
+                    0
+                } else if base.ends_with(".dat") {
+                    1
+                } else if base.ends_with(".exe") {
+                    2
+                } else {
+                    return None;
+                };
+                let depth = p.matches('/').count();
+                Some((depth, prio, p.clone(), s.clone()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+
+        let mut chosen_vf: Option<(String, VfArchive)> = None;
+        let mut fallback_vf: Option<(String, VfArchive)> = None;
+        for (_, _, path, src) in candidates {
+            if let Ok(vf) = VfArchive::open_source(PathBuf::from(&path), src, |part| {
+                lookup_by_lower.get(&part.to_ascii_lowercase()).cloned()
+            }) {
+                if vf_looks_like_game_archive(&vf) {
+                    log::info!("using host archive {path} ({} entries)", vf.entries.len());
+                    chosen_vf = Some((path, vf));
+                    break;
+                } else if fallback_vf.is_none() {
+                    fallback_vf = Some((path, vf));
+                }
+            }
+        }
+        if chosen_vf.is_none() {
+            chosen_vf = fallback_vf;
+        }
+
+        let prefix = chosen_vf
+            .as_ref()
+            .and_then(|(p, _)| p.rsplit_once('/').map(|(dir, _)| format!("{dir}/")))
+            .unwrap_or_default();
+
+        let mut loose: HashMap<String, Arc<dyn ByteSource>> = HashMap::new();
+        let mut loose_names: Vec<String> = Vec::new();
+        let has_vf = chosen_vf.is_some();
+        for (p, src) in &clean_files {
+            let rel = if !prefix.is_empty() {
+                match p.strip_prefix(&prefix) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            } else {
+                p.as_str()
+            };
+            if has_vf && is_container_or_system_file(rel) {
+                continue;
+            }
+            let rel_bs = rel.replace('/', "\\");
+            let norm = normalize(&rel_bs);
+            if !loose.contains_key(&norm) {
+                loose.insert(norm, src.clone());
+                loose_names.push(rel_bs);
+            }
+        }
+
+        let mut names: Vec<String> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut label = String::from("host directory");
+        let vf_only = if let Some((path, vf)) = chosen_vf {
+            label = format!(
+                "host VF v{} ({}{}) {}",
+                vf.version,
+                if vf.is_exe { "exe" } else { "dat" },
+                if vf.split { ", split" } else { "" },
+                path
+            );
+            for e in &vf.entries {
+                let norm = normalize(&e.name);
+                let idx = names.len();
+                names.push(e.name.clone());
+                index.insert(norm, idx);
+            }
+            // Also index loose files not already in the VF (e.g. loose .lsb/.gal/.txt overrides).
+            for rel in loose_names {
+                let norm = normalize(&rel);
+                if !index.contains_key(&norm) {
+                    let idx = names.len();
+                    names.push(rel);
+                    index.insert(norm, idx);
+                }
+            }
+            Some(vf)
+        } else {
+            for rel in loose_names {
+                let norm = normalize(&rel);
+                let idx = names.len();
+                names.push(rel);
+                index.insert(norm, idx);
+            }
+            None
+        };
+
+        Ok(Arc::new(Self {
+            source: Source::Host {
+                vf: vf_only,
+                loose,
+                label,
+            },
+            index,
+            names,
+        }))
     }
 
     pub fn from_vf(a: VfArchive) -> Self {
@@ -556,7 +807,8 @@ impl GameData {
     }
 
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let i = *self.index.get(&normalize(name)).ok_or_else(|| {
+        let norm = normalize(name);
+        let i = *self.index.get(&norm).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{name} not in archive"))
         })?;
         match &self.source {
@@ -564,12 +816,31 @@ impl GameData {
             Source::Dir(root) => {
                 std::fs::read(root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)))
             }
+            Source::Host { vf, loose, .. } => {
+                // Loose files override VF entries (e.g. translation patches or loose .tsv/.gal).
+                if let Some(src) = loose.get(&norm) {
+                    let len = usize::try_from(src.len()).map_err(|_| bad("host file too large"))?;
+                    let mut buf = vec![0u8; len];
+                    src.read_exact_at(&mut buf, 0)?;
+                    return Ok(buf);
+                }
+                if let Some(a) = vf
+                    && i < a.entries.len()
+                {
+                    return a.read(&a.entries[i]);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{name} not in host files"),
+                ))
+            }
         }
     }
 
     /// Primeros `n` bytes descomprimidos si es barato (entrada sin compresión o directorio).
     pub fn read_prefix(&self, name: &str, n: usize) -> Option<Vec<u8>> {
-        let i = *self.index.get(&normalize(name))?;
+        let norm = normalize(name);
+        let i = *self.index.get(&norm)?;
         match &self.source {
             Source::Vf(a) => {
                 let e = &a.entries[i];
@@ -583,17 +854,55 @@ impl GameData {
                         v
                     });
                 }
-                read_at(&a.parts[0], &mut buf, a.archive_offset + e.offset).ok()?;
+                a.parts[0]
+                    .read_exact_at(&mut buf, a.archive_offset + e.offset)
+                    .ok()?;
                 Some(buf)
             }
             Source::Dir(root) => {
-                let f = File::open(
-                    root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)),
-                )
-                .ok()?;
-                let mut buf = Vec::with_capacity(n);
-                f.take(n as u64).read_to_end(&mut buf).ok()?;
-                Some(buf)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let f = File::open(
+                        root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)),
+                    )
+                    .ok()?;
+                    let mut buf = Vec::with_capacity(n);
+                    f.take(n as u64).read_to_end(&mut buf).ok()?;
+                    Some(buf)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = root;
+                    None
+                }
+            }
+            Source::Host { vf, loose, .. } => {
+                if let Some(src) = loose.get(&norm) {
+                    let want = (src.len() as usize).min(n);
+                    let mut buf = vec![0u8; want];
+                    src.read_exact_at(&mut buf, 0).ok()?;
+                    return Some(buf);
+                }
+                if let Some(a) = vf
+                    && i < a.entries.len()
+                {
+                    let e = &a.entries[i];
+                    if e.compress != Compress::None {
+                        return None;
+                    }
+                    let mut buf = vec![0u8; (e.size as usize).min(n)];
+                    if a.split {
+                        return a.read_raw(e).ok().map(|mut v| {
+                            v.truncate(n);
+                            v
+                        });
+                    }
+                    a.parts[0]
+                        .read_exact_at(&mut buf, a.archive_offset + e.offset)
+                        .ok()?;
+                    return Some(buf);
+                }
+                None
             }
         }
     }
@@ -601,7 +910,11 @@ impl GameData {
     pub fn entry(&self, name: &str) -> Option<&Entry> {
         match &self.source {
             Source::Vf(a) => self.index.get(&normalize(name)).map(|&i| &a.entries[i]),
-            Source::Dir(_) => None,
+            Source::Host { vf: Some(a), .. } => self
+                .index
+                .get(&normalize(name))
+                .and_then(|&i| a.entries.get(i)),
+            Source::Dir(_) | Source::Host { vf: None, .. } => None,
         }
     }
 
@@ -615,6 +928,7 @@ impl GameData {
                 a.archive_offset
             ),
             Source::Dir(p) => format!("directory {}", p.display()),
+            Source::Host { label, .. } => label.clone(),
         }
     }
 }
@@ -846,6 +1160,32 @@ mod tests {
             let decompressed = decompress(entry, slice.to_vec()).expect("decompress ok");
             assert_eq!(decompressed.as_slice(), orig.1);
         }
+    }
+
+    #[test]
+    fn host_open_prefers_game_vf_over_install_dat_and_applies_loose_overrides() {
+        let install_vf = write_vf_archive(&[("README.txt", b"installer")]).unwrap();
+        let game_vf = write_vf_archive(&[
+            ("live.lpb", b"lpb-bytes"),
+            ("data\\bg.gal", b"original-gal"),
+            ("main.lsb", b"script-bytes"),
+        ])
+        .unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> = vec![
+            ("install.dat".into(), Arc::new(install_vf)),
+            ("game.dat".into(), Arc::new(game_vf)),
+            ("data/bg.gal".into(), Arc::new(b"patched-gal".to_vec())),
+            ("extra/table.tsv".into(), Arc::new(b"a\tb\n".to_vec())),
+            (
+                ".retrom/manifest.json".into(),
+                Arc::new(b"{}".to_vec()),
+            ),
+        ];
+        let gd = GameData::open_host(files).unwrap();
+        assert_eq!(gd.read("live.lpb").unwrap(), b"lpb-bytes");
+        assert_eq!(gd.read("data\\bg.gal").unwrap(), b"patched-gal");
+        assert_eq!(gd.read("extra\\table.tsv").unwrap(), b"a\tb\n");
+        assert!(gd.find(".retrom\\manifest.json").is_none());
     }
 }
 

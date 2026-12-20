@@ -199,7 +199,7 @@ impl Env for Vm {
                 let Some(name) = data.resolve(&path, &[".txt"]) else {
                     return Some(Value::Bool(false));
                 };
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 let Some(bytes) = data.read(&name).ok() else {
                     return Some(Value::Bool(false));
                 };
@@ -224,7 +224,7 @@ impl Env for Vm {
                 let d = self.assets.data().clone();
                 let load = move |f: &str| {
                     let name = d.resolve(f, &[".tsv", ".txt"])?;
-                    let started = std::time::Instant::now();
+                    let started = crate::clock::Instant::now();
                     let bytes = d.read(&name).ok()?;
                     log::info!(
                         "load table {name}: {} bytes in {:.1} ms",
@@ -305,12 +305,23 @@ pub(super) fn read_vfs_bytes(vm: &Vm, path: &str) -> Option<Vec<u8>> {
     if let Some(name) = strip_vfs_prefix(path, "save:") {
         return crate::save::read_save_blob(&vm.save_dir, name);
     }
-    let src_path = if PathBuf::from(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        vm.save_dir.join(path.replace('\\', "/"))
-    };
-    std::fs::read(&src_path).ok()
+    if crate::save::has_virtual_save_store() {
+        return crate::save::read_virtual_user_file(path);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let src_path = if PathBuf::from(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            vm.save_dir.join(path.replace('\\', "/"))
+        };
+        std::fs::read(&src_path).ok()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (vm, path);
+        None
+    }
 }
 
 pub(crate) fn resample_nearest(rgba: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
@@ -356,20 +367,37 @@ pub(super) fn write_vfs_bytes(vm: &mut Vm, path: &str, data: &[u8]) -> bool {
         }
         return ok;
     }
-    let dst_path = if PathBuf::from(path).is_absolute() {
-        PathBuf::from(path)
-    } else {
-        vm.save_dir.join(path.replace('\\', "/"))
-    };
-    if let Some(parent) = dst_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Some(result) = crate::save::write_virtual_user_file(path, data) {
+        return match result {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("CopyFile virtual write {path:?}: {e}");
+                false
+            }
+        };
     }
-    match std::fs::write(&dst_path, data) {
-        Ok(()) => true,
-        Err(e) => {
-            log::warn!("CopyFile write {dst_path:?}: {e}");
-            false
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let dst_path = if PathBuf::from(path).is_absolute() {
+            PathBuf::from(path)
+        } else {
+            vm.save_dir.join(path.replace('\\', "/"))
+        };
+        if let Some(parent) = dst_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        match std::fs::write(&dst_path, data) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("CopyFile write {dst_path:?}: {e}");
+                false
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (vm, path, data);
+        false
     }
 }
 
@@ -391,18 +419,26 @@ pub(crate) fn open_external_url(url: &str) -> bool {
     if url.is_empty() {
         return false;
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(target_arch = "wasm32")]
+    {
+        log::info!("OpenUrl suppressed in browser sandbox: {url}");
+        false
+    }
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "windows"))]
     {
         std::process::Command::new("cmd")
             .args(["/C", "start", "", url])
             .spawn()
             .is_ok()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(not(target_arch = "wasm32"), target_os = "macos"))]
     {
         std::process::Command::new("open").arg(url).spawn().is_ok()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(any(target_os = "windows", target_os = "macos"))
+    ))]
     {
         std::process::Command::new("xdg-open")
             .arg(url)

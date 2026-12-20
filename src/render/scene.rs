@@ -1,0 +1,1156 @@
+use super::{
+    Blend, Color, Filter, GfxState, IMAGE_TEXTURE_CACHE_LIMIT_BYTES, ImageTextureCacheEntry, Rect,
+    RenderBackend,
+};
+use crate::assets::{Asset, Assets, IMAGE_EXTS};
+use crate::config::Config;
+use crate::lsb::{Prop, expr::Value};
+use crate::scene::{Kind, Obj, TextItem, brightness_draw};
+use crate::slider::{SliderPart, slider_size};
+use crate::text::{TextRenderer, tcolor};
+use crate::vm::Vm;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+fn touch_image_texture_source<T>(gfx: &mut GfxState<T>, key: &str) {
+    gfx.image_texture_cache_clock = gfx.image_texture_cache_clock.saturating_add(1);
+    let clock = gfx.image_texture_cache_clock;
+    if let Some(entry) = gfx.image_texture_cache.get_mut(key) {
+        entry.last_used = clock;
+    }
+    gfx.image_texture_used_this_frame.insert(key.to_string());
+}
+
+fn evict_image_source<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    key: &str,
+) {
+    gfx.image_texture_cache.remove(key);
+    gfx.animation_delays.remove(key);
+    let prefix = format!("{key}#");
+    let to_remove: Vec<String> = gfx
+        .images
+        .keys()
+        .filter(|k| k.as_str() == key || k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for k in to_remove {
+        if let Some((tex, _, _)) = gfx.images.remove(&k) {
+            backend.destroy_texture(tex);
+        }
+    }
+}
+
+fn make_image_texture_cache_room<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    incoming_bytes: usize,
+    incoming_key: &str,
+) {
+    let mut total: usize = gfx.image_texture_cache.values().map(|e| e.bytes).sum();
+    if total.saturating_add(incoming_bytes) <= IMAGE_TEXTURE_CACHE_LIMIT_BYTES {
+        return;
+    }
+    let mut victims: Vec<(u64, String, usize)> = gfx
+        .image_texture_cache
+        .iter()
+        .filter(|(k, _)| {
+            k.as_str() != incoming_key && !gfx.image_texture_used_this_frame.contains(k.as_str())
+        })
+        .map(|(k, e)| (e.last_used, k.clone(), e.bytes))
+        .collect();
+    victims.sort_by_key(|(last_used, _, _)| *last_used);
+    for (_, key, bytes) in victims {
+        if total.saturating_add(incoming_bytes) <= IMAGE_TEXTURE_CACHE_LIMIT_BYTES {
+            break;
+        }
+        evict_image_source(backend, gfx, &key);
+        total = total.saturating_sub(bytes);
+    }
+}
+
+pub(crate) fn image_for<B: RenderBackend>(
+    backend: &mut B,
+    assets: &Assets,
+    vm: &Vm,
+    gfx: &mut GfxState<B::Tex>,
+    src: &str,
+    filter: Filter,
+) -> Option<String> {
+    // mem:/save: (SaveScreen / CopyFile) — detect overwrites via Arc pointer identity.
+    if let Some(img) = vm.vfs_image(src) {
+        let name = src.to_string();
+        let ptr = Arc::as_ptr(&img) as usize;
+        if gfx.images.contains_key(&name)
+            && gfx
+                .image_texture_cache
+                .get(&name)
+                .is_some_and(|e| e.vfs_ptr == ptr)
+        {
+            touch_image_texture_source(gfx, &name);
+            return Some(name);
+        }
+        if gfx.images.contains_key(&name) {
+            evict_image_source(backend, gfx, &name);
+        }
+        return upload_decoded_image(backend, gfx, &name, &img, filter, ptr);
+    }
+    let name = assets.data().resolve(src, IMAGE_EXTS)?;
+    if gfx.images.contains_key(&name) {
+        touch_image_texture_source(gfx, &name);
+        return Some(name);
+    }
+    let Some(Asset::Image(img)) = assets.try_get(&name) else {
+        return None;
+    };
+    upload_decoded_image(backend, gfx, &name, &img, filter, 0)
+}
+
+fn upload_decoded_image<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    name: &str,
+    img: &crate::gal::Image,
+    filter: Filter,
+    vfs_ptr: usize,
+) -> Option<String> {
+    let key = name.to_string();
+    let pixels_per_frame = (img.w as usize)
+        .saturating_mul(img.h as usize)
+        .saturating_mul(4);
+    let estimated_bytes = pixels_per_frame.saturating_mul(img.frames.len().saturating_add(1));
+    make_image_texture_cache_room(backend, gfx, estimated_bytes, &key);
+    gfx.animation_delays.insert(key.clone(), img.delays.clone());
+    let tex = backend.create_texture(img.w, img.h, &img.rgba, filter).ok()?;
+    let mut uploaded_bytes = pixels_per_frame;
+    gfx.images.insert(key.clone(), (tex, img.w, img.h));
+    for (i, frame) in img.frames.iter().enumerate() {
+        match backend.create_texture(img.w, img.h, frame, filter) {
+            Ok(texture) => {
+                gfx.images
+                    .insert(format!("{key}#{}", i + 1), (texture, img.w, img.h));
+                uploaded_bytes = uploaded_bytes.saturating_add(pixels_per_frame);
+            }
+            Err(error) => {
+                log::warn!("cannot cache GAL texture {key} frame {}: {error}", i + 1);
+            }
+        }
+    }
+    gfx.image_texture_cache_clock = gfx.image_texture_cache_clock.saturating_add(1);
+    let last_used = gfx.image_texture_cache_clock;
+    gfx.image_texture_cache.insert(
+        key.clone(),
+        ImageTextureCacheEntry {
+            bytes: uploaded_bytes,
+            last_used,
+            vfs_ptr,
+        },
+    );
+    gfx.image_texture_used_this_frame.insert(key.clone());
+    Some(key)
+}
+
+pub(crate) fn gal_animation_frame(delays: &[u32], elapsed_ms: f64) -> Option<usize> {
+    if delays.len() < 2 {
+        return None;
+    }
+    let total: f64 = delays.iter().map(|delay| *delay as f64).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let position = elapsed_ms.max(0.0).rem_euclid(total);
+    let mut elapsed = 0.0;
+    delays.iter().position(|delay| {
+        elapsed += *delay as f64;
+        position < elapsed
+    })
+}
+
+fn replace_text_texture<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    key: String,
+    rev: u64,
+    extra: usize,
+    tex: B::Tex,
+) {
+    if let Some((_, _, old)) = gfx.texts.insert(key, (rev, extra, tex)) {
+        backend.destroy_texture(old);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_edit_text<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    font: Option<&mut TextRenderer>,
+    o: &Obj,
+    alpha: u8,
+    (x, y): (f64, f64),
+    focused: bool,
+    cfg: &Config,
+    filter: Filter,
+) {
+    let Some(font) = font else {
+        return;
+    };
+    let width = o.int(Prop::WIDTH, 0).max(1) as u32;
+    let height = o.int(Prop::HEIGHT, 0).max(1) as u32;
+    let text = o.str(Prop::TEXT);
+    let px = o
+        .get(Prop::FONTHEIGHT)
+        .map(Value::as_f64)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(cfg.text.size as f64) as f32;
+    let color = o
+        .get(Prop::FONTCOLOR)
+        .map(|v| tcolor(v.as_int(), 255))
+        .unwrap_or(cfg.text.color);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (text.as_str(), px.to_bits(), color, width, height).hash(&mut hasher);
+    let style = hasher.finish() as usize;
+    let stale = gfx
+        .texts
+        .get(&o.name)
+        .is_none_or(|(rev, extra, _)| *rev != 0 || *extra != style);
+    if stale {
+        let items: Vec<TextItem> = text
+            .chars()
+            .map(|c| TextItem::Char(c.to_string()))
+            .collect();
+        let img = font.render(&items, width, height, px, color, false);
+        if let Ok(texture) = backend.create_texture(img.w, img.h, &img.rgba, filter) {
+            replace_text_texture(backend, gfx, o.name.clone(), 0, style, texture);
+        }
+    }
+    if let Some((_, _, texture)) = gfx.texts.get(&o.name) {
+        backend.blit(
+            texture,
+            None,
+            Rect::new(x as f32, y as f32, width as f32, height as f32),
+            alpha,
+            [255, 255, 255],
+            Blend::Blend,
+        );
+    }
+    if focused {
+        let caret_x = x as f32 + o.int(Prop::CARETX, 0).clamp(0, width as i64) as f32;
+        backend.fill_rect(
+            Rect::new(caret_x, y as f32, 1.0, height as f32),
+            Color::rgba(color[0], color[1], color[2], alpha),
+            Blend::Blend,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_caption_text<B: RenderBackend>(
+    backend: &mut B,
+    gfx: &mut GfxState<B::Tex>,
+    font: Option<&mut TextRenderer>,
+    o: &Obj,
+    alpha: u8,
+    (x, y): (f64, f64),
+    (lw, _lh): (u32, u32),
+    filter: Filter,
+) {
+    let text = o.str(Prop::TEXT);
+    if text.is_empty() {
+        return;
+    }
+    let family = o.str(Prop::FONTNAME);
+    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
+        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
+        gfx.menu_fonts.insert(family.clone(), loaded);
+    }
+    let width = o.int(Prop::WIDTH, 0).max(0) as u32;
+    let height = o.int(Prop::HEIGHT, 0).max(0) as u32;
+    let font_height = o
+        .get(Prop::FONTHEIGHT)
+        .map(Value::as_f64)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(24.0) as f32;
+    let bounds = (
+        if width > 0 {
+            width
+        } else {
+            lw.saturating_sub(x.max(0.0) as u32).max(1)
+        },
+        if height > 0 {
+            height
+        } else {
+            font_height.ceil().max(1.0) as u32
+        },
+    );
+    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), 255);
+    let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
+    let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (
+        text.as_str(),
+        family.as_str(),
+        bounds,
+        font_height.to_bits(),
+        font_color,
+        align,
+        shadow,
+        o.int(Prop::FONTSTYLE, 0),
+    )
+        .hash(&mut hasher);
+    let style = hasher.finish() as usize;
+    let stale = gfx
+        .texts
+        .get(&o.name)
+        .is_none_or(|(rev, extra, _)| *rev != o.text_rev || *extra != style);
+    if stale {
+        let items: Vec<TextItem> = text
+            .chars()
+            .map(|c| {
+                if c == '\n' {
+                    TextItem::Newline
+                } else {
+                    TextItem::Char(c.to_string())
+                }
+            })
+            .collect();
+        let selected = if !family.is_empty() {
+            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
+        } else {
+            None
+        }
+        .or(font);
+        if let Some(renderer) = selected {
+            let px = renderer.size_for_cell_height(font_height);
+            let rendered = renderer.render_aligned(
+                &items, bounds.0, bounds.1, px, font_color, shadow, align,
+            );
+            if let Ok(texture) =
+                backend.create_texture(rendered.w, rendered.h, &rendered.rgba, filter)
+            {
+                replace_text_texture(backend, gfx, o.name.clone(), o.text_rev, style, texture);
+            }
+        }
+    }
+    if let Some((_, _, texture)) = gfx.texts.get(&o.name) {
+        backend.blit(
+            texture,
+            None,
+            Rect::new(x as f32, y as f32, bounds.0 as f32, bounds.1 as f32),
+            alpha,
+            [255, 255, 255],
+            Blend::Blend,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_message_text<B: RenderBackend>(
+    backend: &mut B,
+    assets: &Assets,
+    gfx: &mut GfxState<B::Tex>,
+    font: Option<&mut TextRenderer>,
+    o: &Obj,
+    alpha: u8,
+    (x, y): (f64, f64),
+    (lw, lh): (u32, u32),
+    cfg: &Config,
+    filter: Filter,
+) {
+    let Some(font) = font else {
+        return;
+    };
+    let w = if o.int(Prop::WIDTH, 0) > 0 {
+        o.int(Prop::WIDTH, 0) as u32
+    } else {
+        lw.saturating_sub(x.max(0.0) as u32)
+    };
+    let h = if o.int(Prop::HEIGHT, 0) > 0 {
+        o.int(Prop::HEIGHT, 0) as u32
+    } else {
+        lh.saturating_sub(y.max(0.0) as u32)
+    };
+    if w == 0 || h == 0 || o.text.is_empty() {
+        return;
+    }
+    let items = o.text.clone();
+    let family = o.str(Prop::FONTNAME);
+    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
+        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
+        gfx.menu_fonts.insert(family.clone(), loaded);
+    }
+    let font_height = o
+        .get(Prop::FONTHEIGHT)
+        .map(|v| v.as_f64() as f32)
+        .filter(|v| *v > 4.0)
+        .unwrap_or(cfg.text.size);
+    let color = o
+        .get(Prop::FONTCOLOR)
+        .map(|v| tcolor(v.as_int(), 255))
+        .unwrap_or(cfg.text.color);
+    let shadow = o
+        .get(Prop::FONTSHADOW)
+        .map(Value::truthy)
+        .unwrap_or(cfg.text.shadow);
+    let shadow_color = o
+        .get(Prop::FONTSHADOWCOLOR)
+        .map(|v| tcolor(v.as_int(), 255))
+        .unwrap_or([0, 0, 0, color[3] / 2 + 64]);
+    let border = o.get(Prop::FONTBORDER).is_some_and(Value::truthy);
+    let border_color = o
+        .get(Prop::FONTBORDERCOLOR)
+        .map(|v| tcolor(v.as_int(), 255))
+        .unwrap_or([0, 0, 0, 255]);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (
+        family.as_str(),
+        font_height.to_bits(),
+        color,
+        shadow,
+        shadow_color,
+        border,
+        border_color,
+        w,
+        h,
+    )
+        .hash(&mut hasher);
+    let extra = hasher.finish() as usize;
+    let stale = gfx
+        .texts
+        .get(&o.name)
+        .is_none_or(|(rev, ex, _)| *rev != o.text_rev || *ex != extra);
+    if stale {
+        let images = items
+            .iter()
+            .filter_map(|item| match item {
+                TextItem::Image { source, .. } => match assets.try_get(source) {
+                    Some(Asset::Image(image)) => Some((source.clone(), image)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        let selected = if !family.is_empty() {
+            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
+        } else {
+            None
+        };
+        let renderer = selected.unwrap_or(font);
+        let px = renderer.size_for_cell_height(font_height);
+        let img = renderer.render_aligned_with_images(
+            &items,
+            w,
+            h,
+            px,
+            color,
+            shadow,
+            shadow_color,
+            border,
+            border_color,
+            0,
+            &images,
+        );
+        if let Ok(t) = backend.create_texture(img.w, img.h, &img.rgba, filter) {
+            replace_text_texture(backend, gfx, o.name.clone(), o.text_rev, extra, t);
+        }
+    }
+    if let Some((_, _, texture)) = gfx.texts.get(&o.name) {
+        backend.blit(
+            texture,
+            None,
+            Rect::new(x as f32, y as f32, w as f32, h as f32),
+            alpha,
+            [255, 255, 255],
+            Blend::Blend,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_scene<B: RenderBackend>(
+    backend: &mut B,
+    assets: &Assets,
+    vm: &mut Vm,
+    ordered_objects: &[Obj],
+    gfx: &mut GfxState<B::Tex>,
+    mut font: Option<&mut TextRenderer>,
+    cfg: &Config,
+    filter: Filter,
+    (lw, lh): (u32, u32),
+) {
+    gfx.image_texture_used_this_frame.clear();
+    let mut sizes: Vec<(String, u32, u32)> = Vec::new();
+    let mut active_menu_animations = HashSet::new();
+
+    for o in ordered_objects {
+        let (x0, y0) = vm.scene.abs_pos(o);
+        let (qx, qy) = vm.quake_draw_offset(&o.name);
+        let (x, y) = (x0 + qx, y0 + qy);
+        let mut alpha = o.int(Prop::ALPHA, 255).clamp(0, 255) as u8;
+        if let Some(factor) = vm.wipe_alpha_factor(&o.name) {
+            alpha = (f64::from(alpha) * factor).round().clamp(0.0, 255.0) as u8;
+        }
+        let (ow, oh) = (o.int(Prop::WIDTH, 0), o.int(Prop::HEIGHT, 0));
+        let active_edit =
+            o.kind == Kind::Edit && vm.active_edit_name().is_some_and(|name| name == o.name);
+        if !vm.scene.effective_visible(o) && !active_edit {
+            continue;
+        }
+        if alpha == 0 {
+            continue;
+        }
+
+        // LiveCinema (.lcm) playback
+        if let Some((sprites, texts, movie_w, movie_h)) = vm.cinema(&o.name).map(|playback| {
+            (
+                playback.sprites_at(vm.now),
+                playback.texts_at(vm.now),
+                playback.movie.width,
+                playback.movie.height,
+            )
+        }) {
+            for sprite in sprites {
+                let Some(key) = image_for(backend, assets, vm, gfx, &sprite.media, filter) else {
+                    continue;
+                };
+                let frame = match assets.try_get(&key) {
+                    Some(Asset::Image(image)) => {
+                        gal_animation_frame(&image.delays, sprite.shown_ms)
+                    }
+                    _ => None,
+                };
+                let frame_key = frame
+                    .filter(|frame| *frame > 0)
+                    .map(|frame| format!("{key}#{frame}"))
+                    .filter(|key| gfx.images.contains_key(key))
+                    .unwrap_or(key);
+                let Some((texture, iw, ih)) = gfx.images.get(&frame_key) else {
+                    continue;
+                };
+                let width = *iw as f32 * sprite.scale_x;
+                let height = *ih as f32 * sprite.scale_y;
+                if width > 0.0 && height > 0.0 {
+                    let sprite_alpha = ((u16::from(alpha) * u16::from(sprite.alpha)) / 255) as u8;
+                    backend.blit(
+                        texture,
+                        None,
+                        Rect::new(x as f32 + sprite.x, y as f32 + sprite.y, width, height),
+                        sprite_alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+            }
+            for (index, text) in texts.into_iter().enumerate() {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                (
+                    text.value.as_str(),
+                    text.font_height,
+                    text.font_style,
+                    text.color,
+                    movie_w,
+                    movie_h,
+                )
+                    .hash(&mut hasher);
+                let style = hasher.finish() as usize;
+                let key = format!("{}::lcm-text-{index}", o.name);
+                let width = (movie_w as f32 - text.x.max(0.0)).ceil().max(1.0) as u32;
+                let height = (movie_h as f32 - text.y.max(0.0))
+                    .ceil()
+                    .max(text.font_height as f32) as u32;
+                let stale = gfx
+                    .texts
+                    .get(&key)
+                    .is_none_or(|(revision, old_style, _)| *revision != 0 || *old_style != style);
+                if stale
+                    && let Some(renderer) = font.as_deref_mut()
+                {
+                    let px = renderer.size_for_cell_height(text.font_height as f32);
+                    let items: Vec<TextItem> = text
+                        .value
+                        .chars()
+                        .map(|c| TextItem::Char(c.to_string()))
+                        .collect();
+                    let rendered = renderer.render_aligned(
+                        &items,
+                        width,
+                        height,
+                        px,
+                        tcolor(text.color as i64, 255),
+                        false,
+                        0,
+                    );
+                    if let Ok(texture) =
+                        backend.create_texture(rendered.w, rendered.h, &rendered.rgba, filter)
+                    {
+                        replace_text_texture(backend, gfx, key.clone(), 0, style, texture);
+                    }
+                }
+                if let Some((_, _, texture)) = gfx.texts.get(&key) {
+                    let text_alpha = ((u16::from(alpha) * u16::from(text.alpha)) / 255) as u8;
+                    backend.blit(
+                        texture,
+                        None,
+                        Rect::new(
+                            x as f32 + text.x,
+                            y as f32 + text.y,
+                            width as f32,
+                            height as f32,
+                        ),
+                        text_alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+            }
+            continue;
+        }
+
+        match o.kind {
+            Kind::Image | Kind::Button | Kind::Tile => {
+                let src = if o.kind == Kind::Button {
+                    let hover = o
+                        .get(Prop::HOVERSOURCE)
+                        .map(Value::as_str)
+                        .unwrap_or_default();
+                    if !hover.is_empty() && vm.is_hovered(&o.name) {
+                        hover
+                    } else {
+                        o.str(Prop::SOURCE)
+                    }
+                } else {
+                    o.str(Prop::SOURCE)
+                };
+                if src.is_empty() {
+                    continue;
+                }
+                let Some(key) = image_for(backend, assets, vm, gfx, &src, filter) else {
+                    continue;
+                };
+                let fkey = format!("{key}#{}", o.frame);
+                let current_key = if o.frame > 0 && gfx.images.contains_key(&fkey) {
+                    fkey
+                } else {
+                    key.clone()
+                };
+                let Some((_, iw, ih)) = gfx.images.get(&current_key) else {
+                    continue;
+                };
+                let (iw, ih) = (*iw, *ih);
+                if ow <= 0 || oh <= 0 {
+                    sizes.push((o.name.clone(), iw, ih));
+                }
+                let base_w = if ow > 0 { ow as f64 } else { f64::from(iw) };
+                let base_h = if oh > 0 { oh as f64 } else { f64::from(ih) };
+                let (x, y, dw, dh) = if o.kind == Kind::Tile {
+                    (x, y, base_w as f32, base_h as f32)
+                } else {
+                    let (vx, vy, vw, vh) = vm.scene.placed_rect(o, base_w, base_h);
+                    (vx, vy, vw as f32, vh as f32)
+                };
+                let (brightness_rgb, brightness_white) = brightness_draw(o.int(Prop::BRIGHTNESS, 0));
+                if let Some((texture, _, _)) = gfx.images.get(&current_key) {
+                    let color_mod = [brightness_rgb, brightness_rgb, brightness_rgb];
+                    if o.kind == Kind::Tile {
+                        let mut ty = 0.0;
+                        while ty < dh {
+                            let mut tx = 0.0;
+                            while tx < dw {
+                                let cw = (iw as f32).min(dw - tx);
+                                let ch = (ih as f32).min(dh - ty);
+                                backend.blit(
+                                    texture,
+                                    Some(Rect::new(0.0, 0.0, cw, ch)),
+                                    Rect::new(x as f32 + tx, y as f32 + ty, cw, ch),
+                                    alpha,
+                                    color_mod,
+                                    Blend::Blend,
+                                );
+                                tx += iw as f32;
+                            }
+                            ty += ih as f32;
+                        }
+                    } else {
+                        backend.blit(
+                            texture,
+                            None,
+                            Rect::new(x as f32, y as f32, dw, dh),
+                            alpha,
+                            color_mod,
+                            Blend::Blend,
+                        );
+                    }
+                }
+                if brightness_white > 0 {
+                    let white_alpha = (u16::from(alpha) * u16::from(brightness_white) / 255) as u8;
+                    backend.fill_rect(
+                        Rect::new(x as f32, y as f32, dw, dh),
+                        Color::rgba(255, 255, 255, white_alpha),
+                        Blend::Blend,
+                    );
+                }
+                if o.kind == Kind::Button {
+                    let text = o.str(Prop::TEXT);
+                    if !text.is_empty()
+                        && let Some(font) = font.as_deref_mut()
+                    {
+                        let px = o
+                            .get(Prop::FONTHEIGHT)
+                            .map(Value::as_f64)
+                            .filter(|v| *v > 0.0)
+                            .unwrap_or(cfg.text.size as f64) as f32;
+                        let color = o
+                            .get(Prop::FONTCOLOR)
+                            .map(|v| tcolor(v.as_int(), 255))
+                            .unwrap_or(cfg.text.color);
+                        let items: Vec<TextItem> = text
+                            .chars()
+                            .map(|c| TextItem::Char(c.to_string()))
+                            .collect();
+                        let text_width = font.measure_text_width(&text, px).ceil().max(1.0);
+                        let text_height = (px * 1.5).ceil().max(1.0);
+                        let box_w = text_width.min(dw).max(1.0) as u32;
+                        let box_h = text_height.min(dh).max(1.0) as u32;
+                        let img = font.render_aligned(&items, box_w, box_h, px, color, false, 1);
+                        if img.w > 0
+                            && img.h > 0
+                            && let Ok(texture) =
+                                backend.create_texture(img.w, img.h, &img.rgba, filter)
+                        {
+                            let tx = x as f32 + (dw - box_w as f32) / 2.0;
+                            let ty = y as f32 + (dh - box_h as f32) / 2.0;
+                            backend.blit(
+                                &texture,
+                                None,
+                                Rect::new(tx, ty, box_w as f32, box_h as f32),
+                                alpha,
+                                [255, 255, 255],
+                                Blend::Blend,
+                            );
+                            backend.destroy_texture(texture);
+                        }
+                    }
+                }
+            }
+            Kind::Slider => {
+                let horizontal = o.int(Prop::ORIENTATION, 0) == 0;
+                let bar_src = o.str(Prop::SOURCE);
+                let thumb_src = o.str(Prop::THUMBSOURCE);
+                let button_src = o.str(Prop::BUTTONSOURCE);
+                let bar = (!bar_src.is_empty())
+                    .then(|| image_for(backend, assets, vm, gfx, &bar_src, filter))
+                    .flatten();
+                let thumb = (!thumb_src.is_empty())
+                    .then(|| image_for(backend, assets, vm, gfx, &thumb_src, filter))
+                    .flatten();
+                let buttons = (!button_src.is_empty())
+                    .then(|| image_for(backend, assets, vm, gfx, &button_src, filter))
+                    .flatten();
+                let bar_size = bar
+                    .as_ref()
+                    .and_then(|key| gfx.images.get(key))
+                    .map(|(_, w, h)| (*w, *h));
+                let thumb_size = thumb
+                    .as_ref()
+                    .and_then(|key| gfx.images.get(key))
+                    .map(|(_, w, h)| (*w, *h));
+                let button_size = buttons
+                    .as_ref()
+                    .and_then(|key| gfx.images.get(key))
+                    .map(|(_, w, h)| (*w, *h));
+                let bar_part = SliderPart::new(bar_size, 2, horizontal);
+                let thumb_part = SliderPart::new(thumb_size, 3, horizontal);
+                let button_part = SliderPart::new(button_size, 6, horizontal);
+                let size = slider_size(ow, oh, horizontal, bar_part, thumb_part, button_part);
+                let (width, height) = (size.width, size.height);
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                let state = vm.slider_visual_state(&o.name);
+                let min = o.int(Prop::MIN, 0) as f64;
+                let max = o.int(Prop::MAX, 100) as f64;
+                let value = o.int(Prop::VALUE, min as i64) as f64;
+                let fraction = if max != min {
+                    ((value - min) / (max - min)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if let Some(key) = &bar
+                    && let Some((texture, _, _)) = gfx.images.get(key)
+                    && let Some(part) = bar_part
+                {
+                    let (bar_w, bar_h) = part.cell_size;
+                    let src = part.source_rect(0);
+                    let destination = if horizontal {
+                        Rect::new(
+                            x as f32,
+                            y as f32 + (height.saturating_sub(bar_h) / 2) as f32,
+                            width as f32,
+                            bar_h.min(height) as f32,
+                        )
+                    } else {
+                        Rect::new(
+                            x as f32 + (width.saturating_sub(bar_w) / 2) as f32,
+                            y as f32,
+                            bar_w.min(width) as f32,
+                            height as f32,
+                        )
+                    };
+                    backend.blit(
+                        texture,
+                        Some(Rect::new(src.0 as f32, src.1 as f32, src.2 as f32, src.3 as f32)),
+                        destination,
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                    if part.frames > 1 && fraction > 0.0 {
+                        let filled = part.source_rect(1);
+                        let fill_destination = if horizontal {
+                            Rect::new(
+                                x as f32,
+                                destination.y,
+                                width as f32 * fraction as f32,
+                                destination.h,
+                            )
+                        } else {
+                            let fill_height = height as f32 * fraction as f32;
+                            Rect::new(
+                                destination.x,
+                                y as f32 + height as f32 - fill_height,
+                                destination.w,
+                                fill_height,
+                            )
+                        };
+                        backend.blit(
+                            texture,
+                            Some(Rect::new(
+                                filled.0 as f32,
+                                filled.1 as f32,
+                                filled.2 as f32,
+                                filled.3 as f32,
+                            )),
+                            fill_destination,
+                            alpha,
+                            [255, 255, 255],
+                            Blend::Blend,
+                        );
+                    }
+                }
+                if let Some(key) = &buttons
+                    && let Some((texture, _, _)) = gfx.images.get(key)
+                    && let Some(part) = button_part
+                {
+                    let states = (part.frames / 2).max(1);
+                    let state = state.min(states - 1);
+                    let second_state = if part.frames >= 2 {
+                        states + state
+                    } else {
+                        state
+                    };
+                    let first_src = part.source_rect(state);
+                    let second_src = part.source_rect(second_state);
+                    let (cell_w, cell_h) = part.cell_size;
+                    let (first_rect, second_rect) = if horizontal {
+                        let by = y as f32 + (height.saturating_sub(cell_h) / 2) as f32;
+                        (
+                            Rect::new(x as f32, by, cell_w as f32, cell_h as f32),
+                            Rect::new(
+                                x as f32 + width.saturating_sub(cell_w) as f32,
+                                by,
+                                cell_w as f32,
+                                cell_h as f32,
+                            ),
+                        )
+                    } else {
+                        let bx = x as f32 + (width.saturating_sub(cell_w) / 2) as f32;
+                        (
+                            Rect::new(bx, y as f32, cell_w as f32, cell_h as f32),
+                            Rect::new(
+                                bx,
+                                y as f32 + height.saturating_sub(cell_h) as f32,
+                                cell_w as f32,
+                                cell_h as f32,
+                            ),
+                        )
+                    };
+                    backend.blit(
+                        texture,
+                        Some(Rect::new(
+                            first_src.0 as f32,
+                            first_src.1 as f32,
+                            first_src.2 as f32,
+                            first_src.3 as f32,
+                        )),
+                        first_rect,
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                    backend.blit(
+                        texture,
+                        Some(Rect::new(
+                            second_src.0 as f32,
+                            second_src.1 as f32,
+                            second_src.2 as f32,
+                            second_src.3 as f32,
+                        )),
+                        second_rect,
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+                if let Some(key) = &thumb
+                    && let Some((texture, _, _)) = gfx.images.get(key)
+                    && let Some(part) = thumb_part
+                {
+                    let source = part.source_rect(state.min(part.frames - 1));
+                    let (tw, th) = part.cell_size;
+                    let dst = if horizontal {
+                        let button_extent = button_part.map(|part| part.cell_size.0).unwrap_or(0);
+                        let travel = width
+                            .saturating_sub(button_extent.saturating_mul(2).saturating_add(tw));
+                        let thumb_x =
+                            x as f32 + button_extent as f32 + (fraction * travel as f64) as f32;
+                        let thumb_y = y as f32 + (height.saturating_sub(th) / 2) as f32;
+                        Rect::new(thumb_x, thumb_y, tw as f32, th as f32)
+                    } else {
+                        let button_extent = button_part.map(|part| part.cell_size.1).unwrap_or(0);
+                        let travel = height
+                            .saturating_sub(button_extent.saturating_mul(2).saturating_add(th));
+                        let thumb_x = x as f32 + (width.saturating_sub(tw) / 2) as f32;
+                        let thumb_y =
+                            y as f32 + button_extent as f32 + (fraction * travel as f64) as f32;
+                        Rect::new(thumb_x, thumb_y, tw as f32, th as f32)
+                    };
+                    backend.blit(
+                        texture,
+                        Some(Rect::new(
+                            source.0 as f32,
+                            source.1 as f32,
+                            source.2 as f32,
+                            source.3 as f32,
+                        )),
+                        dst,
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+                if ow <= 0 || oh <= 0 {
+                    sizes.push((o.name.clone(), width, height));
+                }
+            }
+            Kind::Box => {
+                let col = o.get(Prop::COLOR).map(|v| v.as_int());
+                let fill = matches!(col, Some(c) if c >= 0 && c != 0x1FFF_FFFF);
+                if !fill || ow <= 0 || oh <= 0 {
+                    continue;
+                }
+                let c = tcolor(col.unwrap(), alpha);
+                backend.fill_rect(
+                    Rect::new(x as f32, y as f32, ow as f32, oh as f32),
+                    Color::rgba(c[0], c[1], c[2], c[3]),
+                    Blend::Blend,
+                );
+            }
+            Kind::Menu if vm.prevmenus.contains_key(&o.name) => {
+                let pm = vm.prevmenus[&o.name].clone();
+                for (i, b) in pm.buttons.iter().enumerate() {
+                    if !vm.prevmenu_item_visible(&o.name, i, &b.name) {
+                        continue;
+                    }
+                    let src = vm.prevmenu_button_image(&o.name, i, b, pm.hover == Some(i));
+                    let Some(key) = image_for(backend, assets, vm, gfx, src, filter) else {
+                        continue;
+                    };
+                    let animation_id = format!("{}:{i}", o.name);
+                    let started = *gfx
+                        .menu_animation_starts
+                        .entry(animation_id.clone())
+                        .or_insert(vm.now);
+                    active_menu_animations.insert(animation_id);
+                    let frame = match assets.try_get(&key) {
+                        Some(Asset::Image(image)) => {
+                            gal_animation_frame(&image.delays, vm.now - started)
+                        }
+                        _ => None,
+                    };
+                    let frame_key = frame
+                        .filter(|frame| *frame > 0)
+                        .map(|frame| format!("{key}#{frame}"))
+                        .filter(|key| gfx.images.contains_key(key))
+                        .unwrap_or(key);
+                    if let Some((texture, iw, ih)) = gfx.images.get(&frame_key) {
+                        backend.blit(
+                            texture,
+                            None,
+                            Rect::new(
+                                (x + b.x as f64) as f32,
+                                (y + b.y as f64) as f32,
+                                *iw as f32,
+                                *ih as f32,
+                            ),
+                            alpha,
+                            [255, 255, 255],
+                            Blend::Blend,
+                        );
+                    }
+                }
+            }
+            Kind::Message => {
+                draw_message_text(
+                    backend,
+                    assets,
+                    gfx,
+                    font.as_deref_mut(),
+                    o,
+                    alpha,
+                    (x, y),
+                    (lw, lh),
+                    cfg,
+                    filter,
+                );
+            }
+            Kind::Caption => {
+                draw_caption_text(
+                    backend,
+                    gfx,
+                    font.as_deref_mut(),
+                    o,
+                    alpha,
+                    (x, y),
+                    (lw, lh),
+                    filter,
+                );
+            }
+            Kind::Edit => {
+                draw_edit_text(
+                    backend,
+                    gfx,
+                    font.as_deref_mut(),
+                    o,
+                    alpha,
+                    (x, y),
+                    vm.active_edit_name() == Some(o.name.as_str()),
+                    cfg,
+                    filter,
+                );
+            }
+            Kind::Movie => {
+                let Some(video_frame) = vm.video_frame_pair(&o.name, vm.now) else {
+                    continue;
+                };
+                let generation = video_frame.generation;
+                let sequence = video_frame.sequence;
+                let pixels = video_frame.current;
+                let video_width = video_frame.width;
+                let video_height = video_frame.height;
+                let recreate = gfx
+                    .video_textures
+                    .get(&o.name)
+                    .is_none_or(|(_, old_generation, _, w, h)| {
+                        *old_generation != generation || *w != video_width || *h != video_height
+                    });
+                if recreate {
+                    if let Some((old, _, _, _, _)) = gfx.video_textures.remove(&o.name) {
+                        backend.destroy_texture(old);
+                    }
+                    let Ok(texture) =
+                        backend.create_texture(video_width, video_height, pixels, filter)
+                    else {
+                        continue;
+                    };
+                    gfx.video_textures.insert(
+                        o.name.clone(),
+                        (texture, generation, sequence, video_width, video_height),
+                    );
+                }
+                if let Some((texture, _, current_sequence, _, _)) =
+                    gfx.video_textures.get_mut(&o.name)
+                {
+                    if *current_sequence != sequence {
+                        if backend
+                            .update_texture(texture, video_width, video_height, pixels)
+                            .is_err()
+                        {
+                            continue;
+                        }
+                        *current_sequence = sequence;
+                    }
+                    let base_w = if ow > 0 {
+                        ow as f64
+                    } else {
+                        f64::from(video_width)
+                    };
+                    let base_h = if oh > 0 {
+                        oh as f64
+                    } else {
+                        f64::from(video_height)
+                    };
+                    let (vx, vy, vw, vh) = vm.scene.placed_rect(o, base_w, base_h);
+                    backend.blit(
+                        texture,
+                        None,
+                        Rect::new(vx as f32, vy as f32, vw as f32, vh as f32),
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (n, w, h) in sizes {
+        if let Some(o) = vm.scene.get_mut(&n) {
+            o.props.insert(Prop::WIDTH, Value::Int(w as i64));
+            o.props.insert(Prop::HEIGHT, Value::Int(h as i64));
+        }
+    }
+
+    // Reclaim obsolete text and video textures cleanly so GPU memory stays bounded.
+    let stale_texts: Vec<String> = gfx
+        .texts
+        .keys()
+        .filter(|k| {
+            !vm.scene.contains(k)
+                && !vm
+                    .cinema_named()
+                    .any(|(name, _)| k.starts_with(&format!("{name}::lcm-text-")))
+        })
+        .cloned()
+        .collect();
+    for k in stale_texts {
+        if let Some((_, _, tex)) = gfx.texts.remove(&k) {
+            backend.destroy_texture(tex);
+        }
+    }
+    let stale_videos: Vec<String> = gfx
+        .video_textures
+        .keys()
+        .filter(|name| !vm.scene.get(name).is_some_and(|o| o.kind == Kind::Movie))
+        .cloned()
+        .collect();
+    for k in stale_videos {
+        if let Some((tex, _, _, _, _)) = gfx.video_textures.remove(&k) {
+            backend.destroy_texture(tex);
+        }
+    }
+    gfx.menu_animation_starts
+        .retain(|key, _| active_menu_animations.contains(key));
+
+    // Wipe flash overlay (WP_WHITE / WP_BLACK / WP_FLASH).
+    if let Some((r, g, b, a)) = vm.wipe_flash_rgba()
+        && a > 0
+    {
+        backend.fill_rect(
+            Rect::new(0.0, 0.0, lw as f32, lh as f32),
+            Color::rgba(r, g, b, a),
+            Blend::Blend,
+        );
+    }
+}

@@ -4,15 +4,137 @@
 //! de juego (`GAMESAVEDATA0` .. `GAMESAVEDATA29`) dentro de un único archivo VF (`save.dat`).
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::archive::{decompress, parse_directory, write_vf_archive};
 use crate::lsb::expr::Value;
 use crate::util::{cp932, to_cp932};
 
 const SAVE_MAGIC: &[u8] = b"NySave103\x00";
+const STATUS_GLOBAL_PATH: &str = "global/statussavedata";
+const BLOBS_GLOBAL_PATH: &str = "global/blobs.vf";
+const USER_FILES_GLOBAL_PATH: &str = "global/user-files.vf";
+
+type SavePersistCallback = Box<dyn Fn(&str, &[u8]) + Send + Sync>;
+
+struct VirtualSaveStore {
+    slots: HashMap<String, Vec<u8>>,
+    status: Option<Vec<u8>>,
+    blobs: Vec<(String, Vec<u8>)>,
+    user_files: Vec<(String, Vec<u8>)>,
+    on_write: Option<SavePersistCallback>,
+}
+
+static VIRTUAL_STORE: OnceLock<Mutex<Option<VirtualSaveStore>>> = OnceLock::new();
+
+fn virtual_store_cell() -> &'static Mutex<Option<VirtualSaveStore>> {
+    VIRTUAL_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn decode_vf_entries(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    if data.len() < 2 || &data[..2] != b"vf" {
+        return Vec::new();
+    }
+    let Ok((_, entries)) = parse_directory(data) else {
+        return Vec::new();
+    };
+    let mut result = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let end = (entry.offset + entry.size) as usize;
+        if end <= data.len() {
+            let slice = &data[entry.offset as usize..end];
+            if let Ok(decomp) = decompress(&entry, slice.to_vec()) {
+                result.push((entry.name, decomp));
+            }
+        }
+    }
+    result
+}
+
+/// Installs an in-memory virtual save store backed by host callbacks (`slots/*` vs `global/*`).
+/// Any restored files are parsed and loaded before the VM starts.
+pub fn install_virtual_save_store(
+    restored: Vec<(String, Vec<u8>)>,
+    on_write: Option<SavePersistCallback>,
+) {
+    let mut store = VirtualSaveStore {
+        slots: HashMap::new(),
+        status: None,
+        blobs: Vec::new(),
+        user_files: Vec::new(),
+        on_write,
+    };
+    for (path, bytes) in restored {
+        let lower = path.replace('\\', "/").to_ascii_lowercase();
+        if let Some(slot_name) = lower.strip_prefix("slots/") {
+            if !slot_name.is_empty() {
+                store.slots.insert(slot_name.to_string(), bytes);
+            }
+        } else if lower == STATUS_GLOBAL_PATH {
+            store.status = Some(bytes);
+        } else if lower == BLOBS_GLOBAL_PATH {
+            store.blobs = decode_vf_entries(&bytes);
+        } else if lower == USER_FILES_GLOBAL_PATH {
+            store.user_files = decode_vf_entries(&bytes);
+        }
+    }
+    *virtual_store_cell().lock().unwrap() = Some(store);
+}
+
+/// Uninstalls the virtual save store (primarily for unit tests).
+pub fn clear_virtual_save_store() {
+    *virtual_store_cell().lock().unwrap() = None;
+}
+
+pub fn has_virtual_save_store() -> bool {
+    virtual_store_cell().lock().unwrap().is_some()
+}
+
+pub fn read_virtual_user_file(rel_path: &str) -> Option<Vec<u8>> {
+    let guard = virtual_store_cell().lock().unwrap();
+    let store = guard.as_ref()?;
+    let norm = rel_path.replace('\\', "/");
+    store
+        .user_files
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(&norm))
+        .map(|(_, v)| v.clone())
+}
+
+pub fn write_virtual_user_file(rel_path: &str, data: &[u8]) -> Option<io::Result<()>> {
+    let mut guard = virtual_store_cell().lock().unwrap();
+    let store = guard.as_mut()?;
+    let norm = rel_path.replace('\\', "/");
+    let mut replaced = false;
+    for (k, v) in &mut store.user_files {
+        if k.eq_ignore_ascii_case(&norm) {
+            *v = data.to_vec();
+            replaced = true;
+            break;
+        }
+    }
+    if !replaced {
+        store.user_files.push((norm, data.to_vec()));
+    }
+    let refs: Vec<(&str, &[u8])> = store
+        .user_files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    match write_vf_archive(&refs) {
+        Ok(vf_bytes) => {
+            if let Some(cb) = &store.on_write {
+                cb(USER_FILES_GLOBAL_PATH, &vf_bytes);
+            }
+            Some(Ok(()))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
 
 /// Entrada deserializada de un slot de guardado.
 #[derive(Debug, Clone)]
@@ -30,25 +152,33 @@ pub fn save_file_path(game_dir: &Path) -> PathBuf {
 
 /// Lee todas las entradas de `save.dat` si existe.
 pub fn read_all_save_entries(path: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    let data = fs::read(path)?;
-    if data.len() < 2 || &data[..2] != b"vf" {
-        return Ok(Vec::new());
-    }
-    let (_, entries) = parse_directory(&data)?;
-    let mut result = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let end = (entry.offset + entry.size) as usize;
-        if end <= data.len() {
-            let slice = &data[entry.offset as usize..end];
-            if let Ok(decomp) = decompress(&entry, slice.to_vec()) {
-                result.push((entry.name, decomp));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let data = fs::read(path)?;
+        if data.len() < 2 || &data[..2] != b"vf" {
+            return Ok(Vec::new());
+        }
+        let (_, entries) = parse_directory(&data)?;
+        let mut result = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let end = (entry.offset + entry.size) as usize;
+            if end <= data.len() {
+                let slice = &data[entry.offset as usize..end];
+                if let Ok(decomp) = decompress(&entry, slice.to_vec()) {
+                    result.push((entry.name, decomp));
+                }
             }
         }
+        Ok(result)
     }
-    Ok(result)
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = path;
+        Ok(Vec::new())
+    }
 }
 
 /// Serializa las variables en formato binario compatible con LiveMaker Status103.
@@ -261,6 +391,18 @@ pub fn read_save_caption(game_dir: &Path, slot: i64) -> String {
     if slot < 0 {
         return String::new();
     }
+    {
+        let guard = virtual_store_cell().lock().unwrap();
+        if let Some(store) = guard.as_ref() {
+            let key = format!("gamesavedata{slot}");
+            return store
+                .slots
+                .get(&key)
+                .and_then(|data| decode_game_save_slot(data).ok())
+                .map(|s| s.caption)
+                .unwrap_or_default();
+        }
+    }
     let save_path = save_file_path(game_dir);
     let Ok(entries) = read_all_save_entries(&save_path) else {
         return String::new();
@@ -286,9 +428,6 @@ pub fn save_game(
     caption: &str,
     globals: &HashMap<String, Value>,
 ) -> io::Result<()> {
-    let save_path = save_file_path(game_dir);
-    let mut all_entries = read_all_save_entries(&save_path).unwrap_or_default();
-
     let slot_entry = SaveSlot {
         caption: caption.to_string(),
         page: page.to_string(),
@@ -297,44 +436,88 @@ pub fn save_game(
     };
     let encoded = encode_game_save_slot(&slot_entry);
 
-    let target_name = format!("GAMESAVEDATA{slot}");
-    let mut replaced = false;
-    for (name, content) in &mut all_entries {
-        if name.eq_ignore_ascii_case(&target_name) {
-            *content = encoded.clone();
-            replaced = true;
-            break;
+    {
+        let mut guard = virtual_store_cell().lock().unwrap();
+        if let Some(store) = guard.as_mut() {
+            let key = format!("gamesavedata{slot}");
+            store.slots.insert(key.clone(), encoded.clone());
+            if store.status.is_none() {
+                let status_bytes = encode_status_variables(globals);
+                store.status = Some(status_bytes.clone());
+                if let Some(cb) = &store.on_write {
+                    cb(STATUS_GLOBAL_PATH, &status_bytes);
+                }
+            }
+            if let Some(cb) = &store.on_write {
+                cb(&format!("slots/{key}"), &encoded);
+            }
+            log::info!("Guardada partida en slot virtual {slot}");
+            return Ok(());
         }
     }
-    if !replaced {
-        all_entries.push((target_name, encoded));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let save_path = save_file_path(game_dir);
+        let mut all_entries = read_all_save_entries(&save_path).unwrap_or_default();
+
+        let target_name = format!("GAMESAVEDATA{slot}");
+        let mut replaced = false;
+        for (name, content) in &mut all_entries {
+            if name.eq_ignore_ascii_case(&target_name) {
+                *content = encoded.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            all_entries.push((target_name, encoded));
+        }
+
+        // Asegurarse de que STATUSSAVEDATA también se mantenga o cree
+        let has_status = all_entries.iter().any(|(n, _)| n == "STATUSSAVEDATA");
+        if !has_status {
+            let status_bytes = encode_status_variables(globals);
+            all_entries.insert(0, ("STATUSSAVEDATA".to_string(), status_bytes));
+        }
+
+        let refs: Vec<(&str, &[u8])> = all_entries
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.as_slice()))
+            .collect();
+
+        let vf_bytes = write_vf_archive(&refs)?;
+
+        // Escritura atómica vía archivo temporal
+        let tmp_path = game_dir.join("save.dat.$$$");
+        fs::write(&tmp_path, &vf_bytes)?;
+        fs::rename(&tmp_path, &save_path)?;
+
+        log::info!("Guardada partida en slot {slot} en {}", save_path.display());
+        Ok(())
     }
-
-    // Asegurarse de que STATUSSAVEDATA también se mantenga o cree
-    let has_status = all_entries.iter().any(|(n, _)| n == "STATUSSAVEDATA");
-    if !has_status {
-        let status_bytes = encode_status_variables(globals);
-        all_entries.insert(0, ("STATUSSAVEDATA".to_string(), status_bytes));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = game_dir;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "virtual save store not initialized",
+        ))
     }
-
-    let refs: Vec<(&str, &[u8])> = all_entries
-        .iter()
-        .map(|(n, c)| (n.as_str(), c.as_slice()))
-        .collect();
-
-    let vf_bytes = write_vf_archive(&refs)?;
-
-    // Escritura atómica vía archivo temporal
-    let tmp_path = game_dir.join("save.dat.$$$");
-    fs::write(&tmp_path, &vf_bytes)?;
-    fs::rename(&tmp_path, &save_path)?;
-
-    log::info!("Guardada partida en slot {slot} en {}", save_path.display());
-    Ok(())
 }
 
 /// Lee un blob con nombre propio dentro de `save.dat` (rutas `save:…` de calc.html).
 pub fn read_save_blob(game_dir: &Path, name: &str) -> Option<Vec<u8>> {
+    {
+        let guard = virtual_store_cell().lock().unwrap();
+        if let Some(store) = guard.as_ref() {
+            return store
+                .blobs
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, data)| data.clone());
+        }
+    }
     let save_path = save_file_path(game_dir);
     let Ok(entries) = read_all_save_entries(&save_path) else {
         return None;
@@ -347,32 +530,86 @@ pub fn read_save_blob(game_dir: &Path, name: &str) -> Option<Vec<u8>> {
 
 /// Escribe/sobrescribe un blob con nombre propio en `save.dat` (`save:…`).
 pub fn write_save_blob(game_dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    let save_path = save_file_path(game_dir);
-    let mut all_entries = read_all_save_entries(&save_path).unwrap_or_default();
-    let mut replaced = false;
-    for (entry_name, content) in &mut all_entries {
-        if entry_name.eq_ignore_ascii_case(name) {
-            *content = data.to_vec();
-            replaced = true;
-            break;
+    {
+        let mut guard = virtual_store_cell().lock().unwrap();
+        if let Some(store) = guard.as_mut() {
+            let mut replaced = false;
+            for (entry_name, content) in &mut store.blobs {
+                if entry_name.eq_ignore_ascii_case(name) {
+                    *content = data.to_vec();
+                    replaced = true;
+                    break;
+                }
+            }
+            if !replaced {
+                store.blobs.push((name.to_string(), data.to_vec()));
+            }
+            let refs: Vec<(&str, &[u8])> = store
+                .blobs
+                .iter()
+                .map(|(n, c)| (n.as_str(), c.as_slice()))
+                .collect();
+            let vf_bytes = write_vf_archive(&refs)?;
+            if let Some(cb) = &store.on_write {
+                cb(BLOBS_GLOBAL_PATH, &vf_bytes);
+            }
+            return Ok(());
         }
     }
-    if !replaced {
-        all_entries.push((name.to_string(), data.to_vec()));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let save_path = save_file_path(game_dir);
+        let mut all_entries = read_all_save_entries(&save_path).unwrap_or_default();
+        let mut replaced = false;
+        for (entry_name, content) in &mut all_entries {
+            if entry_name.eq_ignore_ascii_case(name) {
+                *content = data.to_vec();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            all_entries.push((name.to_string(), data.to_vec()));
+        }
+        let refs: Vec<(&str, &[u8])> = all_entries
+            .iter()
+            .map(|(n, c)| (n.as_str(), c.as_slice()))
+            .collect();
+        let vf_bytes = write_vf_archive(&refs)?;
+        let tmp_path = game_dir.join("save.dat.$$$");
+        fs::write(&tmp_path, &vf_bytes)?;
+        fs::rename(&tmp_path, &save_path)?;
+        Ok(())
     }
-    let refs: Vec<(&str, &[u8])> = all_entries
-        .iter()
-        .map(|(n, c)| (n.as_str(), c.as_slice()))
-        .collect();
-    let vf_bytes = write_vf_archive(&refs)?;
-    let tmp_path = game_dir.join("save.dat.$$$");
-    fs::write(&tmp_path, &vf_bytes)?;
-    fs::rename(&tmp_path, &save_path)?;
-    Ok(())
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (game_dir, name, data);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "virtual save store not initialized",
+        ))
+    }
 }
 
 /// Carga una partida desde el archivo `save.dat`.
 pub fn load_game(game_dir: &Path, slot: i64) -> io::Result<SaveSlot> {
+    {
+        let guard = virtual_store_cell().lock().unwrap();
+        if let Some(store) = guard.as_ref() {
+            let key = format!("gamesavedata{slot}");
+            return store
+                .slots
+                .get(&key)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("Slot {slot} no encontrado en memoria virtual"),
+                    )
+                })
+                .and_then(|data| decode_game_save_slot(data));
+        }
+    }
     let save_path = save_file_path(game_dir);
     let all_entries = read_all_save_entries(&save_path)?;
     let target_name = format!("GAMESAVEDATA{slot}");
@@ -392,6 +629,7 @@ pub fn load_game(game_dir: &Path, slot: i64) -> io::Result<SaveSlot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    static SAVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_save_slot_roundtrip() {
@@ -423,6 +661,8 @@ mod tests {
 
     #[test]
     fn test_save_dat_file_lifecycle() {
+        let _guard = SAVE_TEST_LOCK.lock().unwrap();
+        clear_virtual_save_store();
         let temp_dir = std::env::temp_dir().join("livenyan_save_test");
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).expect("create temp dir ok");
@@ -457,6 +697,8 @@ mod tests {
 
     #[test]
     fn save_blob_roundtrip_in_save_dat() {
+        let _guard = SAVE_TEST_LOCK.lock().unwrap();
+        clear_virtual_save_store();
         let temp_dir = std::env::temp_dir().join("livenyan_save_blob_test");
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).expect("create temp dir ok");
@@ -475,5 +717,46 @@ mod tests {
             "GameSave must not drop named save: blobs"
         );
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn virtual_save_store_partitions_slots_and_globals_and_restores() {
+        let _guard = SAVE_TEST_LOCK.lock().unwrap();
+        use std::sync::{Arc, Mutex};
+        let written: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = written.clone();
+        install_virtual_save_store(
+            Vec::new(),
+            Some(Box::new(move |path, bytes| {
+                let mut guard = sink.lock().unwrap();
+                guard.retain(|(p, _)| p != path);
+                guard.push((path.to_string(), bytes.to_vec()));
+            })),
+        );
+        let dummy = PathBuf::from(".");
+        write_save_blob(&dummy, "__savescr0.gal", b"thumb-0").unwrap();
+        let mut globals = HashMap::new();
+        globals.insert("FlagA".into(), Value::Int(7));
+        save_game(&dummy, 0, "main.lsb", 12, "Slot Zero", &globals).unwrap();
+        assert_eq!(read_save_caption(&dummy, 0), "Slot Zero");
+
+        let persisted = written.lock().unwrap().clone();
+        assert!(persisted.iter().any(|(p, _)| p == "slots/gamesavedata0"));
+        assert!(persisted.iter().any(|(p, _)| p == "global/statussavedata"));
+        assert!(persisted.iter().any(|(p, _)| p == "global/blobs.vf"));
+
+        // Re-install from persisted snapshot (simulating fresh browser session)
+        install_virtual_save_store(persisted, None);
+        assert_eq!(read_save_caption(&dummy, 0), "Slot Zero");
+        let loaded = load_game(&dummy, 0).unwrap();
+        assert_eq!(loaded.page, "main.lsb");
+        assert_eq!(loaded.label, 12);
+        assert_eq!(loaded.globals.get("FlagA"), Some(&Value::Int(7)));
+        assert_eq!(
+            read_save_blob(&dummy, "__savescr0.gal").as_deref(),
+            Some(b"thumb-0".as_slice())
+        );
+
+        clear_virtual_save_store();
     }
 }
