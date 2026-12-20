@@ -75,12 +75,21 @@ function scheduleTick(now) {
   request = setTimeout(() => tick(performance.now()), delay);
 }
 
+function flushVideoCommands() {
+  if (stopped || !engine || typeof engine.takeVideoCommands !== "function") return;
+  const commands = engine.takeVideoCommands();
+  if (commands && commands.length > 0) {
+    post({type: "video-commands", commands});
+  }
+}
+
 function tick(now) {
   if (stopped || paused || !engine) return;
   if (!nextTick || now - nextTick > FRAME_MS * 4) nextTick = now + FRAME_MS;
   else nextTick += FRAME_MS;
   try {
     const exited = engine.step(now);
+    flushVideoCommands();
     const engineFrames = typeof engine.frames === "function" ? engine.frames() : 0;
     frames = engineFrames > frames ? engineFrames : frames + 1;
     post({type: "status", ...store.status(), frames});
@@ -88,6 +97,7 @@ function tick(now) {
       stopped = true;
       clearTimeout(request);
       closeSyncReaders();
+      post({type: "video-commands", commands: [{type: "stopAll"}]});
       post({type: "exit"});
       return;
     }
@@ -146,6 +156,7 @@ async function start(message) {
     message.textReplace ? new Uint8Array(message.textReplace) : null,
     message.textEncoding ?? "auto",
     message.sampleRate || 48000,
+    Array.isArray(message.derivedVideos) ? message.derivedVideos : [],
   );
   const width = engine.width();
   const height = engine.height();
@@ -166,11 +177,13 @@ async function start(message) {
   }
 
   const exited = engine.step(performance.now());
+  flushVideoCommands();
   frames = Math.max(frames + 1, engine.frames());
   post({type: "started", ...store.status(), frames});
   if (exited || engine.exited()) {
     stopped = true;
     closeSyncReaders();
+    post({type: "video-commands", commands: [{type: "stopAll"}]});
     post({type: "exit"});
     return;
   }
@@ -192,6 +205,24 @@ globalThis.onmessage = async (event) => {
           const kind = message.values?.[0];
           if (kind === 2 || kind === 4 || kind === 6) hasUserInput = true;
           engine.input(...message.values);
+          flushVideoCommands();
+        }
+        break;
+      case "video-frame":
+        if (message.bitmap) {
+          try {
+            if (!stopped && engine && typeof engine.uploadVideoFrame === "function") {
+              engine.uploadVideoFrame(message.id, message.bitmap);
+            }
+          } finally {
+            message.bitmap.close?.();
+          }
+        }
+        break;
+      case "video-ended":
+        if (!stopped && engine && typeof engine.notifyVideoEnded === "function") {
+          engine.notifyVideoEnded(message.id);
+          flushVideoCommands();
         }
         break;
       case "pause":

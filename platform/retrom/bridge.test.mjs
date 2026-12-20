@@ -47,6 +47,19 @@ test("bridge rejects invalid overlayRoots and textCodepagePath outside active ov
         }),
       /LIVENYAN_TEXT_CODEPAGE_INVALID/,
     );
+    await assert.rejects(
+      () =>
+        create({
+          canvas,
+          files: [{path: ".retrom/media/livemaker/manifest.json", sizeBytes: 16}],
+          readFile: async () => new TextEncoder().encode('{"kind":"WRONG"}'),
+          fontURL: "font.ttf",
+          workerURL: "worker.mjs",
+          derivedMediaManifestPath: ".retrom/media/livemaker/manifest.json",
+          onFailure: () => {},
+        }),
+      /LIVENYAN_DERIVED_MEDIA_MANIFEST_INVALID/,
+    );
   } finally {
     globalThis.crossOriginIsolated = prevIso;
     globalThis.Worker = prevWorker;

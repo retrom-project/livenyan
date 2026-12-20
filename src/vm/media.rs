@@ -60,7 +60,7 @@ fn estimate_message_pen(text: &str, draw_h: f64, line_step: f64, max_w: f64) -> 
 }
 
 impl Vm {
-    fn finish_visual_playback(&mut self, name: &str) {
+    pub(super) fn finish_visual_playback(&mut self, name: &str) {
         let auto_scrap = self.scene.get(name).is_some_and(|object| {
             object.get(Prop::AUTOSCRAP).is_some_and(Value::truthy)
                 && !object.get(Prop::REPEAT).is_some_and(Value::truthy)
@@ -299,6 +299,46 @@ impl Vm {
             .cloned()
             .ok_or_else(|| format!("movie object {name:?} does not exist"))?;
         let source = obj.str(Prop::SOURCE);
+        self.clear_clock(name);
+        if let Some(entry) = self.resolve_derived_video(&source) {
+            let repeat = obj.get(Prop::REPEAT).is_some_and(Value::truthy);
+            let paused = obj.get(Prop::PAUSED).is_some_and(Value::truthy);
+            let volume = obj
+                .get(Prop::VOLUME)
+                .map(|v| super::volume_gain(v.as_f64()))
+                .unwrap_or(1.0);
+            let id = self.alloc_external_video_id();
+            self.clocks.insert(
+                name.to_string(),
+                Clock::ExternalVideo(super::ExternalVideoPlayback {
+                    id,
+                    width: entry.width,
+                    height: entry.height,
+                    playing: true,
+                    paused,
+                    volume,
+                    repeat,
+                }),
+            );
+            if let Some(obj) = self.scene.get_mut(name) {
+                obj.props
+                    .insert(Prop::ORIGWIDTH, Value::Int(entry.width as i64));
+                obj.props
+                    .insert(Prop::ORIGHEIGHT, Value::Int(entry.height as i64));
+                obj.props.insert(Prop::WIDTH, Value::Int(entry.width as i64));
+                obj.props
+                    .insert(Prop::HEIGHT, Value::Int(entry.height as i64));
+                obj.props.insert(Prop::PLAYING, Value::Bool(true));
+            }
+            self.video_commands.push(crate::video::VideoCommand::Play {
+                id,
+                output: entry.output,
+                repeat,
+                volume,
+                paused,
+            });
+            return Ok(());
+        }
         let file = self
             .assets
             .data()
@@ -354,6 +394,15 @@ impl Vm {
         if let Some(playback) = self.video_mut(name) {
             playback.decoder = None;
         }
+        if let Some(ext) = self.external_video_mut(name) {
+            let id = ext.id;
+            let was_playing = ext.playing;
+            ext.playing = false;
+            if was_playing {
+                self.video_commands
+                    .push(crate::video::VideoCommand::Stop { id });
+            }
+        }
         if let Some(obj) = self.scene.get_mut(name) {
             obj.props.insert(Prop::PLAYING, Value::Bool(false));
         }
@@ -372,9 +421,12 @@ impl Vm {
                 .cinema(name)
                 .is_some_and(|movie| self.now < movie.started_at + movie.duration_ms)
             || (!repeat
-                && self
+                && (self
                     .video_of(name)
-                    .is_some_and(|video| video.decoder.is_some()))
+                    .is_some_and(|video| video.decoder.is_some())
+                    || self
+                        .external_video_of(name)
+                        .is_some_and(|video| video.playing)))
     }
 
     /// Avanza la reproducción de texto de todos los objetos de mensaje.
@@ -859,10 +911,38 @@ impl Vm {
     pub(crate) fn update_videos(&mut self) {
         let names = self.video_names();
         for name in names {
-            let paused = self
-                .scene
-                .get(&name)
-                .is_some_and(|o| o.get(Prop::PAUSED).is_some_and(Value::truthy));
+            let (paused, volume, repeat) = self.scene.get(&name).map_or(
+                (false, 1.0, false),
+                |o| {
+                    (
+                        o.get(Prop::PAUSED).is_some_and(Value::truthy),
+                        o.get(Prop::VOLUME)
+                            .map(|v| super::volume_gain(v.as_f64()))
+                            .unwrap_or(1.0),
+                        o.get(Prop::REPEAT).is_some_and(Value::truthy),
+                    )
+                },
+            );
+            if let Some(Clock::ExternalVideo(ext)) = self.clocks.get_mut(&name) {
+                let id = ext.id;
+                let playing = ext.playing;
+                if playing && ext.paused != paused {
+                    ext.paused = paused;
+                    self.video_commands
+                        .push(crate::video::VideoCommand::SetPaused { id, paused });
+                }
+                if playing && (ext.volume - volume).abs() > 1e-4 {
+                    ext.volume = volume;
+                    self.video_commands
+                        .push(crate::video::VideoCommand::SetVolume { id, volume });
+                }
+                if playing && ext.repeat != repeat {
+                    ext.repeat = repeat;
+                    self.video_commands
+                        .push(crate::video::VideoCommand::SetRepeat { id, repeat });
+                }
+                continue;
+            }
             let now = self.now;
             let Some(Clock::Video(playback)) = self.clocks.get_mut(&name) else {
                 continue;

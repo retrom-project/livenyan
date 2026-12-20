@@ -118,6 +118,27 @@ pub trait RenderBackend {
     /// Sets or clears the active scissor clip rectangle in logical coordinates.
     fn set_clip(&mut self, _rect: Option<Rect>) {}
 
+    /// Blits a host-uploaded external video texture (browser `<video>` frame) at scene layer order.
+    #[allow(clippy::too_many_arguments)]
+    fn blit_external_video(
+        &mut self,
+        _id: u32,
+        _dst: Rect,
+        _alpha: u8,
+        _color_mod: [u8; 3],
+        _blend: Blend,
+        _flip_h: bool,
+        _flip_v: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Destroys a single host-uploaded external video texture if present.
+    fn destroy_external_video(&mut self, _id: u32) {}
+
+    /// Destroys all host-uploaded external video textures.
+    fn destroy_all_external_videos(&mut self) {}
+
     /// Captures the current rendered logical frame as top-down RGBA8 (`w * h * 4` bytes).
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>>;
 }

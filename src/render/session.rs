@@ -120,6 +120,32 @@ impl<B: RenderBackend> WebSession<B> {
         &mut self.backend
     }
 
+    pub fn set_derived_videos(&mut self, catalog: crate::video::DerivedVideoCatalog) {
+        self.vm.set_derived_videos(catalog);
+    }
+
+    pub fn take_video_commands(&mut self) -> Vec<crate::video::VideoCommand> {
+        let commands = self.vm.take_video_commands();
+        for cmd in &commands {
+            match cmd {
+                crate::video::VideoCommand::Stop { id } => {
+                    if !self.vm.has_external_video_id(*id) {
+                        self.backend.destroy_external_video(*id);
+                    }
+                }
+                crate::video::VideoCommand::StopAll => {
+                    self.backend.destroy_all_external_videos();
+                }
+                _ => {}
+            }
+        }
+        commands
+    }
+
+    pub fn notify_video_ended(&mut self, id: u32) {
+        self.vm.notify_video_ended(id);
+    }
+
     pub fn set_paused(&mut self, paused: bool, now_ms: f64) {
         if self.paused == paused {
             return;
@@ -500,6 +526,7 @@ impl<B: RenderBackend> WebSession<B> {
     pub fn dispose(&mut self) {
         self.flush_status();
         self.exited = true;
+        self.backend.destroy_all_external_videos();
         self.gfx.destroy_all(&mut self.backend);
     }
 }
@@ -524,6 +551,9 @@ mod tests {
         clears: usize,
         destroyed: usize,
         sizes: std::collections::HashMap<u32, (u32, u32)>,
+        draw_log: Vec<String>,
+        destroyed_external_videos: Vec<u32>,
+        destroyed_all_external_videos: usize,
     }
 
     impl MockBackend {
@@ -534,6 +564,9 @@ mod tests {
                 clears: 0,
                 destroyed: 0,
                 sizes: Default::default(),
+                draw_log: Vec::new(),
+                destroyed_external_videos: Vec::new(),
+                destroyed_all_external_videos: 0,
             }
         }
     }
@@ -575,9 +608,15 @@ mod tests {
 
         fn clear(&mut self, _color: Color) {
             self.clears += 1;
+            self.draw_log.clear();
         }
 
-        fn fill_rect(&mut self, _rect: Rect, _color: Color, _blend: super::super::Blend) {}
+        fn fill_rect(&mut self, rect: Rect, _color: Color, _blend: super::super::Blend) {
+            self.draw_log.push(format!(
+                "fill:{:.0},{:.0},{:.0},{:.0}",
+                rect.x, rect.y, rect.w, rect.h
+            ));
+        }
 
         fn blit(
             &mut self,
@@ -589,6 +628,32 @@ mod tests {
             _blend: super::super::Blend,
         ) {
             self.blits += 1;
+            self.draw_log.push("blit".into());
+        }
+
+        fn blit_external_video(
+            &mut self,
+            id: u32,
+            dst: Rect,
+            alpha: u8,
+            _color_mod: [u8; 3],
+            _blend: super::super::Blend,
+            _flip_h: bool,
+            _flip_v: bool,
+        ) -> bool {
+            self.draw_log.push(format!(
+                "video:{id}:{:.0},{:.0},{:.0},{:.0}:a{alpha}",
+                dst.x, dst.y, dst.w, dst.h
+            ));
+            true
+        }
+
+        fn destroy_external_video(&mut self, id: u32) {
+            self.destroyed_external_videos.push(id);
+        }
+
+        fn destroy_all_external_videos(&mut self) {
+            self.destroyed_all_external_videos += 1;
         }
 
         fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -625,5 +690,199 @@ mod tests {
         assert!(session.backend().blits >= 1);
         session.dispose();
         assert!(session.backend().destroyed >= 1);
+    }
+
+    #[test]
+    fn external_video_composites_in_scene_z_order_and_handles_full_lifecycle() {
+        use crate::lsb::expr::Value;
+        use crate::lsb::names::Prop;
+        use crate::scene::Kind;
+        use crate::video::{DerivedVideoCatalog, DerivedVideoEntry, VideoCommand};
+        use std::collections::HashMap;
+
+        let exe_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> =
+            vec![("game.exe".into(), Arc::new(exe_bytes))];
+        let data = GameData::open_host(files).unwrap();
+        let mut session =
+            WebSession::new(data, "game", MockBackend::new(), None, 48_000).unwrap();
+
+        let catalog = DerivedVideoCatalog::from_entries(vec![DerivedVideoEntry {
+            key: "movie/title.wmv".into(),
+            output: ".retrom/media/livemaker/clip-0001-deadbeef1234.mp4".into(),
+            width: 800,
+            height: 600,
+            duration_ms: 5000,
+            has_audio: true,
+        }])
+        .unwrap();
+        session.set_derived_videos(catalog);
+
+        // Create a Movie object and start it via restart_video (same path as PLAYMOVIE/Movie).
+        let mut movie_props = HashMap::new();
+        movie_props.insert(Prop::NAME, Value::Str("title_bg".into()));
+        movie_props.insert(Prop::SOURCE, Value::Str("MOVIE\\title.wmv".into()));
+        movie_props.insert(Prop::VISIBLE, Value::Bool(true));
+        movie_props.insert(Prop::REPEAT, Value::Bool(false));
+        movie_props.insert(Prop::AUTOSCRAP, Value::Bool(true));
+        movie_props.insert(Prop::PRIORITY, Value::Int(10));
+        movie_props.insert(Prop::VOLUME, Value::Int(500));
+        session
+            .vm
+            .scene
+            .create("title_bg", Kind::Movie, movie_props);
+        session.vm.restart_video("title_bg").unwrap();
+
+        let cmds = session.take_video_commands();
+        assert_eq!(cmds.len(), 1);
+        let video_id = match &cmds[0] {
+            VideoCommand::Play {
+                id,
+                output,
+                repeat,
+                volume,
+                paused,
+            } => {
+                assert_eq!(output, ".retrom/media/livemaker/clip-0001-deadbeef1234.mp4");
+                assert!(!repeat);
+                assert!((*volume - 0.5).abs() < 1e-4);
+                assert!(!paused);
+                *id
+            }
+            other => panic!("expected Play command, got {other:?}"),
+        };
+
+        // Native dimensions populated from derived catalog.
+        let movie = session.vm.scene.get("title_bg").unwrap();
+        assert_eq!(movie.int(Prop::ORIGWIDTH, 0), 800);
+        assert_eq!(movie.int(Prop::ORIGHEIGHT, 0), 600);
+        assert_eq!(movie.int(Prop::WIDTH, 0), 800);
+        assert_eq!(movie.int(Prop::HEIGHT, 0), 600);
+        assert!(movie.get(Prop::PLAYING).unwrap().truthy());
+
+        // Add a higher-priority UI overlay Box on top of the video.
+        let mut box_props = HashMap::new();
+        box_props.insert(Prop::NAME, Value::Str("ui_btn".into()));
+        box_props.insert(Prop::VISIBLE, Value::Bool(true));
+        box_props.insert(Prop::PRIORITY, Value::Int(20));
+        box_props.insert(Prop::LEFT, Value::Int(100));
+        box_props.insert(Prop::TOP, Value::Int(200));
+        box_props.insert(Prop::WIDTH, Value::Int(120));
+        box_props.insert(Prop::HEIGHT, Value::Int(40));
+        box_props.insert(Prop::COLOR, Value::Int(0x00FF00));
+        session.vm.scene.create("ui_btn", Kind::Box, box_props);
+
+        // Render frame: video MUST be composited BEFORE the higher-priority UI box!
+        session.render_frame();
+        let video_idx = session
+            .backend()
+            .draw_log
+            .iter()
+            .position(|entry| entry == &format!("video:{video_id}:0,0,800,600:a255"))
+            .expect("expected external video blit in scene draw log");
+        let ui_idx = session
+            .backend()
+            .draw_log
+            .iter()
+            .position(|entry| entry == "fill:100,200,120,40")
+            .expect("expected UI box fill in scene draw log");
+        assert!(
+            video_idx < ui_idx,
+            "video must render behind higher-priority UI overlay: {:?}",
+            session.backend().draw_log
+        );
+
+        // SetProp PAUSED / VOLUME / REPEAT sync emits commands on update_videos().
+        session.vm.apply_set_prop("title_bg", Prop::PAUSED, Value::Bool(true));
+        session.vm.apply_set_prop("title_bg", Prop::VOLUME, Value::Int(800));
+        session.vm.update_videos();
+        let sync_cmds = session.take_video_commands();
+        assert_eq!(
+            sync_cmds,
+            vec![
+                VideoCommand::SetPaused {
+                    id: video_id,
+                    paused: true
+                },
+                VideoCommand::SetVolume {
+                    id: video_id,
+                    volume: 0.8
+                },
+            ]
+        );
+
+        // notify_video_ended triggers AUTOSCRAP (since !REPEAT and no ONPLAYEND) and destroys texture.
+        session.notify_video_ended(video_id);
+        assert!(session.vm.scene.get("title_bg").is_none());
+        let end_cmds = session.take_video_commands();
+        assert_eq!(end_cmds, vec![VideoCommand::Stop { id: video_id }]);
+        assert_eq!(session.backend().destroyed_external_videos, vec![video_id]);
+    }
+
+    #[test]
+    fn external_video_stop_and_snapshot_restore_emit_clean_commands() {
+        use crate::lsb::expr::Value;
+        use crate::lsb::names::Prop;
+        use crate::scene::Kind;
+        use crate::video::{DerivedVideoCatalog, DerivedVideoEntry, VideoCommand};
+        use std::collections::HashMap;
+
+        let exe_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let exe_bytes = std::fs::read(&exe_path).unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> =
+            vec![("game.exe".into(), Arc::new(exe_bytes))];
+        let data = GameData::open_host(files).unwrap();
+        let mut session =
+            WebSession::new(data, "game", MockBackend::new(), None, 48_000).unwrap();
+
+        let catalog = DerivedVideoCatalog::from_entries(vec![DerivedVideoEntry {
+            key: "movie/loop.wmv".into(),
+            output: ".retrom/media/livemaker/clip-0001-111122223333.mp4".into(),
+            width: 960,
+            height: 720,
+            duration_ms: 8000,
+            has_audio: false,
+        }])
+        .unwrap();
+        session.set_derived_videos(catalog);
+
+        let mut props = HashMap::new();
+        props.insert(Prop::NAME, Value::Str("loop_bg".into()));
+        props.insert(Prop::SOURCE, Value::Str("movie/loop.wmv".into()));
+        props.insert(Prop::VISIBLE, Value::Bool(true));
+        props.insert(Prop::REPEAT, Value::Bool(true));
+        session.vm.scene.create("loop_bg", Kind::Movie, props);
+        session.vm.restart_video("loop_bg").unwrap();
+        let first_id = match session.take_video_commands().as_slice() {
+            [VideoCommand::Play { id, repeat: true, .. }] => *id,
+            other => panic!("expected repeating Play, got {other:?}"),
+        };
+        assert!(session.vm.has_visible_video());
+
+        // Snapshot while repeating movie is playing, then stop it, then restore snapshot.
+        let snap = session.vm.encode_snapshot();
+        session.vm.stop_video("loop_bg");
+        assert!(!session.vm.has_visible_video());
+        assert_eq!(
+            session.take_video_commands(),
+            vec![VideoCommand::Stop { id: first_id }]
+        );
+
+        session.vm.restore_snapshot(&snap).unwrap();
+        let restored_cmds = session.take_video_commands();
+        assert_eq!(restored_cmds.len(), 2);
+        assert_eq!(restored_cmds[0], VideoCommand::StopAll);
+        assert!(matches!(
+            &restored_cmds[1],
+            VideoCommand::Play {
+                output,
+                repeat: true,
+                ..
+            } if output == ".retrom/media/livemaker/clip-0001-111122223333.mp4"
+        ));
+        assert!(session.backend().destroyed_all_external_videos >= 1);
     }
 }

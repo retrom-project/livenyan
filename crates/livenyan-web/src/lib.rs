@@ -9,10 +9,11 @@ mod wasm_api {
     use livenyan::archive::{ByteSource, GameData};
     use livenyan::render::{InputEvent, WebSession};
     use livenyan::text::TextRenderer;
+    use livenyan::video::{DerivedVideoCatalog, DerivedVideoEntry, VideoCommand};
     use std::io;
     use std::sync::{Arc, Once};
     use wasm_bindgen::prelude::*;
-    use web_sys::OffscreenCanvas;
+    use web_sys::{ImageBitmap, OffscreenCanvas};
 
     #[wasm_bindgen]
     extern "C" {
@@ -173,6 +174,100 @@ mod wasm_api {
         Ok(out)
     }
 
+    fn parse_derived_videos(raw: JsValue) -> Result<DerivedVideoCatalog, JsValue> {
+        if raw.is_null() || raw.is_undefined() {
+            return Ok(DerivedVideoCatalog::default());
+        }
+        let arr = js_sys::Array::from(&raw);
+        let mut entries = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            let tuple = js_sys::Array::from(&arr.get(i));
+            let key = tuple
+                .get(0)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?;
+            let output = tuple
+                .get(1)
+                .as_string()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?;
+            let width = tuple
+                .get(2)
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?
+                as u32;
+            let height = tuple
+                .get(3)
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 1.0 && *v <= f64::from(u32::MAX))
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?
+                as u32;
+            let duration_ms = tuple
+                .get(4)
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?
+                as u64;
+            let has_audio = tuple
+                .get(5)
+                .as_bool()
+                .ok_or_else(|| JsValue::from_str("LIVENYAN_DERIVED_MEDIA_ENTRY_INVALID"))?;
+            entries.push(DerivedVideoEntry {
+                key,
+                output,
+                width,
+                height,
+                duration_ms,
+                has_audio,
+            });
+        }
+        DerivedVideoCatalog::from_entries(entries)
+            .map_err(|e| JsValue::from_str(&format!("LIVENYAN_DERIVED_MEDIA_CATALOG_INVALID: {e}")))
+    }
+
+    fn encode_video_command(cmd: VideoCommand) -> JsValue {
+        let obj = js_sys::Object::new();
+        match cmd {
+            VideoCommand::Play {
+                id,
+                output,
+                repeat,
+                volume,
+                paused,
+            } => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"play".into());
+                let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from(id));
+                let _ = js_sys::Reflect::set(&obj, &"output".into(), &JsValue::from(output));
+                let _ = js_sys::Reflect::set(&obj, &"repeat".into(), &JsValue::from(repeat));
+                let _ = js_sys::Reflect::set(&obj, &"volume".into(), &JsValue::from(volume));
+                let _ = js_sys::Reflect::set(&obj, &"paused".into(), &JsValue::from(paused));
+            }
+            VideoCommand::Stop { id } => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"stop".into());
+                let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from(id));
+            }
+            VideoCommand::StopAll => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"stopAll".into());
+            }
+            VideoCommand::SetPaused { id, paused } => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"pause".into());
+                let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from(id));
+                let _ = js_sys::Reflect::set(&obj, &"paused".into(), &JsValue::from(paused));
+            }
+            VideoCommand::SetVolume { id, volume } => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"volume".into());
+                let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from(id));
+                let _ = js_sys::Reflect::set(&obj, &"volume".into(), &JsValue::from(volume));
+            }
+            VideoCommand::SetRepeat { id, repeat } => {
+                let _ = js_sys::Reflect::set(&obj, &"type".into(), &"repeat".into());
+                let _ = js_sys::Reflect::set(&obj, &"id".into(), &JsValue::from(id));
+                let _ = js_sys::Reflect::set(&obj, &"repeat".into(), &JsValue::from(repeat));
+            }
+        }
+        obj.into()
+    }
+
     fn update_clock_from_js(now_ms: f64) {
         let date = js_sys::Date::new_0();
         let unix_secs = (date.get_time().max(0.0) / 1000.0) as u64;
@@ -200,6 +295,7 @@ mod wasm_api {
             text_replace_bytes: Option<Vec<u8>>,
             text_encoding: &str,
             sample_rate: u32,
+            derived_videos: JsValue,
         ) -> Result<WebEngine, JsValue> {
             init_runtime_hooks();
             update_clock_from_js(0.0);
@@ -255,6 +351,7 @@ mod wasm_api {
 
             let host_files = parse_file_list(files)?;
             let parsed_overlay_roots = parse_overlay_roots(overlay_roots)?;
+            let parsed_derived_videos = parse_derived_videos(derived_videos)?;
             let data = GameData::open_host_with_overlays(host_files, &parsed_overlay_roots)
                 .map_err(|e| JsValue::from_str(&format!("LIVENYAN_OPEN_FAILED: {e}")))?;
 
@@ -270,6 +367,8 @@ mod wasm_api {
                 sample_rate,
             )
             .map_err(|e| JsValue::from_str(&format!("LIVENYAN_INIT_FAILED: {e}")))?;
+
+            session.set_derived_videos(parsed_derived_videos);
 
             let (lw, lh) = session.logical_size();
             canvas.set_width(lw);
@@ -341,6 +440,32 @@ mod wasm_api {
         #[wasm_bindgen(js_name = renderAudio)]
         pub fn render_audio(&mut self, out: &mut [f32]) {
             self.session.render_audio(out);
+        }
+
+        #[wasm_bindgen(js_name = takeVideoCommands)]
+        pub fn take_video_commands(&mut self) -> js_sys::Array {
+            let out = js_sys::Array::new();
+            for cmd in self.session.take_video_commands() {
+                out.push(&encode_video_command(cmd));
+            }
+            out
+        }
+
+        #[wasm_bindgen(js_name = uploadVideoFrame)]
+        pub fn upload_video_frame(
+            &mut self,
+            id: u32,
+            bitmap: &ImageBitmap,
+        ) -> Result<(), JsValue> {
+            self.session
+                .backend_mut()
+                .upload_external_video_bitmap(id, bitmap)
+                .map_err(|e| JsValue::from_str(&e))
+        }
+
+        #[wasm_bindgen(js_name = notifyVideoEnded)]
+        pub fn notify_video_ended(&mut self, id: u32) {
+            self.session.notify_video_ended(id);
         }
 
         #[wasm_bindgen(js_name = flushStatus)]

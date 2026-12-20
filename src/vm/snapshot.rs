@@ -916,6 +916,7 @@ impl Vm {
         self.queue.clear();
         self.timers.clear();
         self.clocks.clear();
+        self.video_commands.push(crate::video::VideoCommand::StopAll);
         self.flip_plan = None;
         self.wipe_fade = None;
         self.wipe_flash = None;
@@ -923,9 +924,10 @@ impl Vm {
         self.slider_drag = None;
         self.hovered_object = None;
 
-        // Re-request visual assets & restart repeating BGM channels from restored scene.
+        // Re-request visual assets & restart repeating BGM / playing Movie channels from restored scene.
         let data = self.assets.data().clone();
         let mut restart_sounds = Vec::new();
+        let mut restart_movies = Vec::new();
         for o in self.scene.live() {
             let src = o.str(Prop::SOURCE);
             if !src.is_empty()
@@ -946,8 +948,17 @@ impl Vm {
                     repeat: true,
                 });
             }
+            if o.kind == Kind::Movie
+                && o.get(Prop::PLAYING).is_some_and(Value::truthy)
+                && self.resolve_derived_video(&src).is_some()
+            {
+                restart_movies.push(o.name.clone());
+            }
         }
         self.events.extend(restart_sounds);
+        for name in restart_movies {
+            let _ = self.restart_video(&name);
+        }
         Ok(())
     }
 }

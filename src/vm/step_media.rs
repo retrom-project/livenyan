@@ -90,6 +90,42 @@ impl Vm {
         if let Some(object) = self.scene.get_mut(&name) {
             object.anim = None;
         }
+        if let Some(entry) = self.resolve_derived_video(&src) {
+            let repeat = props.get(&Prop::REPEAT).is_some_and(Value::truthy);
+            let paused = props.get(&Prop::PAUSED).is_some_and(Value::truthy);
+            let volume = props
+                .get(&Prop::VOLUME)
+                .map(|v| volume_gain(v.as_f64()))
+                .unwrap_or(1.0);
+            let id = self.alloc_external_video_id();
+            props.insert(Prop::ORIGWIDTH, Value::Int(entry.width as i64));
+            props.insert(Prop::ORIGHEIGHT, Value::Int(entry.height as i64));
+            props.insert(Prop::WIDTH, Value::Int(entry.width as i64));
+            props.insert(Prop::HEIGHT, Value::Int(entry.height as i64));
+            props.insert(Prop::PLAYING, Value::Bool(true));
+            self.scene.create(&name, Kind::Movie, props);
+            self.clocks.insert(
+                name.clone(),
+                Clock::ExternalVideo(super::ExternalVideoPlayback {
+                    id,
+                    width: entry.width,
+                    height: entry.height,
+                    playing: true,
+                    paused,
+                    volume,
+                    repeat,
+                }),
+            );
+            self.video_commands.push(crate::video::VideoCommand::Play {
+                id,
+                output: entry.output,
+                repeat,
+                volume,
+                paused,
+            });
+            self.object_defined(&name);
+            return detail;
+        }
         self.video_generation = self.video_generation.wrapping_add(1);
         let generation = self.video_generation;
         let decoder = self

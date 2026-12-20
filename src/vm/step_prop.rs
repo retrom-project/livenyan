@@ -171,7 +171,7 @@ impl Vm {
                     channel: o.name.clone(),
                 });
             }
-            self.clocks.remove(&o.name);
+            self.clear_clock(&o.name);
             self.timers.remove(&o.name);
             self.prevmenus.remove(&o.name);
             self.forget_deleted_component(&o.name);

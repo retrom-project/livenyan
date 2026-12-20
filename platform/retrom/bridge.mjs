@@ -2,6 +2,7 @@
 // All game bytes arrive through the host's bounded Range reader.
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
+import {createVideoManager, loadDerivedVideoManifest} from "./video.mjs";
 
 export const abi = "livenyan-host-v1";
 
@@ -173,6 +174,7 @@ export async function create(options) {
   const data = new Uint8Array(shared, 16);
   let worker;
   let audio;
+  let video;
   let disposeInput;
   let stopped = false;
   let readyState = false;
@@ -205,6 +207,7 @@ export async function create(options) {
     (closing ??= (async () => {
       stopped = true;
       disposeInput?.();
+      video?.close();
       for (const port of untransferredPorts) {
         try {
           port.close();
@@ -281,9 +284,14 @@ export async function create(options) {
           pending.delete(message.id);
           if (message.error) call?.reject(new Error(message.error));
           else call?.resolve(message.value);
+        } else if (message.type === "video-commands") {
+          if (video && Array.isArray(message.commands)) {
+            for (const cmd of message.commands) video.handleCommand(cmd);
+          }
         } else if (message.type === "failure") {
           failure(new Error(message.error));
         } else if (message.type === "exit") {
+          video?.handleCommand({type: "stopAll"});
           onExit?.();
         }
       };
@@ -291,23 +299,46 @@ export async function create(options) {
     void ready.catch(() => {});
 
     const overlayRoots = normalizeOverlayRoots(options.overlayRoots);
-    const [font, overlayFont, textCodepage, textReplace, directSync] = await Promise.all([
-      fetch(options.fontURL).then((response) => {
-        if (!response.ok) throw new Error("LIVENYAN_FONT_LOAD_FAILED");
-        return response.arrayBuffer();
-      }),
-      readOverlayFont(files, readFile, options.overlayFontPath),
-      readTextCodepage(files, readFile, options.textCodepagePath, overlayRoots),
-      readOverlayTextReplace(files, readFile, overlayRoots),
-      openDirectSyncGroups(options, files, overlayRoots),
-    ]);
+    const [font, overlayFont, textCodepage, textReplace, derivedMedia, directSync] =
+      await Promise.all([
+        fetch(options.fontURL).then((response) => {
+          if (!response.ok) throw new Error("LIVENYAN_FONT_LOAD_FAILED");
+          return response.arrayBuffer();
+        }),
+        readOverlayFont(files, readFile, options.overlayFontPath),
+        readTextCodepage(files, readFile, options.textCodepagePath, overlayRoots),
+        readOverlayTextReplace(files, readFile, overlayRoots),
+        loadDerivedVideoManifest(files, readFile, options.derivedMediaManifestPath),
+        openDirectSyncGroups(options, files, overlayRoots),
+      ]);
+
+    if (derivedMedia?.records.length) {
+      video = createVideoManager({
+        records: derivedMedia.records,
+        readFile,
+        onFrame: (id, bitmap) => {
+          if (stopped) {
+            bitmap.close?.();
+            return;
+          }
+          worker.postMessage({type: "video-frame", id, bitmap}, [bitmap]);
+        },
+        onEnded: (id) => notify("video-ended", {id}),
+        onError: (error) => {
+          console.warn("livenyan video:", error);
+        },
+      });
+    }
 
     untransferredPorts = directSync.syncGroups.map((group) => group.port).filter(Boolean);
     audio = await openAudio(options.audioWorkletURL);
     disposeInput = attachInput(
       canvas,
       (values) => notify("input", {values}),
-      () => audio.resume().catch(failure),
+      () => {
+        audio.resume().catch(failure);
+        video?.unlock();
+      },
       () => size,
     );
 
@@ -337,6 +368,16 @@ export async function create(options) {
         overlayFont,
         textCodepage,
         textReplace,
+        derivedVideos: derivedMedia
+          ? derivedMedia.records.map((r) => [
+              r.key,
+              r.output,
+              r.width,
+              r.height,
+              r.durationMs,
+              r.hasAudio,
+            ])
+          : [],
         syncClientURL: directSync.syncClientURL,
         syncGroups: directSync.syncGroups,
         font,
@@ -361,14 +402,19 @@ export async function create(options) {
       screenshot: () => command("screenshot"),
       pause: async () => {
         disposeInput.release();
+        video?.setHostPaused(true);
         await command("pause");
         await audio.pause();
       },
       resume: async () => {
         await command("resume");
         await audio.resume();
+        video?.setHostPaused(false);
       },
-      volume: (value) => audio.volume(value),
+      volume: (value) => {
+        audio.volume(value);
+        video?.setMasterVolume(value);
+      },
       close,
     };
   } catch (error) {

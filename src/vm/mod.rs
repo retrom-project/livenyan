@@ -189,9 +189,20 @@ struct VideoFrame {
     sequence: u64,
 }
 
+struct ExternalVideoPlayback {
+    id: u32,
+    width: u32,
+    height: u32,
+    playing: bool,
+    paused: bool,
+    volume: f32,
+    repeat: bool,
+}
+
 /// Un reloj de medio por objeto. El placeholder, el LCM y el vídeo no conviven.
 enum Clock {
     Video(VideoPlayback),
+    ExternalVideo(ExternalVideoPlayback),
     Cinema {
         movie: Option<CinemaPlayback>,
         /// Plazo de una pasada. `None` si repite, o si ese plazo ya disparó ONPLAYEND.
@@ -358,6 +369,9 @@ pub struct Vm {
     slider_focus: Option<String>,
     edit_cursors: HashMap<String, usize>,
     video_generation: u64,
+    derived_videos: crate::video::DerivedVideoCatalog,
+    next_external_video_id: u32,
+    video_commands: Vec<crate::video::VideoCommand>,
     pub stats: HashMap<&'static str, u64>,
     pub steps: u64,
     warned: HashSet<String>,
@@ -570,11 +584,82 @@ impl Vm {
         }
     }
 
+    fn external_video_of(&self, name: &str) -> Option<&ExternalVideoPlayback> {
+        match self.clocks.get(name) {
+            Some(Clock::ExternalVideo(video)) => Some(video),
+            _ => None,
+        }
+    }
+
+    fn external_video_mut(&mut self, name: &str) -> Option<&mut ExternalVideoPlayback> {
+        match self.clocks.get_mut(name) {
+            Some(Clock::ExternalVideo(video)) => Some(video),
+            _ => None,
+        }
+    }
+
+    pub fn set_derived_videos(&mut self, catalog: crate::video::DerivedVideoCatalog) {
+        self.derived_videos = catalog;
+    }
+
+    pub fn take_video_commands(&mut self) -> Vec<crate::video::VideoCommand> {
+        std::mem::take(&mut self.video_commands)
+    }
+
+    pub fn external_video_info(&self, name: &str) -> Option<(u32, u32, u32)> {
+        let ext = self.external_video_of(name)?;
+        Some((ext.id, ext.width, ext.height))
+    }
+
+    pub fn has_external_video_id(&self, id: u32) -> bool {
+        self.clocks
+            .values()
+            .any(|clock| matches!(clock, Clock::ExternalVideo(ext) if ext.id == id))
+    }
+
+    pub(crate) fn alloc_external_video_id(&mut self) -> u32 {
+        let id = if self.next_external_video_id == 0 {
+            1
+        } else {
+            self.next_external_video_id
+        };
+        self.next_external_video_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn resolve_derived_video(&self, src: &str) -> Option<crate::video::DerivedVideoEntry> {
+        if src.is_empty() || self.derived_videos.is_empty() {
+            return None;
+        }
+        if let Some(resolved) = self.assets.data().resolve(src, VIDEO_EXTS)
+            && let Some(entry) = self.derived_videos.get(&resolved)
+        {
+            return Some(entry.clone());
+        }
+        self.derived_videos.resolve(src, VIDEO_EXTS).cloned()
+    }
+
+    pub fn notify_video_ended(&mut self, id: u32) {
+        let Some(name) = self.clocks.iter().find_map(|(name, clock)| match clock {
+            Clock::ExternalVideo(ext) if ext.id == id => Some(name.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        if let Some(ext) = self.external_video_mut(&name) {
+            ext.playing = false;
+        }
+        if let Some(obj) = self.scene.get_mut(&name) {
+            obj.props.insert(Prop::PLAYING, Value::Bool(false));
+        }
+        self.finish_visual_playback(&name);
+    }
+
     fn video_names(&self) -> Vec<String> {
         self.clocks
             .iter()
             .filter_map(|(name, clock)| match clock {
-                Clock::Video(_) => Some(name.clone()),
+                Clock::Video(_) | Clock::ExternalVideo(_) => Some(name.clone()),
                 Clock::Cinema { .. } => None,
             })
             .collect()
@@ -644,8 +729,11 @@ impl Vm {
             .collect()
     }
 
-    fn clear_clock(&mut self, name: &str) {
-        self.clocks.remove(name);
+    pub(crate) fn clear_clock(&mut self, name: &str) {
+        if let Some(Clock::ExternalVideo(ext)) = self.clocks.remove(name) {
+            self.video_commands
+                .push(crate::video::VideoCommand::Stop { id: ext.id });
+        }
     }
 
     /// Placeholder sin LCM, o plazo de una pasada sobre un cinema ya puesto.
@@ -804,6 +892,9 @@ impl Vm {
             slider_focus: None,
             edit_cursors: HashMap::new(),
             video_generation: 0,
+            derived_videos: crate::video::DerivedVideoCatalog::default(),
+            next_external_video_id: 1,
+            video_commands: Vec::new(),
             stats: HashMap::new(),
             steps: 0,
             warned: HashSet::new(),
@@ -1430,7 +1521,7 @@ impl Vm {
 
     pub(crate) fn has_visible_video(&self) -> bool {
         self.clocks.iter().any(|(name, clock)| {
-            matches!(clock, Clock::Video(_))
+            matches!(clock, Clock::Video(_) | Clock::ExternalVideo(_))
                 && self.scene.get(name).is_some_and(|object| {
                     object.kind == Kind::Movie
                         && object.get(Prop::PLAYING).is_some_and(Value::truthy)
@@ -2330,7 +2421,7 @@ impl Vm {
 
     fn retire_objects(&mut self, objects: Vec<crate::scene::Obj>) {
         for o in objects {
-            self.clocks.remove(&o.name);
+            self.clear_clock(&o.name);
             self.timers.remove(&o.name);
             self.prevmenus.remove(&o.name);
             self.forget_deleted_component(&o.name);

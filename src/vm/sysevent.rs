@@ -67,11 +67,14 @@ impl Vm {
         if let Some(found) = data.resolve(reference, super::VIDEO_EXTS) {
             return Some(found);
         }
-        if !reference.contains(['\\', '/']) {
-            data.resolve(&format!("movie\\{reference}"), super::VIDEO_EXTS)
-        } else {
-            None
+        if !reference.contains(['\\', '/'])
+            && let Some(found) = data.resolve(&format!("movie\\{reference}"), super::VIDEO_EXTS)
+        {
+            return Some(found);
         }
+        self.derived_videos
+            .resolve(reference, super::VIDEO_EXTS)
+            .map(|entry| entry.key.clone())
     }
 
     /// Objeto Movie ya existente para el argumento de PLAYMOVIE (nombre o fuente).

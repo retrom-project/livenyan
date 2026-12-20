@@ -1237,6 +1237,45 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 );
             }
             Kind::Movie => {
+                if let Some((video_id, video_width, video_height)) =
+                    vm.external_video_info(&o.name)
+                {
+                    let base_w = if ow > 0 {
+                        ow as f64
+                    } else {
+                        f64::from(video_width)
+                    };
+                    let base_h = if oh > 0 {
+                        oh as f64
+                    } else {
+                        f64::from(video_height)
+                    };
+                    let (vx, vy, vw, vh) = vm.scene.placed_rect(o, base_w, base_h);
+                    let dst = Rect::new((vx + qx) as f32, (vy + qy) as f32, vw as f32, vh as f32);
+                    let flip_h = o.get(Prop::FLIPH).is_some_and(Value::truthy);
+                    let flip_v = o.get(Prop::FLIPV).is_some_and(Value::truthy);
+                    let (brightness_rgb, brightness_white) =
+                        brightness_draw(o.int(Prop::BRIGHTNESS, 0));
+                    let blitted = backend.blit_external_video(
+                        video_id,
+                        dst,
+                        alpha,
+                        [brightness_rgb, brightness_rgb, brightness_rgb],
+                        Blend::Blend,
+                        flip_h,
+                        flip_v,
+                    );
+                    if blitted && brightness_white > 0 {
+                        let white_alpha =
+                            (u16::from(alpha) * u16::from(brightness_white) / 255) as u8;
+                        backend.fill_rect(
+                            dst,
+                            Color::rgba(255, 255, 255, white_alpha),
+                            Blend::Blend,
+                        );
+                    }
+                    continue;
+                }
                 let Some(video_frame) = vm.video_frame_pair(&o.name, vm.now) else {
                     continue;
                 };

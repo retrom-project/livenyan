@@ -1,10 +1,11 @@
 //! Minimal WebGL2 2D quad renderer implementing `livenyan::render::RenderBackend`.
 
 use livenyan::render::{Blend, Color, Filter, Rect, RenderBackend};
+use std::collections::HashMap;
 use wasm_bindgen::JsCast;
 use web_sys::{
-    OffscreenCanvas, WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram, WebGlShader,
-    WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
+    ImageBitmap, OffscreenCanvas, WebGl2RenderingContext as Gl, WebGlBuffer, WebGlProgram,
+    WebGlShader, WebGlTexture, WebGlUniformLocation, WebGlVertexArrayObject,
 };
 
 const VERTEX_SHADER: &str = r#"#version 300 es
@@ -61,6 +62,7 @@ pub struct WebGl2Backend {
     u_tex: WebGlUniformLocation,
     width: u32,
     height: u32,
+    external_videos: HashMap<u32, GlTexture>,
 }
 
 impl WebGl2Backend {
@@ -161,7 +163,150 @@ impl WebGl2Backend {
             u_tex,
             width: w,
             height: h,
+            external_videos: HashMap::new(),
         })
+    }
+
+    pub fn upload_external_video_bitmap(
+        &mut self,
+        id: u32,
+        bitmap: &ImageBitmap,
+    ) -> Result<(), String> {
+        let w = bitmap.width();
+        let h = bitmap.height();
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.gl.active_texture(Gl::TEXTURE0);
+        self.gl.pixel_storei(Gl::UNPACK_FLIP_Y_WEBGL, 0);
+        self.gl.pixel_storei(Gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+        if let Some(tex) = self.external_videos.get_mut(&id) {
+            self.gl.bind_texture(Gl::TEXTURE_2D, Some(&tex.handle));
+            if tex.width == w && tex.height == h {
+                self.gl
+                    .tex_sub_image_2d_with_i32_and_i32_and_u32_and_type_and_image_bitmap(
+                        Gl::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        Gl::RGBA,
+                        Gl::UNSIGNED_BYTE,
+                        bitmap,
+                    )
+                    .map_err(|e| format!("video tex_sub_image_2d failed: {e:?}"))?;
+            } else {
+                self.gl
+                    .tex_image_2d_with_u32_and_u32_and_image_bitmap(
+                        Gl::TEXTURE_2D,
+                        0,
+                        Gl::RGBA as i32,
+                        Gl::RGBA,
+                        Gl::UNSIGNED_BYTE,
+                        bitmap,
+                    )
+                    .map_err(|e| format!("video tex_image_2d resize failed: {e:?}"))?;
+                tex.width = w;
+                tex.height = h;
+            }
+            return Ok(());
+        }
+        let handle = self
+            .gl
+            .create_texture()
+            .ok_or_else(|| "create_texture failed for video".to_string())?;
+        self.gl.bind_texture(Gl::TEXTURE_2D, Some(&handle));
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, Gl::LINEAR as i32);
+        self.gl
+            .tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::LINEAR as i32);
+        self.gl.tex_parameteri(
+            Gl::TEXTURE_2D,
+            Gl::TEXTURE_WRAP_S,
+            Gl::CLAMP_TO_EDGE as i32,
+        );
+        self.gl.tex_parameteri(
+            Gl::TEXTURE_2D,
+            Gl::TEXTURE_WRAP_T,
+            Gl::CLAMP_TO_EDGE as i32,
+        );
+        if let Err(e) = self.gl.tex_image_2d_with_u32_and_u32_and_image_bitmap(
+            Gl::TEXTURE_2D,
+            0,
+            Gl::RGBA as i32,
+            Gl::RGBA,
+            Gl::UNSIGNED_BYTE,
+            bitmap,
+        ) {
+            self.gl.delete_texture(Some(&handle));
+            return Err(format!("video tex_image_2d failed: {e:?}"));
+        }
+        self.external_videos.insert(
+            id,
+            GlTexture {
+                handle,
+                width: w,
+                height: h,
+            },
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_handle(
+        &self,
+        handle: &WebGlTexture,
+        tex_w: u32,
+        tex_h: u32,
+        src: Option<Rect>,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        flip_h: bool,
+        flip_v: bool,
+    ) {
+        if dst.w <= 0.0 || dst.h <= 0.0 || tex_w == 0 || tex_h == 0 {
+            return;
+        }
+        let (mut u0, mut v0, mut uw, mut vh) = match src {
+            Some(r) => (
+                r.x / tex_w as f32,
+                r.y / tex_h as f32,
+                r.w / tex_w as f32,
+                r.h / tex_h as f32,
+            ),
+            None => (0.0, 0.0, 1.0, 1.0),
+        };
+        if flip_h {
+            u0 += uw;
+            uw = -uw;
+        }
+        if flip_v {
+            v0 += vh;
+            vh = -vh;
+        }
+        self.apply_blend(blend);
+        self.gl.use_program(Some(&self.program));
+        self.gl.bind_vertex_array(Some(&self.vao));
+        self.gl.active_texture(Gl::TEXTURE0);
+        self.gl.bind_texture(Gl::TEXTURE_2D, Some(handle));
+        self.gl.uniform1i(Some(&self.u_tex), 0);
+        self.gl
+            .uniform2f(Some(&self.u_viewport), self.width as f32, self.height as f32);
+        self.gl
+            .uniform4f(Some(&self.u_dst), dst.x, dst.y, dst.w, dst.h);
+        self.gl.uniform4f(Some(&self.u_uv), u0, v0, uw, vh);
+        self.gl.uniform1f(Some(&self.u_use_tex), 1.0);
+        self.gl.uniform4f(
+            Some(&self.u_color),
+            f32::from(color_mod[0]) / 255.0,
+            f32::from(color_mod[1]) / 255.0,
+            f32::from(color_mod[2]) / 255.0,
+            f32::from(alpha) / 255.0,
+        );
+        self.gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -195,6 +340,9 @@ impl WebGl2Backend {
 
 impl Drop for WebGl2Backend {
     fn drop(&mut self) {
+        for (_, tex) in self.external_videos.drain() {
+            self.gl.delete_texture(Some(&tex.handle));
+        }
         self.gl.delete_buffer(Some(&self.vbo));
         self.gl.delete_vertex_array(Some(&self.vao));
         self.gl.delete_program(Some(&self.program));
@@ -385,46 +533,58 @@ impl RenderBackend for WebGl2Backend {
         flip_h: bool,
         flip_v: bool,
     ) {
-        if dst.w <= 0.0 || dst.h <= 0.0 || tex.width == 0 || tex.height == 0 {
-            return;
-        }
-        let (mut u0, mut v0, mut uw, mut vh) = match src {
-            Some(r) => (
-                r.x / tex.width as f32,
-                r.y / tex.height as f32,
-                r.w / tex.width as f32,
-                r.h / tex.height as f32,
-            ),
-            None => (0.0, 0.0, 1.0, 1.0),
-        };
-        if flip_h {
-            u0 += uw;
-            uw = -uw;
-        }
-        if flip_v {
-            v0 += vh;
-            vh = -vh;
-        }
-        self.apply_blend(blend);
-        self.gl.use_program(Some(&self.program));
-        self.gl.bind_vertex_array(Some(&self.vao));
-        self.gl.active_texture(Gl::TEXTURE0);
-        self.gl.bind_texture(Gl::TEXTURE_2D, Some(&tex.handle));
-        self.gl.uniform1i(Some(&self.u_tex), 0);
-        self.gl
-            .uniform2f(Some(&self.u_viewport), self.width as f32, self.height as f32);
-        self.gl
-            .uniform4f(Some(&self.u_dst), dst.x, dst.y, dst.w, dst.h);
-        self.gl.uniform4f(Some(&self.u_uv), u0, v0, uw, vh);
-        self.gl.uniform1f(Some(&self.u_use_tex), 1.0);
-        self.gl.uniform4f(
-            Some(&self.u_color),
-            f32::from(color_mod[0]) / 255.0,
-            f32::from(color_mod[1]) / 255.0,
-            f32::from(color_mod[2]) / 255.0,
-            f32::from(alpha) / 255.0,
+        self.blit_handle(
+            &tex.handle,
+            tex.width,
+            tex.height,
+            src,
+            dst,
+            alpha,
+            color_mod,
+            blend,
+            flip_h,
+            flip_v,
         );
-        self.gl.draw_arrays(Gl::TRIANGLE_STRIP, 0, 4);
+    }
+
+    fn blit_external_video(
+        &mut self,
+        id: u32,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        flip_h: bool,
+        flip_v: bool,
+    ) -> bool {
+        let Some(tex) = self.external_videos.get(&id) else {
+            return false;
+        };
+        self.blit_handle(
+            &tex.handle,
+            tex.width,
+            tex.height,
+            None,
+            dst,
+            alpha,
+            color_mod,
+            blend,
+            flip_h,
+            flip_v,
+        );
+        true
+    }
+
+    fn destroy_external_video(&mut self, id: u32) {
+        if let Some(tex) = self.external_videos.remove(&id) {
+            self.gl.delete_texture(Some(&tex.handle));
+        }
+    }
+
+    fn destroy_all_external_videos(&mut self) {
+        for (_, tex) in self.external_videos.drain() {
+            self.gl.delete_texture(Some(&tex.handle));
+        }
     }
 
     fn set_clip(&mut self, rect: Option<Rect>) {

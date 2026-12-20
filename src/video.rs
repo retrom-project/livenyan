@@ -417,6 +417,115 @@ fn send_message(sender: &SyncSender<Message>, mut message: Message, stop: &Atomi
 }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedVideoEntry {
+    pub key: String,
+    pub output: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DerivedVideoCatalog {
+    entries: std::collections::HashMap<String, DerivedVideoEntry>,
+}
+
+impl DerivedVideoCatalog {
+    pub fn normalize_key(path: &str) -> String {
+        let mut s = path.replace('\\', "/");
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest.to_string();
+        }
+        s.to_lowercase()
+    }
+
+    pub fn from_entries(entries: Vec<DerivedVideoEntry>) -> Result<Self, String> {
+        let mut map = std::collections::HashMap::with_capacity(entries.len());
+        for mut entry in entries {
+            let key = Self::normalize_key(&entry.key);
+            if key.is_empty() || entry.output.trim().is_empty() {
+                return Err("derived video entry has empty key or output".into());
+            }
+            if entry.width == 0 || entry.height == 0 {
+                return Err(format!("derived video {key:?} has invalid dimensions"));
+            }
+            entry.key = key.clone();
+            if map.insert(key.clone(), entry).is_some() {
+                return Err(format!("duplicate derived video key: {key:?}"));
+            }
+        }
+        Ok(Self { entries: map })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&DerivedVideoEntry> {
+        self.entries.get(&Self::normalize_key(key))
+    }
+
+    pub fn resolve(&self, name: &str, exts: &[&str]) -> Option<&DerivedVideoEntry> {
+        if name.is_empty() || self.entries.is_empty() {
+            return None;
+        }
+        if let Some(found) = self.get(name) {
+            return Some(found);
+        }
+        for ext in exts {
+            if let Some(found) = self.get(&format!("{name}{ext}")) {
+                return Some(found);
+            }
+        }
+        if !name.contains(['\\', '/']) {
+            let prefixed = format!("movie/{name}");
+            if let Some(found) = self.get(&prefixed) {
+                return Some(found);
+            }
+            for ext in exts {
+                if let Some(found) = self.get(&format!("{prefixed}{ext}")) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Control commands emitted by the VM for host-managed browser `<video>` playback.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VideoCommand {
+    Play {
+        id: u32,
+        output: String,
+        repeat: bool,
+        volume: f32,
+        paused: bool,
+    },
+    Stop {
+        id: u32,
+    },
+    StopAll,
+    SetPaused {
+        id: u32,
+        paused: bool,
+    },
+    SetVolume {
+        id: u32,
+        volume: f32,
+    },
+    SetRepeat {
+        id: u32,
+        repeat: bool,
+    },
+}
+
 #[derive(Debug)]
 pub enum Message {
     Frame(DecodedFrame),
@@ -650,5 +759,75 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert_eq!(super::probe_size(&data).unwrap(), (24, 18));
+    }
+
+    #[test]
+    fn derived_video_catalog_normalizes_and_resolves_paths() {
+        use super::{DerivedVideoCatalog, DerivedVideoEntry};
+
+        let catalog = DerivedVideoCatalog::from_entries(vec![DerivedVideoEntry {
+            key: "./MOVIE\\タイトル2.WMV".into(),
+            output: ".retrom/media/livemaker/clip-0001-a1b2c3d4e5f6.mp4".into(),
+            width: 800,
+            height: 600,
+            duration_ms: 12340,
+            has_audio: true,
+        }])
+        .unwrap();
+
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(
+            catalog.get("movie/タイトル2.wmv").unwrap().output,
+            ".retrom/media/livemaker/clip-0001-a1b2c3d4e5f6.mp4"
+        );
+        assert_eq!(
+            catalog
+                .resolve("MOVIE\\タイトル2", &[".wmv", ".avi", ".mpg"])
+                .unwrap()
+                .width,
+            800
+        );
+        assert_eq!(
+            catalog
+                .resolve("タイトル2.wmv", &[".wmv", ".avi", ".mpg"])
+                .unwrap()
+                .height,
+            600
+        );
+        assert!(catalog.resolve("unknown.wmv", &[".wmv"]).is_none());
+
+        // Reject duplicate keys and zero dimensions.
+        assert!(
+            DerivedVideoCatalog::from_entries(vec![
+                DerivedVideoEntry {
+                    key: "movie/a.wmv".into(),
+                    output: ".retrom/media/livemaker/clip-0001.mp4".into(),
+                    width: 640,
+                    height: 480,
+                    duration_ms: 1000,
+                    has_audio: false,
+                },
+                DerivedVideoEntry {
+                    key: "MOVIE\\a.wmv".into(),
+                    output: ".retrom/media/livemaker/clip-0002.mp4".into(),
+                    width: 640,
+                    height: 480,
+                    duration_ms: 1000,
+                    has_audio: false,
+                },
+            ])
+            .is_err()
+        );
+        assert!(
+            DerivedVideoCatalog::from_entries(vec![DerivedVideoEntry {
+                key: "movie/bad.wmv".into(),
+                output: ".retrom/media/livemaker/clip-0001.mp4".into(),
+                width: 0,
+                height: 480,
+                duration_ms: 0,
+                has_audio: false,
+            }])
+            .is_err()
+        );
     }
 }
