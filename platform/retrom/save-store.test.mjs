@@ -44,3 +44,21 @@ test("savePath rejects invalid, uppercase, or unpartitioned paths", () => {
   assert.throws(() => savePath("/slots/a"), /LIVENYAN_SAVE_PATH_INVALID/);
   assert.throws(() => savePath("slots/../a"), /LIVENYAN_SAVE_PATH_INVALID/);
 });
+
+test("SaveStore suppresses progress/revision bump for boot-time auto-init slot writes", () => {
+  const store = new SaveStore("sha256:boot");
+  store.write("slots/gamesavedata150", new Uint8Array([1, 2, 3]), {allowProgress: false});
+  assert.deepEqual(store.status(), {progress: false, revision: "0", changed: false});
+  assert.deepEqual([...store.files.get("slots/gamesavedata150")], [1, 2, 3]);
+
+  // Once the player interacts and saves, progress flips true and revision increments.
+  store.write("slots/gamesavedata0", new Uint8Array([9, 8, 7]), {allowProgress: true});
+  assert.deepEqual(store.status(), {progress: true, revision: "1", changed: true});
+  const exported = store.export();
+  store.acknowledge("1");
+
+  // Relaunching from the restored snapshot and re-running boot auto-save does not mark changed.
+  const restored = new SaveStore("sha256:boot", exported.snapshot);
+  restored.write("slots/gamesavedata150", new Uint8Array([4, 5, 6]), {allowProgress: false});
+  assert.deepEqual(restored.status(), {progress: true, revision: "0", changed: false});
+});

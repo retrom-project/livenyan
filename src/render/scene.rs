@@ -272,27 +272,51 @@ fn draw_caption_text<B: RenderBackend>(
         .map(Value::as_f64)
         .filter(|v| *v > 0.0)
         .unwrap_or(24.0) as f32;
+    let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
+    let line_count = text.lines().count().max(1) as u32;
+    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), 255);
+    let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
+    let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
+    let mut selected = if !family.is_empty() {
+        gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
+    } else {
+        None
+    }
+    .or(font);
+    let measured_width = if width == 0 {
+        selected.as_deref_mut().map(|renderer| {
+            let px = renderer.size_for_cell_height(font_height);
+            text.lines()
+                .map(|line| renderer.measure_text_width(line, px))
+                .fold(0.0f32, f32::max)
+                .ceil() as u32
+        })
+    } else {
+        None
+    };
     let bounds = (
         if width > 0 {
             width
         } else {
-            lw.saturating_sub(x.max(0.0) as u32).max(1)
+            measured_width
+                .filter(|w| *w > 0)
+                .map(|w| w.saturating_add(4).min(lw.max(1)))
+                .unwrap_or_else(|| lw.saturating_sub(x.max(0.0) as u32).max(1))
         },
         if height > 0 {
             height
         } else {
-            font_height.ceil().max(1.0) as u32
+            let step = (font_height * 1.15 + line_space).ceil().max(1.0) as u32;
+            line_count.saturating_mul(step).saturating_add(4).max(1)
         },
     );
-    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), 255);
-    let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
-    let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
         text.as_str(),
         family.as_str(),
         bounds,
         font_height.to_bits(),
+        line_space.to_bits(),
         font_color,
         align,
         shadow,
@@ -307,6 +331,7 @@ fn draw_caption_text<B: RenderBackend>(
     if stale {
         let items: Vec<TextItem> = text
             .chars()
+            .filter(|c| *c != '\r')
             .map(|c| {
                 if c == '\n' {
                     TextItem::Newline
@@ -315,16 +340,21 @@ fn draw_caption_text<B: RenderBackend>(
                 }
             })
             .collect();
-        let selected = if !family.is_empty() {
-            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-        } else {
-            None
-        }
-        .or(font);
         if let Some(renderer) = selected {
             let px = renderer.size_for_cell_height(font_height);
-            let rendered = renderer.render_aligned(
-                &items, bounds.0, bounds.1, px, font_color, shadow, align,
+            let rendered = renderer.render_aligned_with_images_spaced(
+                &items,
+                bounds.0,
+                bounds.1,
+                px,
+                line_space,
+                font_color,
+                shadow,
+                [0, 0, 0, font_color[3] / 2 + 64],
+                false,
+                [0, 0, 0, 255],
+                align,
+                &std::collections::HashMap::new(),
             );
             if let Ok(texture) =
                 backend.create_texture(rendered.w, rendered.h, &rendered.rgba, filter)
@@ -385,6 +415,7 @@ fn draw_message_text<B: RenderBackend>(
         .map(|v| v.as_f64() as f32)
         .filter(|v| *v > 4.0)
         .unwrap_or(cfg.text.size);
+    let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
     let color = o
         .get(Prop::FONTCOLOR)
         .map(|v| tcolor(v.as_int(), 255))
@@ -406,6 +437,7 @@ fn draw_message_text<B: RenderBackend>(
     (
         family.as_str(),
         font_height.to_bits(),
+        line_space.to_bits(),
         color,
         shadow,
         shadow_color,
@@ -438,11 +470,12 @@ fn draw_message_text<B: RenderBackend>(
         };
         let renderer = selected.unwrap_or(font);
         let px = renderer.size_for_cell_height(font_height);
-        let img = renderer.render_aligned_with_images(
+        let img = renderer.render_aligned_with_images_spaced(
             &items,
             w,
             h,
             px,
+            line_space,
             color,
             shadow,
             shadow_color,
@@ -478,10 +511,12 @@ pub(crate) fn draw_scene<B: RenderBackend>(
     cfg: &Config,
     filter: Filter,
     (lw, lh): (u32, u32),
+    modal_menu: Option<(&str, &[String], usize)>,
 ) {
     gfx.image_texture_used_this_frame.clear();
     let mut sizes: Vec<(String, u32, u32)> = Vec::new();
     let mut active_menu_animations = HashSet::new();
+    let mut drew_modal_menu = false;
 
     for o in ordered_objects {
         let (x0, y0) = vm.scene.abs_pos(o);
@@ -956,6 +991,25 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                     Blend::Blend,
                 );
             }
+            Kind::Menu if !vm.prevmenus.contains_key(&o.name) => {
+                if let Some((menu_name, choices, hover)) = modal_menu
+                    && menu_name == o.name
+                {
+                    super::menu::draw_menu(
+                        backend,
+                        assets,
+                        vm,
+                        gfx,
+                        font.as_deref_mut(),
+                        choices,
+                        Some(o),
+                        hover,
+                        (lw, lh),
+                        filter,
+                    );
+                    drew_modal_menu = true;
+                }
+            }
             Kind::Menu if vm.prevmenus.contains_key(&o.name) => {
                 let pm = vm.prevmenus[&o.name].clone();
                 for (i, b) in pm.buttons.iter().enumerate() {
@@ -1142,6 +1196,23 @@ pub(crate) fn draw_scene<B: RenderBackend>(
     }
     gfx.menu_animation_starts
         .retain(|key, _| active_menu_animations.contains(key));
+
+    if let Some((menu_name, choices, hover)) = modal_menu
+        && !drew_modal_menu
+    {
+        super::menu::draw_menu(
+            backend,
+            assets,
+            vm,
+            gfx,
+            font.as_deref_mut(),
+            choices,
+            vm.scene.get(menu_name),
+            hover,
+            (lw, lh),
+            filter,
+        );
+    }
 
     // Wipe flash overlay (WP_WHITE / WP_BLACK / WP_FLASH).
     if let Some((r, g, b, a)) = vm.wipe_flash_rgba()

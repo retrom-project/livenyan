@@ -143,6 +143,8 @@ pub struct SaveSlot {
     pub page: String,
     pub label: u32,
     pub globals: HashMap<String, Value>,
+    /// Snapshot comprimido opcional del estado completo de la VM (escena, pila, gabinetes).
+    pub vm_state: Option<Vec<u8>>,
 }
 
 /// Ruta canónica a `save.dat` (busca en el directorio del juego o en data_dir).
@@ -338,6 +340,12 @@ pub fn encode_game_save_slot(slot: &SaveSlot) -> Vec<u8> {
     out.extend_from_slice(&(vars_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&vars_bytes);
 
+    if let Some(state) = &slot.vm_state {
+        out.extend_from_slice(b"VMST");
+        out.extend_from_slice(&(state.len() as u32).to_le_bytes());
+        out.extend_from_slice(state);
+    }
+
     out
 }
 
@@ -367,12 +375,26 @@ pub fn decode_game_save_slot(data: &[u8]) -> io::Result<SaveSlot> {
         let vars_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
         pos += 4;
         let globals = decode_status_variables(&data[pos..pos + vars_len])?;
+        pos += vars_len;
+
+        let vm_state = if pos + 8 <= data.len() && &data[pos..pos + 4] == b"VMST" {
+            let state_len = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            if pos + state_len <= data.len() {
+                Some(data[pos..pos + state_len].to_vec())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         Ok(SaveSlot {
             caption,
             page,
             label,
             globals,
+            vm_state,
         })
     } else {
         // Compatibilidad con save original de LiveMaker si empieza con Status103 o estructura clásica
@@ -382,6 +404,7 @@ pub fn decode_game_save_slot(data: &[u8]) -> io::Result<SaveSlot> {
             page: String::new(),
             label: 0,
             globals,
+            vm_state: None,
         })
     }
 }
@@ -428,11 +451,25 @@ pub fn save_game(
     caption: &str,
     globals: &HashMap<String, Value>,
 ) -> io::Result<()> {
+    save_game_with_state(game_dir, slot, page, label, caption, globals, None)
+}
+
+/// Guarda una partida en `save.dat` incluyendo opcionalmente el snapshot completo de la VM.
+pub fn save_game_with_state(
+    game_dir: &Path,
+    slot: i64,
+    page: &str,
+    label: u32,
+    caption: &str,
+    globals: &HashMap<String, Value>,
+    vm_state: Option<Vec<u8>>,
+) -> io::Result<()> {
     let slot_entry = SaveSlot {
         caption: caption.to_string(),
         page: page.to_string(),
         label,
         globals: globals.clone(),
+        vm_state,
     };
     let encoded = encode_game_save_slot(&slot_entry);
 
@@ -643,6 +680,7 @@ mod tests {
             page: "ノベルシステム\\セーブ.lsb".to_string(),
             label: 46,
             globals: globals.clone(),
+            vm_state: Some(vec![1, 2, 3, 4]),
         };
 
         let encoded = encode_game_save_slot(&slot);
@@ -651,6 +689,7 @@ mod tests {
         assert_eq!(decoded.caption, "Capítulo 1 - Inicio");
         assert_eq!(decoded.page, "ノベルシステム\\セーブ.lsb");
         assert_eq!(decoded.label, 46);
+        assert_eq!(decoded.vm_state, Some(vec![1, 2, 3, 4]));
         assert_eq!(decoded.globals.get("Score"), Some(&Value::Int(9999)));
         assert_eq!(
             decoded.globals.get("PlayerName"),

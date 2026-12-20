@@ -484,11 +484,63 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         cache.rows.clone_from(&content_rows);
     }
 
+    let scrollbar_geometry = scrollbar_cell.and_then(|(cell_width, cell_height)| {
+        menu_scrollbar_geometry(
+            frame,
+            content_rows
+                .first()
+                .map(|row| row.y)
+                .unwrap_or(frame.y + top_inset),
+            content_rows
+                .last()
+                .map(|row| row.y + row.h)
+                .unwrap_or(frame.y + frame.h - bottom_inset),
+            right_inset,
+            (cell_width, cell_height),
+            choices.len(),
+            menu.map(|object| object.int(Prop::ROWCOUNT, 0))
+                .unwrap_or(0),
+            menu.map(|object| object.int(Prop::TOPINDEX, 0))
+                .unwrap_or(0),
+        )
+    });
+    // When the scrollbar sprite carries its own opaque/translucent fill (no
+    // transparent pixels, e.g. matching `BORDERSOURCECC`'s alpha), exclude its
+    // footprint from `BORDERSOURCECC` so the track doesn't double-blend darker.
+    let scrollbar_cutout = match (&scrollbar_key, scrollbar_cell, &scrollbar_geometry) {
+        (Some(key), Some((cell_width, _)), Some(geometry)) => {
+            let fills_bg = matches!(
+                assets.try_get(key),
+                Some(crate::assets::Asset::Image(img))
+                    if !img.rgba.is_empty() && img.rgba.chunks_exact(4).all(|px| px[3] > 0)
+            );
+            fills_bg.then(|| {
+                Rect::new(
+                    geometry.x,
+                    geometry.top,
+                    cell_width as f32,
+                    geometry.track_height + geometry.button_size * 2.0,
+                )
+            })
+        }
+        _ => None,
+    };
+
     if fill >= 0 {
         let c = tcolor(fill, alpha);
         backend.fill_rect(frame, Color::rgba(c[0], c[1], c[2], c[3]), Blend::Blend);
     }
-    draw_menu_border(backend, assets, vm, gfx, menu, frame, alpha, filter);
+    draw_menu_border(
+        backend,
+        assets,
+        vm,
+        gfx,
+        menu,
+        frame,
+        scrollbar_cutout,
+        alpha,
+        filter,
+    );
     if hover_bg >= 0
         && let Some(row) = content_rows.get(visible_sel)
     {
@@ -545,25 +597,8 @@ pub(crate) fn draw_menu<B: RenderBackend>(
             );
         }
     }
-    if let (Some(key), Some((cell_width, cell_height))) = (scrollbar_key, scrollbar_cell)
-        && let Some(geometry) = menu_scrollbar_geometry(
-            frame,
-            content_rows
-                .first()
-                .map(|row| row.y)
-                .unwrap_or(frame.y + top_inset),
-            content_rows
-                .last()
-                .map(|row| row.y + row.h)
-                .unwrap_or(frame.y + frame.h - bottom_inset),
-            right_inset,
-            (cell_width, cell_height),
-            choices.len(),
-            menu.map(|object| object.int(Prop::ROWCOUNT, 0))
-                .unwrap_or(0),
-            menu.map(|object| object.int(Prop::TOPINDEX, 0))
-                .unwrap_or(0),
-        )
+    if let (Some(key), Some((cell_width, cell_height)), Some(geometry)) =
+        (scrollbar_key, scrollbar_cell, scrollbar_geometry)
         && let Some((texture, _, _)) = gfx.images.get(&key)
     {
         let cell_source = |index: u32| {
@@ -574,27 +609,42 @@ pub(crate) fn draw_menu<B: RenderBackend>(
                 cell_height as f32,
             )
         };
+        let cw = cell_width as f32;
         let button = geometry.button_size;
         let track_top = geometry.top + button;
         let track_bottom = track_top + geometry.track_height;
-        let track = Rect::new(
-            geometry.x,
-            track_top,
-            cell_width as f32,
-            geometry.track_height,
-        );
-        backend.blit(
-            texture,
-            Some(cell_source(4)),
-            track,
-            alpha,
-            [255, 255, 255],
-            Blend::Blend,
-        );
+        // Draw thumb at native cell height (centered in thumb slot) and split
+        // track above/below the thumb so cell 4 and cell 6 never double-blend.
+        let thumb_h = (cell_height as f32).min(geometry.track_height);
+        let thumb_top = (track_top
+            + geometry.thumb_offset
+            + ((geometry.thumb_height - thumb_h).max(0.0)) / 2.0)
+            .clamp(track_top, (track_bottom - thumb_h).max(track_top));
+        let thumb_bottom = thumb_top + thumb_h;
+        if thumb_top > track_top {
+            backend.blit(
+                texture,
+                Some(cell_source(4)),
+                Rect::new(geometry.x, track_top, cw, thumb_top - track_top),
+                alpha,
+                [255, 255, 255],
+                Blend::Blend,
+            );
+        }
+        if track_bottom > thumb_bottom {
+            backend.blit(
+                texture,
+                Some(cell_source(4)),
+                Rect::new(geometry.x, thumb_bottom, cw, track_bottom - thumb_bottom),
+                alpha,
+                [255, 255, 255],
+                Blend::Blend,
+            );
+        }
         backend.blit(
             texture,
             Some(cell_source(0)),
-            Rect::new(geometry.x, geometry.top, button, button),
+            Rect::new(geometry.x, geometry.top, cw, button),
             alpha,
             [255, 255, 255],
             Blend::Blend,
@@ -602,7 +652,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         backend.blit(
             texture,
             Some(cell_source(2)),
-            Rect::new(geometry.x, track_bottom, button, button),
+            Rect::new(geometry.x, track_bottom, cw, button),
             alpha,
             [255, 255, 255],
             Blend::Blend,
@@ -610,12 +660,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         backend.blit(
             texture,
             Some(cell_source(6)),
-            Rect::new(
-                geometry.x,
-                track_top + geometry.thumb_offset,
-                cell_width as f32,
-                geometry.thumb_height,
-            ),
+            Rect::new(geometry.x, thumb_top, cw, thumb_h),
             alpha,
             [255, 255, 255],
             Blend::Blend,
@@ -738,6 +783,7 @@ fn draw_menu_border<B: RenderBackend>(
     gfx: &mut GfxState<B::Tex>,
     menu: Option<&Obj>,
     frame: Rect,
+    center_cutout: Option<Rect>,
     alpha: u8,
     filter: Filter,
 ) {
@@ -793,14 +839,59 @@ fn draw_menu_border<B: RenderBackend>(
             bottom,
         ),
     ];
-    for (key, rect) in keys.into_iter().zip(rects) {
+    for (idx, (key, rect)) in keys.into_iter().zip(rects).enumerate() {
         if rect.w <= 0.0 || rect.h <= 0.0 {
             continue;
         }
         if let Some(key) = key
             && let Some((texture, _, _)) = gfx.images.get(&key)
         {
-            backend.blit(texture, None, rect, alpha, [255, 255, 255], Blend::Blend);
+            if idx == 4
+                && let Some(cut) = center_cutout
+            {
+                // Draw BORDERSOURCECC around the scrollbar footprint (left strip,
+                // plus top/bottom margin strips in the scrollbar column).
+                let left_w = (cut.x - rect.x).clamp(0.0, rect.w);
+                if left_w > 0.0 {
+                    backend.blit(
+                        texture,
+                        None,
+                        Rect::new(rect.x, rect.y, left_w, rect.h),
+                        alpha,
+                        [255, 255, 255],
+                        Blend::Blend,
+                    );
+                }
+                let col_x = rect.x + left_w;
+                let col_w = (rect.x + rect.w - col_x).max(0.0);
+                if col_w > 0.0 {
+                    let top_h = (cut.y - rect.y).clamp(0.0, rect.h);
+                    if top_h > 0.0 {
+                        backend.blit(
+                            texture,
+                            None,
+                            Rect::new(col_x, rect.y, col_w, top_h),
+                            alpha,
+                            [255, 255, 255],
+                            Blend::Blend,
+                        );
+                    }
+                    let bot_y = (cut.y + cut.h).max(rect.y);
+                    let bot_h = (rect.y + rect.h - bot_y).max(0.0);
+                    if bot_h > 0.0 {
+                        backend.blit(
+                            texture,
+                            None,
+                            Rect::new(col_x, bot_y, col_w, bot_h),
+                            alpha,
+                            [255, 255, 255],
+                            Blend::Blend,
+                        );
+                    }
+                }
+            } else {
+                backend.blit(texture, None, rect, alpha, [255, 255, 255], Blend::Blend);
+            }
         }
     }
 }

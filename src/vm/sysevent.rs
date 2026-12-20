@@ -12,10 +12,11 @@ fn cg_position(
     center: &str,
     end: &str,
 ) -> i64 {
-    match value.map(String::as_str) {
+    match value.map(|v| v.trim()) {
         Some(value) if value == center => (screen_extent - image_extent) / 2,
         Some(value) if value == end => screen_extent - image_extent,
-        _ => 0,
+        Some("L" | "T" | "") | None => 0,
+        Some(other) => other.parse::<i64>().unwrap_or(0),
     }
 }
 
@@ -23,6 +24,24 @@ fn cg_layer_priority(value: Option<&String>) -> Option<i64> {
     value?
         .strip_prefix('#')
         .and_then(|layer| layer.parse::<i64>().ok())
+}
+
+/// LiveNovel `CREATECG` priority: `@ParamStr[7]` (`args[6]`) is the explicit
+/// Z-priority (`イベント.lsb:247`); `@ParamStr[4]` (`args[3]`, e.g. `#0`/`#1`) is
+/// actually the parent layer, used only as fallback if `args[6]` is absent.
+fn cg_priority(name: &str, args: &[String]) -> Option<i64> {
+    if name == "CREATECG" {
+        if let Some(p) = args
+            .get(6)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            return Some(p);
+        }
+        return cg_layer_priority(args.get(3));
+    }
+    None
 }
 
 impl Vm {
@@ -375,7 +394,7 @@ impl Vm {
                 let mut props: HashMap<u8, Value> = HashMap::new();
                 props.insert(Prop::NAME, Value::Str(obj.clone()));
                 props.extend(keep);
-                if let Some(priority) = cg_layer_priority(args.get(3)) {
+                if let Some(priority) = cg_priority(name, args) {
                     props.insert(Prop::PRIORITY, Value::Int(priority));
                 }
                 let target_alpha = alpha.unwrap_or(255);
@@ -420,9 +439,6 @@ impl Vm {
                         props.insert(Prop::TOP, Value::Int(y));
                         props.insert(Prop::WIDTH, Value::Int(iw));
                         props.insert(Prop::HEIGHT, Value::Int(ih));
-                        if let Some(priority) = cg_layer_priority(args.get(3)) {
-                            props.insert(Prop::PRIORITY, Value::Int(priority));
-                        }
                         Kind::Image
                     }
                 };

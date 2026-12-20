@@ -116,7 +116,7 @@ impl Vm {
             .message_font(&family)
             .map(|renderer| {
                 let px = renderer.size_for_cell_height(font_h as f32);
-                renderer.pen_after(&items, max_w, px, &images)
+                renderer.pen_after_spaced(&items, max_w, px, linespace.max(0.0) as f32, &images)
             })
             .map(|(x, y)| (f64::from(x), f64::from(y)))
             .unwrap_or_else(|| {

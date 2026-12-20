@@ -1,4 +1,4 @@
-use super::menu::{draw_menu, keep_menu_selection_visible, menu_hit_cached, scroll_menu};
+use super::menu::{keep_menu_selection_visible, menu_hit_cached, scroll_menu};
 use super::scene::draw_scene;
 use super::{Color, Filter, GfxState, RenderBackend};
 use crate::archive::GameData;
@@ -157,7 +157,8 @@ impl<B: RenderBackend> WebSession<B> {
                 if in_bounds(x, y) {
                     self.mouse = (x, y);
                     self.vm.mouse_move(f64::from(x), f64::from(y));
-                    if let Some((name, choices)) = self.vm.modal_menu()
+                    if self.vm.modal_menu_interactive()
+                        && let Some((name, choices)) = self.vm.modal_menu()
                         && let Some(i) = menu_hit_cached(
                             &self.gfx,
                             &name,
@@ -189,7 +190,9 @@ impl<B: RenderBackend> WebSession<B> {
                     self.vm.click_at(f64::from(x), f64::from(y), true);
                 } else {
                     self.vm.set_mouse_button(false, true);
-                    if let Some((name, choices)) = self.vm.modal_menu() {
+                    if self.vm.modal_menu_interactive()
+                        && let Some((name, choices)) = self.vm.modal_menu()
+                    {
                         if let Some(i) = menu_hit_cached(
                             &self.gfx,
                             &name,
@@ -223,6 +226,7 @@ impl<B: RenderBackend> WebSession<B> {
                 }
                 self.vm.set_mouse_wheel(delta_y > 0.0, delta_y < 0.0);
                 if delta_y != 0.0
+                    && self.vm.modal_menu_interactive()
                     && let Some((name, choices)) = self.vm.modal_menu()
                     && menu_hit_cached(
                         &self.gfx,
@@ -275,7 +279,9 @@ impl<B: RenderBackend> WebSession<B> {
                     0x28 => self.menu_sel = self.menu_sel.saturating_add(1), // VK_DOWN
                     0x0D | 0x20 => {
                         // VK_RETURN | VK_SPACE
-                        if let Some((_, choices)) = self.vm.modal_menu() {
+                        if self.vm.modal_menu_interactive()
+                            && let Some((_, choices)) = self.vm.modal_menu()
+                        {
                             let i = self.menu_sel.min(choices.len().saturating_sub(1));
                             self.vm.choose(i);
                         } else {
@@ -373,6 +379,52 @@ impl<B: RenderBackend> WebSession<B> {
 
     fn render_frame(&mut self) {
         let (lw, lh) = self.game.logical;
+        let savescreen_reqs = self.vm.take_pending_savescreen();
+
+        // Fulfill SaveScreen requests BEFORE drawing the live frame so each capture
+        // reflects only the objects visible at SaveScreen() time (no ghost menus created
+        // later in the same VM tick, and mem:__workscr.gal is ready on this very frame).
+        if !savescreen_reqs.is_empty() {
+            let all_objects: Vec<Obj> = self
+                .vm
+                .scene
+                .draw_order_with_back()
+                .into_iter()
+                .cloned()
+                .collect();
+            let modal_snapshot = self.vm.modal_menu();
+            for req in savescreen_reqs {
+                let cap_objects: Vec<Obj> = all_objects
+                    .iter()
+                    .filter(|o| req.visible_names.contains(&o.name))
+                    .cloned()
+                    .collect();
+                let cap_modal = modal_snapshot
+                    .as_ref()
+                    .filter(|(name, _)| req.visible_names.contains(name))
+                    .map(|(name, choices)| (name.as_str(), choices.as_slice(), usize::MAX));
+                self.backend.clear(Color::BLACK);
+                draw_scene(
+                    &mut self.backend,
+                    &self.assets,
+                    &mut self.vm,
+                    &cap_objects,
+                    &mut self.gfx,
+                    self.font.as_mut(),
+                    &self.cfg,
+                    Filter::Linear,
+                    (lw, lh),
+                    cap_modal,
+                );
+                if let Some(rgba) = self.backend.read_pixels(lw, lh) {
+                    let path = req.path.clone();
+                    if !self.vm.complete_savescreen(&req, lw, lh, rgba) {
+                        log::warn!("SaveScreen: failed to write {path:?}");
+                    }
+                }
+            }
+        }
+
         let mut ordered_objects: Vec<Obj> = self
             .vm
             .scene
@@ -381,7 +433,29 @@ impl<B: RenderBackend> WebSession<B> {
             .cloned()
             .collect();
         self.vm.append_wipe_incoming(&mut ordered_objects);
-        let savescreen_reqs = self.vm.take_pending_savescreen();
+
+        let modal = self.vm.modal_menu();
+        let modal_interactive = self.vm.modal_menu_interactive();
+        let modal_hover = if modal_interactive
+            && let Some((name, choices)) = &modal
+        {
+            menu_hit_cached(
+                &self.gfx,
+                name,
+                choices,
+                lw,
+                lh,
+                self.mouse.0,
+                self.mouse.1,
+                self.vm.scene.get(name),
+            )
+            .unwrap_or(usize::MAX)
+        } else {
+            usize::MAX
+        };
+        let modal_spec = modal
+            .as_ref()
+            .map(|(name, choices)| (name.as_str(), choices.as_slice(), modal_hover));
 
         self.backend.clear(Color::BLACK);
         draw_scene(
@@ -394,7 +468,15 @@ impl<B: RenderBackend> WebSession<B> {
             &self.cfg,
             Filter::Linear,
             (lw, lh),
+            modal_spec,
         );
+        if modal.is_none()
+            && let Some(old) = self.gfx.menu.take()
+        {
+            for tex in old.textures.into_iter().flatten() {
+                self.backend.destroy_texture(tex);
+            }
+        }
         let presented_names: Vec<String> = ordered_objects
             .iter()
             .filter(|o| {
@@ -405,46 +487,6 @@ impl<B: RenderBackend> WebSession<B> {
             .map(|o| o.name.clone())
             .collect();
         self.vm.scene.mark_presented(&presented_names);
-        if let Some((name, choices)) = self.vm.modal_menu() {
-            let menu_hover = menu_hit_cached(
-                &self.gfx,
-                &name,
-                &choices,
-                lw,
-                lh,
-                self.mouse.0,
-                self.mouse.1,
-                self.vm.scene.get(&name),
-            )
-            .unwrap_or(usize::MAX);
-            draw_menu(
-                &mut self.backend,
-                &self.assets,
-                &self.vm,
-                &mut self.gfx,
-                self.font.as_mut(),
-                &choices,
-                self.vm.scene.get(&name),
-                menu_hover,
-                (lw, lh),
-                Filter::Linear,
-            );
-        } else if let Some(old) = self.gfx.menu.take() {
-            for tex in old.textures.into_iter().flatten() {
-                self.backend.destroy_texture(tex);
-            }
-        }
-
-        if !savescreen_reqs.is_empty()
-            && let Some(rgba) = self.backend.read_pixels(lw, lh)
-        {
-            for req in savescreen_reqs {
-                let path = req.path.clone();
-                if !self.vm.complete_savescreen(&req, lw, lh, rgba.clone()) {
-                    log::warn!("SaveScreen: failed to write {path:?}");
-                }
-            }
-        }
     }
 
     pub fn dispose(&mut self) {

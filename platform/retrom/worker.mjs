@@ -12,6 +12,7 @@ let data = null;
 let stopped = false;
 let paused = false;
 let frames = 0;
+let hasUserInput = false;
 let request = 0;
 let nextTick = 0;
 let syncReaders = [];
@@ -64,7 +65,7 @@ globalThis.livenyanReadAt = (id, offset, out) => {
 
 globalThis.livenyanSaveUserFile = (path, bytes) => {
   if (!store) return;
-  store.write(path, bytes);
+  store.write(path, bytes, {allowProgress: hasUserInput});
   post({type: "status", ...store.status(), frames});
 };
 
@@ -184,7 +185,11 @@ globalThis.onmessage = async (event) => {
     let value;
     switch (message.type) {
       case "input":
-        if (!stopped && engine) engine.input(...message.values);
+        if (!stopped && engine) {
+          const kind = message.values?.[0];
+          if (kind === 2 || kind === 4 || kind === 6) hasUserInput = true;
+          engine.input(...message.values);
+        }
         break;
       case "pause":
         paused = true;

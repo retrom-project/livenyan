@@ -330,8 +330,12 @@ impl Vm {
             };
             return false;
         }
+        let stay = calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none());
+        if stay && !self.eval_bool(c.expr("StopEvent"), false) && !self.queue.is_empty() {
+            self.dispatch_events_from_do_event();
+        }
         self.yielded = true;
-        calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none())
+        stay
     }
 
     pub(crate) fn step_var_new(&mut self, c: &Command, detail: &mut String) {

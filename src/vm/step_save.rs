@@ -65,16 +65,23 @@ impl Vm {
         }
     }
 
-    /// GameSave: escribe el slot con la página, etiqueta y caption del comando.
+    /// GameSave: escribe el slot con la página, etiqueta, caption y snapshot de la VM.
     pub(crate) fn step_game_save(&mut self, c: &Command) -> String {
         let slot = self.eval(c.expr("No")).as_int();
         let page = c.str("Page").unwrap_or_default();
         let label = c.u32("Label").unwrap_or(0);
         let caption = self.eval(c.expr("Caption")).as_str();
         let detail = format!("slot={slot} page={page:?} label={label} caption={caption:?}");
-        if let Err(e) =
-            crate::save::save_game(&self.save_dir, slot, page, label, &caption, &self.globals)
-        {
+        let vm_state = Some(self.encode_snapshot());
+        if let Err(e) = crate::save::save_game_with_state(
+            &self.save_dir,
+            slot,
+            page,
+            label,
+            &caption,
+            &self.globals,
+            vm_state,
+        ) {
             log::error!("GameSave error: {e}");
         }
         detail
@@ -86,9 +93,22 @@ impl Vm {
         *detail = format!("slot={slot}");
         match crate::save::load_game(&self.save_dir, slot) {
             Ok(saved) => {
-                self.globals.extend(saved.globals);
+                let mut restored_full = false;
+                if let Some(state_bytes) = saved.vm_state.as_deref() {
+                    match self.restore_snapshot(state_bytes) {
+                        Ok(()) => restored_full = true,
+                        Err(e) => log::warn!("GameLoad snapshot restore failed: {e}"),
+                    }
+                }
+                if !restored_full {
+                    self.globals.extend(saved.globals);
+                }
                 self.trace(c, detail.clone());
-                if self.goto_script(&saved.page, saved.label, false, String::new(), vec![]) {
+                if !saved.page.is_empty()
+                    && self.goto_script(&saved.page, saved.label, false, String::new(), vec![])
+                {
+                    self.yielded = true;
+                } else if restored_full {
                     self.yielded = true;
                 }
                 true

@@ -335,21 +335,34 @@ impl TextRenderer {
         px: f32,
         images: &HashMap<String, Arc<crate::gal::Image>>,
     ) -> (f32, f32) {
+        self.pen_after_spaced(items, width, px, 0.0, images)
+    }
+
+    /// Pluma al final del texto con `line_space` explícito (`Prop::LINESPACE`).
+    pub fn pen_after_spaced(
+        &mut self,
+        items: &[TextItem],
+        width: f32,
+        px: f32,
+        line_space: f32,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> (f32, f32) {
         let (_, line_h) = self.line_metrics(px);
+        let line_step = (line_h + line_space.max(0.0)).max(1.0);
         let w = width.max(1.0);
         let (mut x, mut y) = (0.0f32, 0.0f32);
         for item in items {
             match item {
                 TextItem::Newline => {
                     x = 0.0;
-                    y += line_h;
+                    y += line_step;
                 }
                 TextItem::Char(text) => {
                     for character in text.chars() {
                         let advance = self.glyph(character, px).advance;
                         if x + advance > w && x > 0.0 {
                             x = 0.0;
-                            y += line_h;
+                            y += line_step;
                         }
                         x += advance;
                     }
@@ -361,7 +374,7 @@ impl TextRenderer {
                     let advance = inline_image_size(image, line_h).0;
                     if x + advance > w && x > 0.0 {
                         x = 0.0;
-                        y += line_h;
+                        y += line_step;
                     }
                     x += advance;
                 }
@@ -500,6 +513,7 @@ impl TextRenderer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_aligned_with_images(
         &mut self,
         items: &[TextItem],
@@ -514,9 +528,42 @@ impl TextRenderer {
         align: u8,
         images: &HashMap<String, Arc<crate::gal::Image>>,
     ) -> Rendered {
+        self.render_aligned_with_images_spaced(
+            items,
+            w,
+            h,
+            px,
+            0.0,
+            color,
+            shadow,
+            shadow_color,
+            border,
+            border_color,
+            align,
+            images,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_aligned_with_images_spaced(
+        &mut self,
+        items: &[TextItem],
+        w: u32,
+        h: u32,
+        px: f32,
+        line_space: f32,
+        color: [u8; 4],
+        shadow: bool,
+        shadow_color: [u8; 4],
+        border: bool,
+        border_color: [u8; 4],
+        align: u8,
+        images: &HashMap<String, Arc<crate::gal::Image>>,
+    ) -> Rendered {
         let (w, h) = (w.max(1), h.max(1));
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         let (ascent, line_h) = self.line_metrics(px);
+        let line_step = (line_h + line_space.max(0.0)).max(1.0);
         let mut line_widths = vec![0.0f32];
         for item in items {
             match item {
@@ -588,7 +635,7 @@ impl TextRenderer {
                 TextItem::Newline => {
                     line += 1;
                     x = line_offset(line);
-                    y += line_h;
+                    y += line_step;
                 }
                 TextItem::Char(s) => {
                     for c in s.chars() {
@@ -596,7 +643,7 @@ impl TextRenderer {
                         if x + g.advance > w as f32 && x > 0.0 {
                             line += 1;
                             x = line_offset(line);
-                            y += line_h;
+                            y += line_step;
                         }
                         if y > h as f32 {
                             break 'outer;
@@ -630,7 +677,7 @@ impl TextRenderer {
                     if x + image_w > w as f32 && x > 0.0 {
                         line += 1;
                         x = line_offset(line);
-                        y += line_h;
+                        y += line_step;
                     }
                     if y > h as f32 {
                         break 'outer;

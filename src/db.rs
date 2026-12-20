@@ -82,6 +82,26 @@ fn db_bool(value: &Value) -> bool {
     value.truthy()
 }
 
+/// LiveMaker TSV text fields encode line breaks as literal `\n`, while Windows
+/// asset paths inside TSV tables use single backslashes (e.g. `グラフィック\...`).
+fn unescape_tsv_cell(cell: &str) -> String {
+    if !cell.contains("\\n") {
+        return cell.to_string();
+    }
+    let lower = cell.to_ascii_lowercase();
+    let looks_like_asset_path = [
+        ".gal", ".ogg", ".wav", ".mp3", ".lcm", ".lsb", ".lpm", ".wmv", ".png", ".bmp", ".txt",
+        ".tsv",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext));
+    if looks_like_asset_path {
+        cell.to_string()
+    } else {
+        cell.replace("\\n", "\n")
+    }
+}
+
 impl Db {
     /// Separa (tabla, resto de args).
     fn split<'a>(&self, a: &'a [Value]) -> (String, &'a [Value]) {
@@ -112,7 +132,10 @@ impl Db {
                 .collect();
         }
         for l in lines {
-            let mut row: Vec<Value> = l.split('\t').map(|s| Value::Str(s.to_string())).collect();
+            let mut row: Vec<Value> = l
+                .split('\t')
+                .map(|s| Value::Str(unescape_tsv_cell(s)))
+                .collect();
             row.resize(t.fields.len(), Value::Empty);
             t.rows.push(row);
         }
@@ -345,6 +368,23 @@ mod tests {
                 &load
             ),
             Some(Value::Str("a".into()))
+        );
+    }
+
+    #[test]
+    fn load_tsv_unescapes_newlines_without_corrupting_asset_paths() {
+        let mut db = Db::default();
+        db.load_tsv(
+            "notice",
+            "No\t内容 cha 500\t画像\r\n0\tline1\\nline2\\nline3\tグラフィック\\new.gal\r\n",
+        );
+        assert_eq!(
+            db.tables["notice"].get(0, "内容"),
+            Value::Str("line1\nline2\nline3".into())
+        );
+        assert_eq!(
+            db.tables["notice"].get(0, "画像"),
+            Value::Str("グラフィック\\new.gal".into())
         );
     }
 }

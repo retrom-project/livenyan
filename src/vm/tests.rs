@@ -2172,3 +2172,220 @@ fn right_click_on_modal_menu_vfs_background_dispatches_during_modal_state() {
         "ONRBTNDOWN on modal menu parent must dispatch while State::Menu is active"
     );
 }
+
+#[test]
+fn suspended_modal_menu_allows_save_memo_edit_assign_temp_and_ok_button() {
+    let mut vm = fixture_vm();
+    vm.assign("__セーブメモ", Value::Str("メモ初期値".into()));
+    assert_eq!(
+        vm.call_engine(Func::ASSIGNTEMP, &[Value::Str("__セーブメモ".into())], &[]),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Str("メモ初期値".into())));
+
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["1. --".into()],
+        values: vec!["1. --".into()],
+        var: "選択値".into(),
+    });
+    assert!(
+        !vm.modal_menu_interactive(),
+        "IGNOREMOUSE=1 modal menu must not steal input from child dialogs"
+    );
+
+    vm.scene.create(
+        "セーブメモエディット0",
+        Kind::Edit,
+        HashMap::from([(Prop::TEXT, Value::Str("メモ初期値".into()))]),
+    );
+    vm.active_component = "セーブメモエディット0".into();
+    assert_eq!(vm.active_edit_name(), Some("セーブメモエディット0"));
+
+    vm.scene.create(
+        "セーブメモOK",
+        Kind::Button,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(200)),
+            (Prop::TOP, Value::Int(200)),
+            (Prop::WIDTH, Value::Int(80)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(220.0, 215.0, false);
+    vm.dispatch_events();
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.sender.as_deref()),
+        Some("セーブメモOK"),
+        "child dialog OK button must dispatch while parent menu is IGNOREMOUSE=1"
+    );
+}
+
+#[test]
+fn savescreen_snapshots_only_objects_visible_before_menu_creation() {
+    let mut vm = fixture_vm();
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.create(
+        "メッセージボックス土台",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str(ROOT.into()))]),
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::SAVESCREEN,
+            &[Value::Str("mem:__workscr.gal".into())],
+            &[]
+        ),
+        Some(Value::Bool(true))
+    );
+    vm.scene.create("システムメニュー", Kind::Menu, HashMap::new());
+    let req = vm.take_pending_savescreen().pop().unwrap();
+    assert!(req.visible_names.contains("背景"));
+    assert!(!req.visible_names.contains("メッセージボックス土台"));
+    assert!(!req.visible_names.contains("システムメニュー"));
+}
+
+#[test]
+fn createcg_uses_arg6_priority_for_draw_order() {
+    let mut vm = fixture_vm();
+    // Logo created BEFORE background, but with priority 1300 > 0 (like Diana title).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "ロゴ".into(),
+            "$FFFFFF".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "1300".into(),
+            "".into(),
+            "0".into(),
+        ],
+    );
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "メインメニュー".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "0".into(),
+            "".into(),
+            "0".into(),
+        ],
+    );
+    let order: Vec<&str> = vm.scene.draw_order().into_iter().map(|o| o.name.as_str()).collect();
+    let logo_pos = order.iter().position(|n| *n == "ロゴ").unwrap();
+    let bg_pos = order.iter().position(|n| *n == "メインメニュー").unwrap();
+    assert_eq!(vm.scene.get("ロゴ").unwrap().int(Prop::PRIORITY, -1), 1300);
+    assert_eq!(vm.scene.get("メインメニュー").unwrap().int(Prop::PRIORITY, -1), 0);
+    assert!(logo_pos > bg_pos, "higher priority CREATECG must draw on top");
+}
+
+#[test]
+fn tpword_condition_filters_history_only_glyphs_from_main_box() {
+    use crate::lsb::tpword::{Glyph, TpWord};
+    let mut vm = fixture_vm();
+    vm.history_max = 10;
+    vm.scene.create("メッセージボックス", Kind::Message, HashMap::new());
+    let tw = TpWord {
+        version: 105,
+        decorators: vec![],
+        conditions: vec!["".into(), "履歴用メッセージボックス".into()],
+        links: vec![],
+        body: vec![
+            Glyph::Char {
+                ch: "▶".into(),
+                decorator: 0,
+                link: -1,
+                speed: 0,
+                condition: 1,
+            },
+            Glyph::Char {
+                ch: "あ".into(),
+                decorator: 0,
+                link: -1,
+                speed: 0,
+                condition: 0,
+            },
+        ],
+    };
+    vm.run_text("メッセージボックス", &tw, false, true, false);
+    vm.update(1000.0, 5000);
+    let main_text = vm.scene.get("メッセージボックス").unwrap().str(Prop::TEXT);
+    assert_eq!(main_text, "あ", "history-only glyph must not appear in main box");
+    let hist_text: String = vm
+        .history
+        .back()
+        .unwrap()
+        .text
+        .iter()
+        .filter_map(|it| match it {
+            TextItem::Char(c) => Some(c.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hist_text, "▶あ", "history-only glyph must be preserved in backlog");
+}
+
+#[test]
+fn vm_snapshot_roundtrip_restores_stack_scene_arrays_and_keeps_live_status() {
+    let mut vm = fixture_vm();
+    vm.globals.insert("章番号".into(), Value::Int(3));
+    vm.global_scopes.insert("章番号".into(), 0);
+    vm.globals.insert(
+        "持ち物".into(),
+        Value::Array(vec![Value::Str("鍵".into()), Value::Int(42)]),
+    );
+    vm.global_scopes.insert("持ち物".into(), 0);
+    vm.globals.insert("ステータス最終セーブ番号".into(), Value::Int(0));
+    vm.global_scopes.insert("ステータス最終セーブ番号".into(), 3);
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([(Prop::TEXT, Value::Str("セーブ時点の台詞".into()))]),
+    );
+    vm.scene.get_mut("メッセージボックス").unwrap().text = vec![
+        TextItem::Char("セ".into()),
+        TextItem::Char("ー".into()),
+        TextItem::Char("ブ".into()),
+    ];
+    let snap = vm.encode_snapshot();
+
+    let mut vm2 = fixture_vm();
+    vm2.globals.insert("ステータス最終セーブ番号".into(), Value::Int(7));
+    vm2.global_scopes.insert("ステータス最終セーブ番号".into(), 3);
+    vm2.restore_snapshot(&snap).expect("restore snapshot");
+
+    assert_eq!(vm2.globals.get("章番号"), Some(&Value::Int(3)));
+    assert_eq!(
+        vm2.globals.get("持ち物"),
+        Some(&Value::Array(vec![Value::Str("鍵".into()), Value::Int(42)]))
+    );
+    assert_eq!(
+        vm2.globals.get("ステータス最終セーブ番号"),
+        Some(&Value::Int(7)),
+        "scope-3 status globals must keep their live values across GameLoad"
+    );
+    let mb = vm2.scene.get("メッセージボックス").expect("restored message box");
+    assert_eq!(mb.str(Prop::TEXT), "セーブ時点の台詞");
+    assert_eq!(mb.text.len(), 3);
+}

@@ -361,7 +361,78 @@ pub fn prop_of(v: &Value) -> Option<u8> {
     }
 }
 
+pub(crate) struct ObjSnapshot {
+    pub obj: Obj,
+    pub archived: bool,
+    pub born: u64,
+    pub presented: bool,
+}
+
+pub(crate) struct SceneSnapshot {
+    pub live: Vec<ObjSnapshot>,
+    pub gone: Vec<(String, Kind, HashMap<u8, Value>)>,
+    pub root_props: HashMap<u8, Value>,
+    pub cohort: u64,
+    pub seq: u64,
+}
+
 impl Scene {
+    pub(crate) fn snapshot(&self) -> SceneSnapshot {
+        let mut live = Vec::new();
+        let mut gone = Vec::new();
+        for (name, slot) in &self.slots {
+            match slot {
+                Slot::Live(o) => live.push(ObjSnapshot {
+                    obj: o.clone(),
+                    archived: o.archived,
+                    born: o.born,
+                    presented: o.presented,
+                }),
+                Slot::Gone { kind, props } => gone.push((name.clone(), *kind, props.clone())),
+            }
+        }
+        SceneSnapshot {
+            live,
+            gone,
+            root_props: self.root.props.clone(),
+            cohort: self.cohort,
+            seq: self.seq,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snap: SceneSnapshot) {
+        self.slots.clear();
+        self.motions.clear();
+        self.root = Obj::blank(ROOT.to_string(), Kind::Other(0), 0, snap.root_props);
+        self.cohort = snap.cohort;
+        self.seq = snap.seq;
+        for item in snap.live {
+            let mut o = item.obj;
+            o.archived = item.archived;
+            o.born = item.born;
+            o.presented = item.presented;
+            self.slots.insert(o.name.clone(), Slot::Live(o));
+        }
+        for (name, kind, props) in snap.gone {
+            self.slots.insert(name, Slot::Gone { kind, props });
+        }
+    }
+
+    pub(crate) fn obj_meta(o: &Obj) -> (bool, u64, bool) {
+        (o.archived, o.born, o.presented)
+    }
+
+    pub(crate) fn obj_with_meta(mut o: Obj, archived: bool, born: u64, presented: bool) -> Obj {
+        o.archived = archived;
+        o.born = born;
+        o.presented = presented;
+        o
+    }
+
+    pub(crate) fn blank_obj(name: String, kind: Kind, seq: u64, props: HashMap<u8, Value>) -> Obj {
+        Obj::blank(name, kind, seq, props)
+    }
+
     fn live_ref(&self, name: &str) -> Option<&Obj> {
         match self.slots.get(name) {
             Some(Slot::Live(obj)) => Some(obj),

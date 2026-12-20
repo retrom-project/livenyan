@@ -22,6 +22,7 @@ mod media;
 mod menu;
 mod screen;
 mod slider;
+mod snapshot;
 mod step_flow;
 mod step_media;
 mod step_menu;
@@ -431,6 +432,8 @@ pub struct Vm {
     vfs_image_cache: std::cell::RefCell<HashMap<String, std::sync::Arc<crate::gal::Image>>>,
     /// Tamaño lógico de presentación de texturas SaveScreen almacenadas a tamaño del target.
     vfs_layout: HashMap<String, (u32, u32)>,
+    /// Variable temporal de sistema `@Temp` (`AssignTemp`).
+    temp_val: Value,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -439,6 +442,8 @@ pub struct SaveScreenRequest {
     pub path: String,
     pub resample_w: u32,
     pub resample_h: u32,
+    /// Objetos visibles de la superficie delantera en el instante de `SaveScreen`.
+    pub visible_names: HashSet<String>,
 }
 
 /// Override de velocidad de texto desde tags LiveNovel.
@@ -816,7 +821,25 @@ impl Vm {
             pending_savescreen: Vec::new(),
             vfs_image_cache: std::cell::RefCell::new(HashMap::new()),
             vfs_layout: HashMap::new(),
+            temp_val: Value::Empty,
         };
+        // Seed scope-3 status globals from the project's `.lpb` settings table
+        // (e.g., `ステータス最終セーブ番号 = -1`, `StatusBGMVolume = 1000`, etc.)
+        // before any scripts or `statussavedata` load override them.
+        if let Some(lpb_name) = vm
+            .assets
+            .data()
+            .names()
+            .into_iter()
+            .find(|n| n.to_ascii_lowercase().ends_with(".lpb"))
+            && let Ok(bytes) = vm.assets.data().read(&lpb_name)
+            && let Ok(project) = crate::game::parse_lpb(&bytes)
+        {
+            for (k, v) in project.initial_globals {
+                vm.global_scopes.insert(k.clone(), 3);
+                vm.globals.insert(k, v);
+            }
+        }
         vm.prefetch_from(&script, 0);
         vm.frames.push(Frame {
             script,
@@ -1087,8 +1110,17 @@ impl Vm {
         }
     }
 
+    /// True when the active modal menu is currently interactive (not suspended via `IGNOREMOUSE`).
+    pub fn modal_menu_interactive(&self) -> bool {
+        self.modal_menu().is_some_and(|(name, _)| {
+            self.scene
+                .get(&name)
+                .is_some_and(|o| !o.ignores_mouse(crate::scene::MouseHit::Left))
+        })
+    }
+
     pub fn active_edit_name(&self) -> Option<&str> {
-        if matches!(self.state, State::Menu { .. }) {
+        if self.modal_menu_interactive() {
             return None;
         }
         let name = self.active_component.as_str();
@@ -1414,8 +1446,11 @@ impl Vm {
     /// evento delante no puede tapar el `ONSELECT`/`ONOPENING`: si no, los clics
     /// se acumulan y salen todos al cerrar.
     fn menu_is_modal(&self) -> bool {
-        if matches!(self.state, State::Menu { .. }) {
-            return true;
+        if let State::Menu { name, .. } = &self.state {
+            return self.scene.get(name).is_some_and(|o| {
+                self.scene.effective_visible(o)
+                    && !o.ignores_mouse(crate::scene::MouseHit::Left)
+            });
         }
         let names: Vec<String> = self
             .modal_menus
@@ -1425,7 +1460,13 @@ impl Vm {
                 _ => None,
             })
             .collect();
-        names.iter().any(|name| self.menu_still_modal(name))
+        names.iter().any(|name| {
+            self.menu_still_modal(name)
+                && self
+                    .scene
+                    .get(name)
+                    .is_some_and(|o| !o.ignores_mouse(crate::scene::MouseHit::Left))
+        })
     }
 
     fn modal_menu_tree_contains(&self, object: &str) -> bool {
@@ -1508,12 +1549,13 @@ impl Vm {
         if !self.promote_menu_event() {
             return;
         }
+        let menu_blocking = self.menu_is_modal();
         let menu_event = self
             .queue
             .front()
             .is_some_and(|event| self.event_runs_during_menu(event));
         if matches!(self.state, State::Ended)
-            || (matches!(self.state, State::Menu { .. }) && !menu_event)
+            || (matches!(self.state, State::Menu { .. }) && menu_blocking && !menu_event)
             || self.frames.len() > 200
         {
             return;
@@ -2337,6 +2379,7 @@ impl Vm {
             "@WheelUp" => Value::Bool(self.wheel_up),
             "@WheelDown" => Value::Bool(self.wheel_down),
             "@SelStr" => self.selected_string.clone(),
+            "@Temp" => self.temp_val.clone(),
             "@ActiveCompo" => Value::Str(self.active_component.clone()),
             "@LClick" => Value::Bool(self.mouse_left_click),
             "@RClick" => Value::Bool(self.mouse_right_click),

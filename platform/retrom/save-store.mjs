@@ -43,6 +43,7 @@ export class SaveStore {
     this.slotRevision = 0;
     this.acknowledgedSlotRevision = snapshot ? 0 : null;
     this.exportedSlotRevisions = new Map();
+    this.hasProgress = false;
     if (!snapshot) return;
     if (
       snapshot.format !== SAVE_FORMAT ||
@@ -70,6 +71,7 @@ export class SaveStore {
       this.files.set(path, bytes);
     }
     this.check();
+    this.hasProgress = this.hasSlots();
   }
 
   check() {
@@ -87,7 +89,8 @@ export class SaveStore {
     return false;
   }
 
-  write(path, bytes) {
+  write(path, bytes, options = undefined) {
+    const allowProgress = options?.allowProgress ?? true;
     path = savePath(path);
     const previous = this.files.get(path);
     const copy = bytes.slice();
@@ -105,10 +108,14 @@ export class SaveStore {
       else this.files.delete(path);
       throw error;
     }
+    if (!allowProgress) {
+      return;
+    }
     if (isSlotSave(path)) {
+      this.hasProgress = this.hasSlots();
       this.revision += 1;
       this.slotRevision += 1;
-    } else if (this.hasSlots()) {
+    } else if (this.hasProgress) {
       this.revision += 1;
     }
   }
@@ -118,16 +125,17 @@ export class SaveStore {
     const previous = this.files.get(path);
     if (this.files.delete(path)) {
       if (previous && isSlotSave(path)) {
+        this.hasProgress = this.hasSlots();
         this.revision += 1;
         this.slotRevision += 1;
-      } else if (this.hasSlots()) {
+      } else if (this.hasProgress) {
         this.revision += 1;
       }
     }
   }
 
   status() {
-    const progress = this.hasSlots();
+    const progress = this.hasProgress;
     return {
       progress,
       revision: String(this.revision),

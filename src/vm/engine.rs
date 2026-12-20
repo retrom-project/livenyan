@@ -22,6 +22,16 @@ impl Env for Vm {
     fn call_engine(&mut self, f: u8, a: &[Value], raw: &[Param]) -> Option<Value> {
         let s = |i: usize| a.get(i).map(|v| v.as_str()).unwrap_or_default();
         Some(match f {
+            Func::ASSIGNTEMP => {
+                let name = s(0);
+                let value = self
+                    .lookup(&name)
+                    .cloned()
+                    .or_else(|| self.system_var(&name))
+                    .unwrap_or_default();
+                self.temp_val = value;
+                Value::Bool(true)
+            }
             Func::GETITEM => {
                 let index = a
                     .get(1)

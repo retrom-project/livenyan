@@ -62,11 +62,36 @@ impl Vm {
         } else {
             self.opts.screen
         };
+        let is_root_parked = |name: &str| {
+            let mut cur = name.to_string();
+            for _ in 0..64 {
+                let Some(obj) = self.scene.get(&cur) else {
+                    break;
+                };
+                let parent = obj.str(Prop::PARENT);
+                if parent == ROOT {
+                    return true;
+                }
+                if parent.is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+            false
+        };
+        let visible_names: HashSet<String> = self
+            .scene
+            .draw_order()
+            .into_iter()
+            .filter(|o| self.scene.effective_visible(o) && !is_root_parked(&o.name))
+            .map(|o| o.name.clone())
+            .collect();
         self.vfs_layout.insert(path.clone(), layout);
         self.pending_savescreen.push(SaveScreenRequest {
             path,
             resample_w: rw,
             resample_h: rh,
+            visible_names,
         });
         true
     }

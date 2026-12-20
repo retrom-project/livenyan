@@ -94,8 +94,27 @@ impl Vm {
         if let Some(object) = self.scene.get_mut(target) {
             object.ended_unnotified = false;
         }
+        let condition_str = |cond: i32| -> &str {
+            if cond < 0 {
+                ""
+            } else {
+                tw.conditions
+                    .get(cond as usize)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            }
+        };
+        let matches_live = |cond: i32| -> bool {
+            let s = condition_str(cond);
+            s.is_empty() || s == target
+        };
+        let matches_history = |cond: i32| -> bool {
+            let s = condition_str(cond);
+            s.is_empty() || s == target || s.contains("履歴")
+        };
         let mut plan: Vec<Pending> = vec![];
         let mut cur: Vec<TextItem> = vec![];
+        let mut history_items: Vec<TextItem> = vec![];
         let flush = |plan: &mut Vec<Pending>, cur: &mut Vec<TextItem>| {
             if !cur.is_empty() {
                 plan.push(Pending::Text {
@@ -104,10 +123,22 @@ impl Vm {
                 });
             }
         };
-        let has_chars = tw.body.iter().any(|g| matches!(g, Glyph::Char { .. }));
+        let has_chars = tw.body.iter().any(|g| {
+            matches!(
+                g,
+                Glyph::Char { condition, .. } if matches_live(*condition)
+            )
+        });
         for g in &tw.body {
             match g {
-                Glyph::Char { ch, .. } => cur.push(TextItem::Char(ch.clone())),
+                Glyph::Char { ch, condition, .. } => {
+                    if matches_live(*condition) {
+                        cur.push(TextItem::Char(ch.clone()));
+                    }
+                    if keep_history && matches_history(*condition) {
+                        history_items.push(TextItem::Char(ch.clone()));
+                    }
+                }
                 Glyph::Var { name, .. } => {
                     let v = self.lookup(name).cloned().unwrap_or_default().as_str();
                     let displayed = self
@@ -115,10 +146,21 @@ impl Vm {
                         .get(&crate::text_export::menu_item_id(&v))
                         .map(String::as_str)
                         .unwrap_or(&v);
-                    cur.extend(displayed.chars().map(|c| TextItem::Char(c.to_string())));
+                    for c in displayed.chars() {
+                        let item = TextItem::Char(c.to_string());
+                        cur.push(item.clone());
+                        if keep_history {
+                            history_items.push(item);
+                        }
+                    }
                 }
                 Glyph::Return { kind } => match *kind {
-                    brk::LINE => cur.push(TextItem::Newline),
+                    brk::LINE => {
+                        cur.push(TextItem::Newline);
+                        if keep_history {
+                            history_items.push(TextItem::Newline);
+                        }
+                    }
                     // <PS> sin letras (solo tags CG/audio): no es pausa de lectura.
                     brk::PAUSE if !has_chars => {
                         flush(&mut plan, &mut cur);
@@ -161,13 +203,28 @@ impl Vm {
                     flush(&mut plan, &mut cur);
                     plan.push(Pending::Notify(event.clone()));
                 }
-                Glyph::Img { src, align } => {
+                Glyph::Img {
+                    src,
+                    align,
+                    condition,
+                } => {
+                    let live = matches_live(*condition);
+                    let hist = keep_history && matches_history(*condition);
+                    if !live && !hist {
+                        continue;
+                    }
                     if let Some(source) = self.assets.data().resolve(src, IMAGE_EXTS) {
                         self.assets.request(&source);
-                        cur.push(TextItem::Image {
+                        let item = TextItem::Image {
                             source,
                             align: *align,
-                        });
+                        };
+                        if live {
+                            cur.push(item.clone());
+                        }
+                        if hist {
+                            history_items.push(item);
+                        }
                     } else {
                         self.warn(
                             &format!("inline-image:{src}"),
@@ -200,21 +257,12 @@ impl Vm {
             log::debug!("TextIns {target}: {} glyphs, tags {tags:?}", tw.body.len());
         }
         if keep_history {
-            let entry = plan
-                .iter()
-                .filter_map(|pending| match pending {
-                    Pending::Text { items, .. } => Some(items.as_slice()),
-                    Pending::Clear | Pending::Click | Pending::Pause | Pending::Notify(_) => None,
-                })
-                .flatten()
-                .cloned()
-                .collect();
             let page = self
                 .frames
                 .last()
                 .map(|frame| frame.script.name.clone())
                 .unwrap_or_default();
-            self.append_history(page, entry);
+            self.append_history(page, history_items);
         }
         self.start_play(target, plan);
         if wait
