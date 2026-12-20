@@ -2389,3 +2389,82 @@ fn vm_snapshot_roundtrip_restores_stack_scene_arrays_and_keeps_live_status() {
     assert_eq!(mb.str(Prop::TEXT), "セーブ時点の台詞");
     assert_eq!(mb.text.len(), 3);
 }
+
+#[test]
+fn load_cabinet_and_named_flip_restores_gameplay_and_deletes_tmpscreen() {
+    let mut vm = fixture_vm();
+    // Create gameplay background in cohort 1 and move it into a cabinet via SaveCabinet.
+    vm.scene.set_cohort(1);
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.mark_back("背景");
+    use crate::lsb::Field;
+    let save_cab = Command {
+        kind: CmdType::SaveCabinet as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![
+            (
+                "components".into(),
+                Field::Props(vec![(
+                    Prop::NAME,
+                    literal(Param::Str("キャビネット".into())),
+                )]),
+            ),
+            ("Act".into(), Field::Expr(int_expr(1))),
+            ("Targets".into(), Field::Exprs(vec![])),
+        ],
+    };
+    vm.step_cabinet(CmdType::SaveCabinet, &save_cab);
+    assert!(vm.scene.get("背景").is_none());
+
+    // Simulate GameLoad post-load callback (ロード後コール):
+    // LoadCabinet unpacks 背景 to back, ImgNew creates __tmpscreen in the SAME cohort,
+    // then Flip(Act=0, Targets=["__tmpscreen"], Delete=true) fades out & deletes __tmpscreen
+    // while bringing 背景 back to the front surface!
+    vm.scene.set_cohort(4);
+    let load_cab = Command {
+        kind: CmdType::LoadCabinet as u8,
+        ..save_cab
+    };
+    vm.step_cabinet(CmdType::LoadCabinet, &load_cab);
+    assert!(vm.scene.on_back("背景"));
+    vm.scene.create("__tmpscreen", Kind::Image, HashMap::new());
+
+    let flip = flip_command(0, 0, true, 1, &["__tmpscreen"]);
+    vm.step_flip(&flip);
+
+    assert!(
+        vm.scene.get("__tmpscreen").is_none(),
+        "__tmpscreen target must be deleted by Flip(Act=0, Delete=1)"
+    );
+    assert!(
+        vm.scene.get("背景").is_some() && !vm.scene.on_back("背景"),
+        "LoadCabinet-restored gameplay object must be visible on the front surface"
+    );
+}
+
+#[test]
+fn root_exit_stays_alive_when_interactive_buttons_remain() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "了承ボタン",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(120)),
+            (Prop::HEIGHT, Value::Int(40)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    // Returning from the sole root frame should NOT end the VM while an interactive button exists.
+    assert_eq!(vm.frames.len(), 1);
+    vm.do_return(Value::Bool(true));
+    assert!(vm.frames.is_empty());
+    assert!(!vm.ended(), "VM must stay in idle event loop while buttons exist");
+    vm.update(100.0, 100);
+    assert!(!vm.ended());
+}

@@ -715,7 +715,27 @@ impl Vm {
     }
 
     fn script_can_step(&self) -> bool {
-        matches!(self.state, State::Running | State::Menu { .. })
+        !self.frames.is_empty() && matches!(self.state, State::Running | State::Menu { .. })
+    }
+
+    fn has_interactive_event_handlers(&self) -> bool {
+        if !self.queue.is_empty() || !self.timers.is_empty() {
+            return true;
+        }
+        const PROPS: &[u8] = &[
+            Prop::ONLBTNUP,
+            Prop::ONLBTNDOWN,
+            Prop::ONRBTNUP,
+            Prop::ONRBTNDOWN,
+            Prop::ONNOTIFY,
+            Prop::ONSELECT,
+            Prop::ONKEYDOWN,
+            Prop::ONKEYUP,
+        ];
+        self.scene.live().any(|o| {
+            self.scene.effective_visible(o)
+                && PROPS.iter().any(|&p| !o.str(p).trim().is_empty())
+        })
     }
 
     /// Menú que debe recibir el clic: el estado modal, o el que quedó abierto
@@ -2167,7 +2187,12 @@ impl Vm {
     fn do_return(&mut self, v: Value) {
         let f = self.frames.pop();
         if self.frames.is_empty() {
-            self.state = State::Ended;
+            if !self.has_interactive_event_handlers() {
+                self.state = State::Ended;
+            } else {
+                self.state = State::Running;
+                self.reapply_modal_menu();
+            }
             return;
         }
         if let Some(f) = f {

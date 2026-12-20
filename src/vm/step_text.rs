@@ -207,7 +207,11 @@ impl Vm {
         } else {
             shown
                 .iter()
-                .filter(|name| self.scene.born(name) == frame && !self.scene.was_presented(name))
+                .filter(|name| {
+                    self.scene.born(name) == frame
+                        && !self.scene.was_presented(name)
+                        && (stay || !flip_specified(&self.scene, name, targets))
+                })
                 .cloned()
                 .collect()
         };
@@ -248,7 +252,11 @@ impl Vm {
             .into_iter()
             .filter(|name| {
                 !fresh_set.contains(name)
-                    && (self.scene.born(name) != frame || self.scene.was_presented(name))
+                    && (self.scene.born(name) != frame
+                        || self.scene.was_presented(name)
+                        || (!stay
+                            && !targets.is_empty()
+                            && flip_specified(&self.scene, name, targets)))
             })
             .filter(|name| {
                 let selected = flip_specified(&self.scene, name, targets);

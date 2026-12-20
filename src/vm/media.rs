@@ -30,7 +30,7 @@ fn message_text_string(items: &[TextItem]) -> String {
     for item in items {
         match item {
             TextItem::Char(ch) => s.push_str(ch),
-            TextItem::Newline => s.push('\n'),
+            TextItem::Newline => s.push_str("\r\n"),
             TextItem::Image { .. } => {}
         }
     }
@@ -41,6 +41,9 @@ fn estimate_message_pen(text: &str, draw_h: f64, line_step: f64, max_w: f64) -> 
     let mut line_w = 0.0f64;
     let mut caret_y = 0.0f64;
     for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
         if ch == '\n' {
             caret_y += line_step;
             line_w = 0.0;

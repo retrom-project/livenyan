@@ -218,6 +218,7 @@ fn draw_edit_text<B: RenderBackend>(
     if stale {
         let items: Vec<TextItem> = text
             .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
             .map(|c| TextItem::Char(c.to_string()))
             .collect();
         let img = font.render(&items, width, height, px, color, false);

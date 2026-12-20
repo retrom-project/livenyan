@@ -46,20 +46,24 @@ impl Vm {
         } else {
             let objs = self.cabinets.remove(&cab).unwrap_or_default();
             let mut keep = vec![];
-            let mut n = 0;
+            let mut restored = std::collections::HashSet::new();
             for o in objs {
                 let want = targets.is_empty() || targets.contains(&o.name) != act;
                 if want {
                     let name = o.name.clone();
                     self.scene.put(o);
                     self.scene.mark_back(&name);
-                    n += 1;
+                    restored.insert(name);
                 } else {
                     keep.push(o);
                 }
             }
             if !keep.is_empty() {
                 self.cabinets.insert(cab.clone(), keep);
+            }
+            let n = restored.len();
+            if !restored.is_empty() {
+                self.plates.push(restored);
             }
             format!("{cab:?} restored {n}")
         }
