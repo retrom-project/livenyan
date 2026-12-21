@@ -92,10 +92,11 @@ impl Vm {
             Some(file) => {
                 self.assets.request(&file);
                 if !paused {
+                    let effective = if self.sound_on { gain } else { 0.0 };
                     self.events.push(Event::PlaySound {
                         channel: ch.clone(),
                         file: file.clone(),
-                        volume: gain,
+                        volume: effective,
                         repeat,
                     });
                 }
@@ -131,10 +132,11 @@ impl Vm {
             let repeat = o.get(Prop::REPEAT).is_some_and(|v| v.truthy());
             if let Some(file) = self.assets.data().resolve(&src, SOUND_EXTS) {
                 self.assets.request(&file);
+                let effective = if self.sound_on { vol } else { 0.0 };
                 self.events.push(Event::PlaySound {
                     channel: t.clone(),
                     file: file.clone(),
-                    volume: vol,
+                    volume: effective,
                     repeat,
                 });
                 if let Some(obj) = self.scene.get_mut(&t) {

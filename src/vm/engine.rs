@@ -157,8 +157,19 @@ impl Env for Vm {
                         }
                     }
                     Some(layer_type) => {
-                        self.scene
-                            .list_components(layer_type, parent.as_deref(), recursive)
+                        if let Some(p) = parent.as_deref()
+                            && let Some(cab_objs) = self.cabinets.get(p)
+                        {
+                            let lt_none = crate::scene::LayerType::None as u8;
+                            cab_objs
+                                .iter()
+                                .filter(|o| layer_type == lt_none || o.layer_type == layer_type)
+                                .map(|o| o.name.clone())
+                                .collect()
+                        } else {
+                            self.scene
+                                .list_components(layer_type, parent.as_deref(), recursive)
+                        }
                     }
                 };
                 let n = list.len() as i64;

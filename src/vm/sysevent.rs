@@ -548,23 +548,55 @@ impl Vm {
                         return;
                     }
                 };
-                let repeat = if mode.eq_ignore_ascii_case("REPEAT") {
-                    true
-                } else if mode.eq_ignore_ascii_case("NORMAL") {
-                    false
-                } else {
-                    log::warn!("PLAYSND on {boxname}: unsupported mode {mode:?}");
-                    return;
+                let mode_upper = mode.trim().to_ascii_uppercase();
+                let (repeat, wait_mode, click_skips) = match mode_upper.as_str() {
+                    "REPEAT" => (true, false, false),
+                    "NORMAL" | "" => (false, false, false),
+                    "WAIT" => (false, true, false),
+                    "WAITCLICK" | "CLICK" => (false, true, true),
+                    _ if mode_upper.starts_with("WAIT") => (false, true, false),
+                    _ => {
+                        log::warn!("PLAYSND on {boxname}: unsupported mode {mode:?}");
+                        return;
+                    }
                 };
                 match resolve_system_sound(self.assets.data(), src) {
                     Some(file) => {
                         self.assets.request(&file);
+                        let gain = volume_gain(volume);
+                        let effective = if self.sound_on { gain } else { 0.0 };
+                        let mut props = HashMap::new();
+                        props.insert(Prop::NAME, Value::Str(channel.clone()));
+                        props.insert(Prop::SOURCE, Value::Str(file.clone()));
+                        props.insert(Prop::VOLUME, Value::Int(volume.round() as i64));
+                        props.insert(Prop::REPEAT, Value::Bool(repeat));
+                        props.insert(Prop::PAUSED, Value::Bool(false));
+                        props.insert(Prop::ANIPAUSED, Value::Bool(false));
+                        props.insert(Prop::AUTOSCRAP, Value::Bool(!repeat));
+                        props.insert(Prop::PLAYING, Value::Bool(true));
+                        self.clear_clock(channel);
+                        self.scene.create(
+                            channel,
+                            Kind::Other(crate::lsb::CmdType::Sound as u8),
+                            props,
+                        );
+                        if let Some(o) = self.scene.get_mut(channel) {
+                            o.layer_type = crate::scene::LayerType::Sound as u8;
+                        }
                         self.events.push(Event::PlaySound {
                             channel: channel.clone(),
-                            file,
-                            volume: volume_gain(volume),
+                            file: file.clone(),
+                            volume: effective,
                             repeat,
                         });
+                        self.start_sound_clock(channel, Some(file), gain, repeat, false);
+                        if wait_mode && !self.skip && !self.opts.trace {
+                            let deadline = self.now + 3_600_000.0;
+                            if let Some(playback) = self.play_mut(boxname) {
+                                playback.wait_for = Some((channel.clone(), deadline));
+                                playback.click_skips_wait = click_skips;
+                            }
+                        }
                     }
                     None => self.warn(
                         &format!("snd:{src}"),
@@ -590,14 +622,26 @@ impl Vm {
                     None => 0,
                 };
                 if duration_ms == 0 {
+                    self.clear_clock(channel);
                     self.events.push(Event::StopSound {
                         channel: channel.clone(),
                     });
+                    if self
+                        .scene
+                        .get(channel)
+                        .is_some_and(|o| o.kind == Kind::Other(crate::lsb::CmdType::Sound as u8))
+                    {
+                        self.scrap_component(channel);
+                    }
                 } else {
                     self.events.push(Event::FadeSound {
                         channel: channel.clone(),
                         duration_ms,
                     });
+                    let deadline = self.now + duration_ms as f64;
+                    if let Some(super::Clock::Sound(sound)) = self.clocks.get_mut(channel) {
+                        sound.stop_at_ms = Some(deadline);
+                    }
                 }
             }
             // script.html: ms/carácter; ABSOLUTE ON ignora la opción del jugador.
@@ -760,12 +804,70 @@ impl Vm {
                     }
                 }
             }
+            "CHGVOL" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params)
+                    && let Some(channel) = args.first().filter(|c| !c.is_empty())
+                {
+                    let target_vol = args
+                        .get(1)
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(1000.0);
+                    let time_ms = args
+                        .get(2)
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    if time_ms <= 0.0 {
+                        self.apply_set_prop(
+                            channel,
+                            Prop::VOLUME,
+                            Value::Int(target_vol.round() as i64),
+                        );
+                    } else if let Some(o) = self.scene.get(channel) {
+                        let from = o.int(Prop::VOLUME, 1000) as f64;
+                        self.scene.add_motion(Motion {
+                            name: None,
+                            obj: channel.clone(),
+                            prop: Prop::VOLUME,
+                            from,
+                            to: target_vol,
+                            start: self.now,
+                            dur: time_ms,
+                            soft: false,
+                            move_type: 0,
+                            is_prop_motion: false,
+                        });
+                    }
+                }
+            }
+            "PAUSEMEDIA" | "RESUMEMEDIA" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params)
+                    && let Some(target) = args.first().filter(|t| !t.is_empty())
+                {
+                    let pause = name == "PAUSEMEDIA";
+                    self.apply_set_prop(target, Prop::PAUSED, Value::Bool(pause));
+                    self.apply_set_prop(target, Prop::ANIPAUSED, Value::Bool(pause));
+                }
+            }
+            "MOTION" | "NAMELABEL" | "FACE" | "CGCHARNEW" | "CGCHARCHG" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                self.fire(boxname, Prop::ONNOTIFY, params);
+            }
             "" => {}
             _ => {
-                self.warn(
-                    &format!("unimpl:text sysevent {name}"),
-                    &format!("system text event {name} not implemented (ignored)"),
-                );
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params) {
+                    self.warn(
+                        &format!("unimpl:text sysevent {name}"),
+                        &format!("system text event {name} not implemented (ignored)"),
+                    );
+                }
             }
         }
     }

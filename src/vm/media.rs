@@ -431,6 +431,10 @@ impl Vm {
             || self
                 .cinema(name)
                 .is_some_and(|movie| self.now < movie.started_at + movie.duration_ms)
+            || matches!(
+                self.clocks.get(name),
+                Some(Clock::Sound(sound)) if !sound.repeat && sound.playing
+            )
             || (!repeat
                 && (self
                     .video_of(name)
@@ -1178,9 +1182,10 @@ impl Vm {
 
             if sound.playing && (sound.volume - volume).abs() > 1e-4 {
                 sound.volume = volume;
+                let effective = if self.sound_on { volume } else { 0.0 };
                 self.events.push(super::Event::SetSoundVolume {
                     channel: name.clone(),
-                    volume,
+                    volume: effective,
                 });
             }
 
@@ -1217,10 +1222,11 @@ impl Vm {
                 {
                     sound.audio_started = true;
                     sound.playing = true;
+                    let effective = if self.sound_on { sound.volume } else { 0.0 };
                     self.events.push(super::Event::PlaySound {
                         channel: name.clone(),
                         file,
-                        volume: sound.volume,
+                        volume: effective,
                         repeat: sound.repeat,
                     });
                 } else {

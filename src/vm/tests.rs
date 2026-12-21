@@ -4160,3 +4160,88 @@ fn gal_1bpp_and_lcm_negative_opacity_parse_cleanly() {
     assert_eq!(&decoded.rgba[0..4], &[255, 255, 255, 255]);
     assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 255]);
 }
+
+#[test]
+fn mouse_selindex_pi_historymaxcount_and_soundon_system_vars_work() {
+    let mut vm = fixture_vm();
+    vm.mouse_move(320.4, 180.6);
+    assert_eq!(vm.system_var("@MouseX"), Some(Value::Int(320)));
+    assert_eq!(vm.system_var("@MouseY"), Some(Value::Int(181)));
+    let Some(Value::Float(pi)) = vm.system_var("@Pi") else {
+        panic!("@Pi");
+    };
+    assert!((pi - std::f64::consts::PI).abs() < 1e-12);
+
+    vm.assign("@HistoryMaxCount", Value::Int(50));
+    assert_eq!(vm.system_var("@HistoryMaxCount"), Some(Value::Int(50)));
+    assert_eq!(vm.history_max, 50);
+
+    // @SoundON mute/unmute updates active playing Sound channel volumes.
+    vm.scene.create(
+        "BGM",
+        Kind::Other(CmdType::Sound as u8),
+        HashMap::from([(Prop::VOLUME, Value::Int(1000)), (Prop::REPEAT, Value::Bool(true))]),
+    );
+    vm.start_sound_clock("BGM", None, 1.0, true, false);
+    vm.events.clear();
+    vm.assign("@SoundON", Value::Bool(false));
+    assert_eq!(vm.system_var("@SoundON"), Some(Value::Bool(false)));
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && *volume == 0.0
+    )));
+    vm.events.clear();
+    vm.assign("@SoundON", Value::Bool(true));
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 1.0).abs() < 1e-6
+    )));
+
+    // @SelIndex tracks chosen modal menu index.
+    vm.scene.create("m", Kind::Menu, HashMap::new());
+    vm.state = State::Menu {
+        name: "m".into(),
+        choices: vec!["A".into(), "B".into()],
+        values: vec!["va".into(), "vb".into()],
+        var: "picked".into(),
+    };
+    vm.choose(1);
+    assert_eq!(vm.system_var("@SelIndex"), Some(Value::Int(1)));
+}
+
+#[test]
+fn sysevents_delegate_to_onnotify_and_listcompo_reads_cabinets() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([(Prop::ONNOTIFY, Value::Str("ev.lsb".into()))]),
+    );
+    vm.system_text_event("msg", "NAMELABEL", &["春花".into()]);
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "msg"
+            && e.prop == Prop::ONNOTIFY
+            && e.params.first().map(Value::as_str).as_deref() == Some("NAMELABEL")
+    }));
+    assert!(!vm.warned.contains("unimpl:sysevent NAMELABEL"));
+
+    // ListCompo(s, 0, "<cabinet_name>") returns saved objects inside vm.cabinets.
+    vm.scene.create("bg_saved", Kind::Image, HashMap::new());
+    vm.scene.mark_back("bg_saved");
+    let obj = vm.scene.take("bg_saved").unwrap();
+    vm.cabinets.insert("裏待機キャビネット".into(), vec![obj]);
+    let n = vm.call_engine(
+        Func::LISTCOMPO,
+        &[
+            Value::Empty,
+            Value::Int(0),
+            Value::Str("裏待機キャビネット".into()),
+        ],
+        &[Param::Var("s".into())],
+    );
+    assert_eq!(n, Some(Value::Int(1)));
+    assert_eq!(
+        vm.lookup("s"),
+        Some(&Value::Array(vec![Value::Str("bg_saved".into())]))
+    );
+}

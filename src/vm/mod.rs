@@ -390,6 +390,8 @@ pub struct Vm {
     pub opts: Options,
     pub events: Vec<Event>,
     selected_string: Value,
+    selected_index: i64,
+    sound_on: bool,
     active_component: String,
     hovered_object: Option<String>,
     /// Última posición lógica del ratón (-1,-1 = fuera).
@@ -951,6 +953,8 @@ impl Vm {
             opts,
             events: vec![],
             selected_string: Value::Str(String::new()),
+            selected_index: 0,
+            sound_on: true,
             active_component: String::new(),
             hovered_object: None,
             mouse: (-1.0, -1.0),
@@ -1161,6 +1165,40 @@ impl Vm {
     fn assign(&mut self, name: &str, v: Value) {
         if name.eq_ignore_ascii_case("@SelStr") {
             self.selected_string = v;
+            return;
+        }
+        if name.eq_ignore_ascii_case("@SelIndex") {
+            self.selected_index = v.as_int();
+            return;
+        }
+        if name.eq_ignore_ascii_case("@HistoryMaxCount") {
+            self.history_max = v.as_int().max(0);
+            if self.history_max > 0 {
+                let cap = self.history_max as usize;
+                while self.history.len() > cap {
+                    self.history.pop_front();
+                }
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("@SoundON") {
+            let on = v.truthy();
+            if self.sound_on != on {
+                self.sound_on = on;
+                let updates: Vec<(String, f32)> = self
+                    .clocks
+                    .iter()
+                    .filter_map(|(ch, clock)| match clock {
+                        Clock::Sound(s) if s.playing => {
+                            Some((ch.clone(), if on { s.volume } else { 0.0 }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (channel, volume) in updates {
+                    self.events.push(Event::SetSoundVolume { channel, volume });
+                }
+            }
             return;
         }
         if name.eq_ignore_ascii_case("@Temp") {
@@ -1612,6 +1650,7 @@ impl Vm {
         }
         self.assign(&var, Value::Str(value.clone()));
         self.assign("@SelStr", Value::Str(value.clone()));
+        self.selected_index = i as i64;
         self.selected
             .insert((name.clone(), MenuItemKey::Index(i as i64)), true);
         if let Some(menu) = self.scene.get_mut(&name) {
@@ -2787,9 +2826,15 @@ impl Vm {
             return Some(match lower.as_str() {
                 "@scrwidth" => Value::Int(w as i64),
                 "@scrheight" => Value::Int(h as i64),
+                "@mousex" => Value::Int(self.mouse.0.round() as i64),
+                "@mousey" => Value::Int(self.mouse.1.round() as i64),
                 "@wheelup" => Value::Bool(self.wheel_up),
                 "@wheeldown" => Value::Bool(self.wheel_down),
                 "@selstr" => self.selected_string.clone(),
+                "@selindex" => Value::Int(self.selected_index),
+                "@pi" => Value::Float(std::f64::consts::PI),
+                "@historymaxcount" => Value::Int(self.history_max),
+                "@soundon" => Value::Bool(self.sound_on),
                 "@temp" => self
                     .temp_var
                     .as_deref()
@@ -2846,7 +2891,7 @@ impl Vm {
             // El deslizador de auto guarda segundos × 1000. Sin valor de proyecto, 1 s.
             "StatusAutoTextWait" => Value::Int(1000),
             "StatusSkipRead" => Value::Bool(false),
-            "StatusSoundON" => Value::Bool(true),
+            "StatusSoundON" => Value::Bool(self.sound_on),
             "StatusSEVolume" => self.lookup("SE音量").cloned().unwrap_or(Value::Int(1000)),
             "ステータスフルスクリーン" => Value::Bool(false),
             "ステータスディスプレイモード" | "ステータスMIDIポート" => {
