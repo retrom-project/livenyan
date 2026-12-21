@@ -171,6 +171,10 @@ pub struct Obj {
     pub ended_unnotified: bool,
     /// Created by `CmdType::Cinema` (LiveCinema components do not expose `PR_ALPHA`).
     pub is_cinema_component: bool,
+    /// True when `Menu` width was auto-measured from choices (no explicit `PR_WIDTH`).
+    pub menu_auto_width: bool,
+    /// True when `Menu` height was auto-measured from choices (no explicit `PR_HEIGHT`).
+    pub menu_auto_height: bool,
     /// Vertical scroll offset in pixels for `CallHist` / scrollable message boxes.
     pub scroll_y: i32,
 }
@@ -194,6 +198,8 @@ impl Obj {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            menu_auto_width: false,
+            menu_auto_height: false,
             scroll_y: 0,
         }
     }
@@ -1222,6 +1228,8 @@ mod tests {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            menu_auto_width: false,
+            menu_auto_height: false,
             scroll_y: 0,
         }
     }

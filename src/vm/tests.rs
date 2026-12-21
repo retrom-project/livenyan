@@ -3243,3 +3243,204 @@ fn timer_with_autoscrap_false_repeats_without_explicit_repeat_prop() {
     assert_eq!(vm.queue.len(), 1);
     assert!(vm.timers.contains_key("watch_timer"));
 }
+
+#[test]
+fn click_before_queued_pause_notify_cancels_stale_pause_and_avoids_deadlock() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONPLAYING, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into()), TextItem::Char("C".into())],
+                already_read: false,
+            },
+            Pending::Click,
+        ],
+    );
+
+    // Advance past chunk 1 -> hits Pending::Pause, setting waiting_click=true and queueing ONNOTIFY("PAUSE").
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("msg").is_some_and(|p| p.waiting_click));
+    assert!(vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(vm.queue.iter().any(|ev| {
+        ev.obj == "msg"
+            && ev.prop == Prop::ONNOTIFY
+            && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+    }));
+
+    // User clicks BEFORE the queued ONNOTIFY("PAUSE") has been dispatched.
+    vm.click();
+    assert!(vm.play_of("msg").is_some_and(|p| !p.waiting_click));
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(
+        !vm.queue.iter().any(|ev| {
+            ev.obj == "msg"
+                && ev.prop == Prop::ONNOTIFY
+                && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+        }),
+        "dismissing a pause via click must purge any stale queued ONNOTIFY(PAUSE)"
+    );
+
+    // Advancing playback proceeds smoothly through chunk 2 to Pending::Click without deadlocking.
+    vm.now = 500.0;
+    vm.update_plays();
+    let msg = vm.scene.get("msg").unwrap();
+    assert_eq!(msg.str(Prop::TEXT), "ABC");
+    assert!(msg.play.as_ref().is_some_and(|p| p.waiting_click));
+    assert!(!msg.get(Prop::TEXTPAUSED).is_some_and(Value::truthy));
+}
+
+#[test]
+fn onplaying_and_repeating_timer_events_deduplicate_in_queue() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONPLAYING, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![Pending::Text {
+            items: vec![
+                TextItem::Char("A".into()),
+                TextItem::Char("B".into()),
+                TextItem::Char("C".into()),
+            ],
+            already_read: false,
+        }],
+    );
+
+    vm.now = 50.0;
+    vm.update_plays();
+    vm.now = 100.0;
+    vm.update_plays();
+    vm.now = 150.0;
+    vm.update_plays();
+    let onplaying_count = vm
+        .queue
+        .iter()
+        .filter(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYING)
+        .count();
+    assert_eq!(
+        onplaying_count, 1,
+        "ONPLAYING must not flood the event queue across consecutive frames"
+    );
+
+    vm.scene.create(
+        "t0",
+        Kind::Other(CmdType::Timer as u8),
+        HashMap::from([
+            (Prop::DELAY, Value::Int(0)),
+            (Prop::AUTOSCRAP, Value::Bool(false)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.timers.insert(
+        "t0".into(),
+        TimerState {
+            due_at: 10.0,
+            paused_at: None,
+        },
+    );
+    vm.now = 10.0;
+    vm.update_timers();
+    vm.now = 26.0;
+    vm.update_timers();
+    vm.now = 42.0;
+    vm.update_timers();
+    let timer_count = vm
+        .queue
+        .iter()
+        .filter(|ev| ev.obj == "t0" && ev.prop == Prop::ONNOTIFY)
+        .count();
+    assert_eq!(
+        timer_count, 1,
+        "repeating Timer must not pile up duplicate queued events before previous one dispatches"
+    );
+}
+
+#[test]
+fn setprop_text_on_open_modal_menu_refreshes_choices_saved_state_and_auto_width() {
+    let mut vm = fixture_vm();
+    vm.set_menu_font_override(crate::text::find_font(None, 0));
+
+    // Create an auto-sized modal save menu (like LiveNovel セーブメニュー).
+    let mut props = HashMap::from([
+        (Prop::NAME, Value::Str("save_menu".into())),
+        (Prop::TEXT, Value::Str("01. ----\r\n02. ----".into())),
+        (Prop::FONTHEIGHT, Value::Int(20)),
+        (Prop::MARGINX, Value::Int(8)),
+        (Prop::ROWCOUNT, Value::Int(10)),
+        (Prop::VISIBLE, Value::Bool(true)),
+        (Prop::ONSELECT, Value::Str("ゲームメイン.lsb".into())),
+    ]);
+    let initial_choices = vec!["01. ----".to_string(), "02. ----".to_string()];
+    vm.set_menu_intrinsic_width(&mut props, &initial_choices, 2);
+    vm.scene.create("save_menu", Kind::Menu, props);
+    if let Some(o) = vm.scene.get_mut("save_menu") {
+        o.menu_auto_width = true;
+        o.menu_auto_height = true;
+    }
+    vm.push_modal_menu(State::Menu {
+        name: "save_menu".into(),
+        choices: initial_choices.clone(),
+        values: initial_choices,
+        var: "選択値".into(),
+    });
+    let width_before = vm.get_prop("save_menu", Prop::WIDTH).as_int();
+
+    // Simulate entering ONSELECT handler (moves State::Menu into frame.saved_state).
+    vm.choose(0);
+    vm.dispatch_events();
+    assert!(matches!(vm.state, State::Running));
+    assert!(matches!(
+        vm.frames.last().and_then(|f| f.saved_state.as_ref()),
+        Some(State::Menu { name, .. }) if name == "save_menu"
+    ));
+
+    // Handler updates PR_TEXT in place after GameSave without closing the menu.
+    assert!(vm.apply_set_prop(
+        "save_menu",
+        Prop::TEXT,
+        Value::Str("01. 2026/12/21 19:45 第一章 教室\r\n02. ----".into()),
+    ));
+
+    let width_after = vm.get_prop("save_menu", Prop::WIDTH).as_int();
+    assert!(
+        width_after > width_before,
+        "auto-width menu must grow to fit updated save slot caption ({width_before} -> {width_after})"
+    );
+    let (_, live_choices) = vm.modal_menu().expect("modal menu still open");
+    assert_eq!(
+        live_choices,
+        vec!["01. 2026/12/21 19:45 第一章 教室", "02. ----"]
+    );
+
+    // Exiting the ONSELECT handler restores saved_state — it must preserve the updated choices!
+    vm.do_return(Value::Empty);
+    assert!(matches!(
+        &vm.state,
+        State::Menu { name, choices, values, .. }
+            if name == "save_menu"
+                && choices == &vec!["01. 2026/12/21 19:45 第一章 教室".to_string(), "02. ----".to_string()]
+                && values == &vec!["01. 2026/12/21 19:45 第一章 教室".to_string(), "02. ----".to_string()]
+    ));
+}

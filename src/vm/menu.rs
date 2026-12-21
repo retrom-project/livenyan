@@ -288,7 +288,7 @@ impl Vm {
             .reduce(f32::max)
     }
 
-    fn menu_intrinsic_width(
+    pub(crate) fn menu_intrinsic_width(
         &mut self,
         props: &HashMap<u8, Value>,
         choices: &[String],

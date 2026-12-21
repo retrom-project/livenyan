@@ -74,7 +74,34 @@ impl Vm {
         let clear_text_pause = p == Prop::TEXTPAUSED && !v.truthy();
         let advance_message_page = p == Prop::INDEX && kind == Kind::Message;
         let show = p == Prop::VISIBLE && v.truthy();
+        let explicit_size_pos = v.as_int() > 0;
         let ok = self.scene.set(obj, p, v);
+        if ok && kind == Kind::Menu && !self.prevmenus.contains_key(obj) {
+            if p == Prop::WIDTH
+                && let Some(o) = self.scene.get_mut(obj)
+            {
+                o.menu_auto_width = !explicit_size_pos;
+            } else if p == Prop::HEIGHT
+                && let Some(o) = self.scene.get_mut(obj)
+            {
+                o.menu_auto_height = !explicit_size_pos;
+            }
+            if matches!(
+                p,
+                Prop::TEXT
+                    | Prop::FONTHEIGHT
+                    | Prop::FONTNAME
+                    | Prop::FONTBORDER
+                    | Prop::LINESPACE
+                    | Prop::MARGINX
+                    | Prop::MARGINY
+                    | Prop::ROWCOUNT
+                    | Prop::SCROLLSOURCE
+                    | Prop::CHECKSOURCE
+            ) {
+                self.sync_menu_from_props(obj);
+            }
+        }
         if ok
             && kind == Kind::Caption
             && matches!(
@@ -90,12 +117,16 @@ impl Vm {
         if ok && show {
             self.scene.unmark_back(obj);
         }
+        if ok && kind == Kind::Message && clear_text_pause {
+            self.cancel_pending_pause_notify(obj);
+        }
         if ok
             && (clear_text_pause || advance_message_page)
             && let Some(play) = self.play_mut(obj)
             && play.waiting_click
         {
             play.waiting_click = false;
+            self.cancel_pending_pause_notify(obj);
             if let Some(o) = self.scene.get_mut(obj) {
                 o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
                 o.props.insert(Prop::PLAYING, Value::Bool(true));

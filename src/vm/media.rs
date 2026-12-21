@@ -230,6 +230,7 @@ impl Vm {
     }
     pub(crate) fn start_play(&mut self, target: &str, plan: Vec<Pending>) {
         let now = self.now;
+        self.cancel_pending_pause_notify(target);
         // LiveMaker `TextIns` replaces the target message box's previous text and
         // pending playback (an empty `TpWord` clears the box).
         if let Some(o) = self.scene.get_mut(target) {
@@ -483,6 +484,7 @@ impl Vm {
             let mut finished = false;
             let mut page_break = false;
             let mut pause_break = false;
+            let mut released_pause = false;
             let mut notifies = vec![];
             // Efecto WAIT pendiente: animación o fundido del objeto aún en curso
             let waiting_obj = self.play_of(&n).and_then(|p| p.wait_for.clone());
@@ -560,6 +562,7 @@ impl Vm {
                 if p.waiting_click {
                     if shown && (self.skip || instant) {
                         p.waiting_click = false;
+                        released_pause = true;
                         if text_paused
                             && let Some(o) = self.scene.get_mut(&n)
                         {
@@ -596,7 +599,15 @@ impl Vm {
                         }
                         self.sync_message_text_prop(&n);
                         // Por lote de glifos: SE de carácter + mostrar 土台 (再生中.lsb).
-                        self.fire(&n, Prop::ONPLAYING, vec![]);
+                        // Deduplicate queued ONPLAYING (like ONIDLE) so multi-frame bursts
+                        // do not backlog ONPLAYSTART/ONNOTIFY("PAUSE") behind stale typing hooks.
+                        if !self
+                            .queue
+                            .iter()
+                            .any(|ev| ev.obj == n && ev.prop == Prop::ONPLAYING)
+                        {
+                            self.fire(&n, Prop::ONPLAYING, vec![]);
+                        }
                     }
                     if more {
                         break;
@@ -670,6 +681,9 @@ impl Vm {
             }
             if let Some(object) = self.scene.get_mut(&n) {
                 object.play = Some(playback);
+            }
+            if released_pause {
+                self.cancel_pending_pause_notify(&n);
             }
             if page_break {
                 self.sync_message_text_prop(&n);
@@ -772,19 +786,29 @@ impl Vm {
             let Some(o) = self.scene.get(&n) else {
                 continue;
             };
-            let delay = o
-                .get(Prop::DELAY)
-                .map(|v| v.as_f64())
-                .unwrap_or(0.0)
-                .max(1.0);
+            let raw_delay = o.get(Prop::DELAY).map(|v| v.as_f64()).unwrap_or(0.0);
+            let delay = raw_delay.max(1.0);
             // LiveMaker Timer repeats unless explicitly one-shot (`REPEAT=0` or `AUTOSCRAP=1`).
             // Preserve one-shot default when neither `REPEAT` nor `AUTOSCRAP` is specified.
             let repeat = match o.get(Prop::REPEAT) {
                 Some(v) => v.truthy(),
                 None => o.get(Prop::AUTOSCRAP).is_some_and(|v| !v.truthy()),
             };
-            if !self.fire(&n, Prop::ONPLAYEND, vec![]) {
-                let _ = self.fire(&n, Prop::ONNOTIFY, vec![]);
+            let event_prop = if !o.str(Prop::ONPLAYEND).trim().is_empty() {
+                Prop::ONPLAYEND
+            } else {
+                Prop::ONNOTIFY
+            };
+            // Zero-delay repeating timers are per-frame pollers (like ONIDLE); avoid
+            // piling up duplicate events while a WaitUntil or handler blocks dispatch.
+            let skip_dup = repeat
+                && raw_delay <= 0.0
+                && self
+                    .queue
+                    .iter()
+                    .any(|ev| ev.obj == n && ev.prop == event_prop);
+            if !skip_dup {
+                let _ = self.fire(&n, event_prop, vec![]);
             }
             if repeat {
                 self.timers.insert(

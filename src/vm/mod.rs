@@ -549,7 +549,16 @@ impl Vm {
         object.play.as_mut()
     }
 
+    pub(crate) fn cancel_pending_pause_notify(&mut self, obj: &str) {
+        self.queue.retain(|ev| {
+            !(ev.obj == obj
+                && ev.prop == Prop::ONNOTIFY
+                && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE"))
+        });
+    }
+
     fn clear_play(&mut self, name: &str) {
+        self.cancel_pending_pause_notify(name);
         if let Some(object) = self.scene.get_mut(name) {
             object.play = None;
         }
@@ -1267,6 +1276,7 @@ impl Vm {
             }
         }
         for name in &released_names {
+            self.cancel_pending_pause_notify(name);
             if let Some(o) = self.scene.get_mut(name) {
                 o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
                 o.props.insert(Prop::PLAYING, Value::Bool(true));
