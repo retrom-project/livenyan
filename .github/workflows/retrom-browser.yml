@@ -37,7 +37,6 @@ jobs:
         run: |
           cargo check --locked --target wasm32-unknown-unknown -p livenyan-web
           cargo test --locked --no-default-features --lib
-          npm test --prefix platform/retrom
       - name: Build and verify immutable browser distribution
         shell: bash
         run: |
@@ -64,10 +63,12 @@ jobs:
                   assert a == b, f"determinism mismatch on {path.name}: {hashlib.sha256(a).hexdigest()} vs {hashlib.sha256(b).hexdigest()}"
           print("Determinism verified across all release assets including livenyan-source.tar.gz")
           PY
-      - name: Browser boot check
+      - name: JS unit tests and browser boot check
         env:
           LIVENYAN_RELEASE_DIR: ${{ runner.temp }}/release
-        run: npm run test:browser --prefix platform/retrom
+        run: |
+          npm test --prefix platform/retrom
+          npm run test:browser --prefix platform/retrom
       - uses: actions/upload-artifact@v4
         with:
           name: retrom-browser

@@ -209,7 +209,6 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     env = build_env()
 
-    run("npm", "test", "--prefix", "platform/retrom", env=env)
     run("cargo", "test", "--locked", "--no-default-features", "--lib", env=env)
 
     source = tree_digest()
@@ -267,6 +266,8 @@ def main():
         str(pkg_dir),
         env=env,
     )
+
+    run("npm", "test", "--prefix", "platform/retrom", env=env)
 
     esbuild = find_esbuild()
     for entry, name in [("bridge.mjs", "livenyan.mjs"), ("worker.mjs", "livenyan-worker.mjs")]:
