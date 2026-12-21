@@ -6,7 +6,7 @@
   "upstreams": [
     {
       "role": "engine",
-      "repository": "https://github.com/retrom-project/livenyan",
+      "repository": "https://github.com/GeMu404/livenyan",
       "refType": "COMMIT",
       "ref": "7b898829e69c9ab5e03df41d65057b57085738d5",
       "commit": "7b898829e69c9ab5e03df41d65057b57085738d5"

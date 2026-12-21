@@ -3,6 +3,11 @@
   "type": "module",
   "license": "GPL-3.0-or-later",
   "scripts": {
-    "test": "node --test *.test.mjs"
+    "test": "node --test *.test.mjs",
+    "test:browser": "node --test tests/browser-boot.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.27.0",
+    "playwright-core": "1.61.1"
   }
 }

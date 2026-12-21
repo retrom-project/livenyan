@@ -153,6 +153,7 @@ def build_input(name: str) -> bool:
         "Cargo.lock",
         "LICENSE",
         "retrom-fork.json",
+        "RETROM.md",
         "RETROM-NOTICES.md",
         "README.md",
     }
