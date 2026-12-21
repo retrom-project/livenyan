@@ -460,7 +460,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             let position_curve = [r.curve()?, r.curve()?];
             let opacity_start = r.int()?;
             let opacity_end = r.int()?;
-            if !(0..=255).contains(&opacity_start) || !(0..=255).contains(&opacity_end) {
+            if !(-255..=255).contains(&opacity_start) || !(-255..=255).contains(&opacity_end) {
                 return Err(format!(
                     "invalid LCM opacity in clip {index}: ({opacity_start}, {opacity_end})"
                 ));
@@ -581,7 +581,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
                 "unsupported negative scale in LCM image clip {index}: scale=({scale_x:?}, {scale_y:?})"
             ));
         }
-        if !(0..=255).contains(&opacity_start) || !(0..=255).contains(&opacity_end) {
+        if !(-255..=255).contains(&opacity_start) || !(-255..=255).contains(&opacity_end) {
             return Err(format!(
                 "invalid LCM opacity in clip {index}: ({opacity_start}, {opacity_end})"
             ));

@@ -497,7 +497,7 @@ fn read_gale_frame(r: &mut Rd, info: &Info, ver: u32, prev: &[Frame]) -> R<Frame
     let w = r.i32()?.max(0) as u32;
     let h = r.i32()?.max(0) as u32;
     let bpp = r.i32()? as u32;
-    if ![4, 8, 16, 24, 32].contains(&bpp) {
+    if ![1, 4, 8, 16, 24, 32].contains(&bpp) {
         return err(format!("unsupported bpp {bpp}"));
     }
     let mut palette = Vec::new();
@@ -1107,9 +1107,12 @@ fn apply_key_frame(f: &Frame, data: &[u8], px: &mut [u8], key: Option<u32>) {
             for x in 0..f.w as usize {
                 let idx = if f.bpp == 8 {
                     data.get(y * st + x).copied()
-                } else {
+                } else if f.bpp == 4 {
                     data.get(y * st + x / 2)
                         .map(|b| if x % 2 == 0 { b >> 4 } else { b & 15 })
+                } else {
+                    data.get(y * st + x / 8)
+                        .map(|b| (b >> (7 - (x % 8))) & 1)
                 };
                 if idx == Some(k as u8) {
                     px[(y * f.w as usize + x) * 4 + 3] = 0;
@@ -1166,9 +1169,15 @@ fn to_rgba(f: &Frame, data: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
                     let c = pal(*row.get(x).unwrap_or(&0) as usize);
                     (c[0], c[1], c[2], 255)
                 }
-                _ => {
+                4 => {
                     let b = *row.get(x / 2).unwrap_or(&0);
                     let i = if x % 2 == 0 { b >> 4 } else { b & 15 };
+                    let c = pal(i as usize);
+                    (c[0], c[1], c[2], 255)
+                }
+                _ => {
+                    let b = *row.get(x / 8).unwrap_or(&0);
+                    let i = (b >> (7 - (x % 8))) & 1;
                     let c = pal(i as usize);
                     (c[0], c[1], c[2], 255)
                 }

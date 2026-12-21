@@ -245,10 +245,8 @@ impl Db {
             Func::DBGETRECNO => {
                 let name = self.target_table_name(a);
                 match self.tables.get(&name) {
-                    Some(tb) if !tb.rows.is_empty() && tb.recno < tb.rows.len() => {
-                        Value::Int(tb.recno as i64)
-                    }
-                    _ => Value::Int(-1),
+                    Some(tb) => Value::Int(tb.recno.min(tb.rows.len()) as i64),
+                    None => Value::Int(-1),
                 }
             }
             Func::DBCLEARRECORD => {
@@ -488,6 +486,7 @@ impl Db {
                             tb.recno += 1;
                             Value::Bool(true)
                         } else {
+                            tb.recno = tb.rows.len();
                             Value::Bool(false)
                         }
                     }
@@ -575,6 +574,8 @@ mod tests {
         assert_eq!(db.call(Func::DBFINDNEXT, &[], &load), Some(Value::Bool(true)));
         assert_eq!(db.call(Func::DBGETRECNO, &[], &load), Some(Value::Int(1)));
         assert_eq!(db.call(Func::DBFINDNEXT, &[], &load), Some(Value::Bool(false)));
+        assert_eq!(db.call(Func::DBGETRECNO, &[], &load), Some(Value::Int(2)));
+        assert_eq!(db.call(Func::DBFINDPRIOR, &[], &load), Some(Value::Bool(true)));
         assert_eq!(db.call(Func::DBGETRECNO, &[], &load), Some(Value::Int(1)));
         assert_eq!(db.call(Func::DBFINDPRIOR, &[], &load), Some(Value::Bool(true)));
         assert_eq!(db.call(Func::DBGETRECNO, &[], &load), Some(Value::Int(0)));

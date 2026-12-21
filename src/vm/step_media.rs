@@ -24,14 +24,27 @@ impl Vm {
         paused: bool,
     ) {
         let now = self.now;
+        let initial_index_ms = self
+            .scene
+            .get(channel)
+            .map(|o| o.int(Prop::INDEX, 0).max(0) as f64)
+            .unwrap_or(0.0);
         let (started_at_ms, duration_ms) = match file.as_deref() {
             Some(path) => match self.assets.try_get(path) {
-                Some(Asset::Sound(pcm)) => (Some(now), Some(pcm_duration_ms(&pcm))),
+                Some(Asset::Sound(pcm)) => {
+                    let dur = pcm_duration_ms(&pcm);
+                    (Some(now - initial_index_ms.min(dur)), Some(dur))
+                }
                 Some(Asset::Failed(_)) | Some(_) => (Some(now), Some(0.0)),
                 None => (None, None),
             },
             None => (Some(now), Some(0.0)),
         };
+        if let (Some(dur), Some(o)) = (duration_ms, self.scene.get_mut(channel)) {
+            o.props.insert(Prop::COUNT, Value::Int(dur.round() as i64));
+            o.props
+                .insert(Prop::INDEX, Value::Int(initial_index_ms.min(dur).round() as i64));
+        }
         let paused_at_ms = paused.then_some(now);
         self.clocks.insert(
             channel.to_string(),
@@ -45,6 +58,7 @@ impl Vm {
                 paused,
                 paused_at_ms,
                 playing: !paused,
+                audio_started: !paused,
             }),
         );
     }
@@ -335,6 +349,7 @@ impl Vm {
                                 paused,
                                 paused_at_ms: None,
                                 playing: true,
+                                audio_started: true,
                             }),
                         );
                     }

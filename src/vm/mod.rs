@@ -136,6 +136,8 @@ struct Frame {
     sender: Option<String>,
     event_prop: Option<u8>,
     auto_scrap_sender: bool,
+    /// Set when a pending/in-flight `ONNOTIFY("PAUSE")` handler is invalidated by a click/resume.
+    stale_pause_notify: bool,
 }
 
 /// Botón de un PrevMenu, en coordenadas relativas al objeto.
@@ -166,6 +168,8 @@ pub struct CinemaPlayback {
     pub duration_ms: f64,
     /// PR_REPEAT: al terminar la línea de tiempo vuelve al primer frame.
     pub repeat: bool,
+    /// Timestamp when `PAUSED`/`ANIPAUSED` froze playback, if currently paused.
+    pub paused_at: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -218,6 +222,8 @@ struct SoundPlayback {
     paused: bool,
     paused_at_ms: Option<f64>,
     playing: bool,
+    /// True once `Event::PlaySound` has been emitted to the host audio mixer.
+    audio_started: bool,
 }
 
 /// Un reloj de medio por objeto. El placeholder, el LCM y el vídeo no conviven.
@@ -293,7 +299,8 @@ pub(crate) fn resolve_system_sound(
 
 impl CinemaPlayback {
     pub fn playhead_ms(&self, now: f64) -> f64 {
-        let elapsed = (now - self.started_at).max(0.0);
+        let eff_now = self.paused_at.unwrap_or(now);
+        let elapsed = (eff_now - self.started_at).max(0.0);
         // REPEAT de un cine de imágenes no rebobina los clips ya vistos.
         // El último GAL se queda y su ciclo (duración del clip) vuelve a empezar.
         // Un cine de texto (cuenta atrás) sigue dando la vuelta a toda la línea.
@@ -577,6 +584,33 @@ impl Vm {
                 && ev.prop == Prop::ONNOTIFY
                 && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE"))
         });
+        for frame in &mut self.frames {
+            if frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+                && frame.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+            {
+                frame.stale_pause_notify = true;
+            }
+        }
+    }
+
+    pub(crate) fn in_stale_pause_notify(&self, obj: &str) -> bool {
+        self.frames.iter().rev().any(|frame| {
+            frame.stale_pause_notify
+                && frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+        })
+    }
+
+    fn has_active_notify_for(&self, obj: &str) -> bool {
+        self.frames.iter().any(|frame| {
+            !frame.stale_pause_notify
+                && frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+        }) || self
+            .queue
+            .iter()
+            .any(|ev| ev.obj == obj && ev.prop == Prop::ONNOTIFY)
     }
 
     fn clear_play(&mut self, name: &str) {
@@ -1014,6 +1048,7 @@ impl Vm {
             sender: None,
             event_prop: None,
             auto_scrap_sender: false,
+            stale_pause_notify: false,
         });
         Ok(vm)
     }
@@ -1103,12 +1138,12 @@ impl Vm {
     }
 
     fn lookup(&self, name: &str) -> Option<&Value> {
-        if name == "@SelStr" {
+        if name.eq_ignore_ascii_case("@SelStr") {
             Some(&self.selected_string)
-        } else if name == "@Temp" {
+        } else if name.eq_ignore_ascii_case("@Temp") {
             self.temp_var
                 .as_deref()
-                .filter(|target| *target != "@Temp")
+                .filter(|target| !target.eq_ignore_ascii_case("@Temp"))
                 .and_then(|target| self.lookup(target))
         } else {
             self.frames
@@ -1124,19 +1159,19 @@ impl Vm {
     }
 
     fn assign(&mut self, name: &str, v: Value) {
-        if name == "@SelStr" {
+        if name.eq_ignore_ascii_case("@SelStr") {
             self.selected_string = v;
             return;
         }
-        if name == "@Temp" {
+        if name.eq_ignore_ascii_case("@Temp") {
             if let Some(target) = self.temp_var.clone()
-                && target != "@Temp"
+                && !target.eq_ignore_ascii_case("@Temp")
             {
                 self.assign(&target, v);
             }
             return;
         }
-        if name == "@ActiveCompo" {
+        if name.eq_ignore_ascii_case("@ActiveCompo") {
             self.active_component = v.as_str();
             if let Some(edit) = self.scene.get(&self.active_component) {
                 self.edit_cursors.insert(
@@ -1281,17 +1316,23 @@ impl Vm {
         let mut released = false;
         let mut released_names = Vec::new();
         for name in self.play_names() {
-            if !self
-                .scene
-                .get(&name)
-                .is_some_and(|o| self.message_box_accepts_click(o))
-            {
+            let Some(o) = self.scene.get(&name) else {
+                continue;
+            };
+            if !self.message_box_accepts_click(o) {
                 continue;
             }
+            let text_paused = o.get(Prop::TEXTPAUSED).is_some_and(Value::truthy);
+            let active_notify = self.has_active_notify_for(&name);
             let Some(p) = self.play_mut(&name) else {
                 continue;
             };
-            if p.waiting_click {
+            let stranded_pause = text_paused
+                && !p.waiting_click
+                && !active_notify
+                && p.wait_for.is_none()
+                && (!p.plan.is_empty() || p.pos < p.cur.len());
+            if p.waiting_click || stranded_pause {
                 p.waiting_click = false;
                 released = true;
                 released_names.push(name);
@@ -1329,15 +1370,30 @@ impl Vm {
         if skipped_wait {
             return;
         }
-        let one_shots = self.one_shot_cinemas();
+        let one_shots: Vec<String> = self
+            .one_shot_cinemas()
+            .into_iter()
+            .filter(|name| {
+                !self.scene.get(name).is_some_and(|o| {
+                    o.get(Prop::PAUSED).is_some_and(Value::truthy)
+                        || o.get(Prop::ANIPAUSED).is_some_and(Value::truthy)
+                })
+            })
+            .collect();
         if !one_shots.is_empty() {
             // Clic salta los cinemas de una sola pasada; los que repiten (HUD) siguen
             for name in one_shots {
+                let mut final_idx = None;
                 if let Some(Clock::Cinema { movie, until }) = self.clocks.get_mut(&name) {
                     *until = Some(self.now);
                     if let Some(movie) = movie {
+                        movie.paused_at = None;
                         movie.started_at = self.now - movie.duration_ms;
+                        final_idx = Some(movie.movie.duration_frames.saturating_sub(1) as i64);
                     }
+                }
+                if let (Some(idx), Some(o)) = (final_idx, self.scene.get_mut(&name)) {
+                    o.props.insert(Prop::INDEX, Value::Int(idx));
                 }
             }
             return;
@@ -2149,6 +2205,7 @@ impl Vm {
                 sender: None,
                 event_prop: None,
                 auto_scrap_sender: false,
+                stale_pause_notify: false,
             });
         } else if let Some(f) = self.frames.last_mut() {
             f.script = script;
@@ -2725,64 +2782,70 @@ impl Vm {
     /// Variables de sistema que el motor original provee.
     fn system_var(&self, name: &str) -> Option<Value> {
         let (w, h) = self.opts.screen;
+        if name.starts_with('@') {
+            let lower = name.to_ascii_lowercase();
+            return Some(match lower.as_str() {
+                "@scrwidth" => Value::Int(w as i64),
+                "@scrheight" => Value::Int(h as i64),
+                "@wheelup" => Value::Bool(self.wheel_up),
+                "@wheeldown" => Value::Bool(self.wheel_down),
+                "@selstr" => self.selected_string.clone(),
+                "@temp" => self
+                    .temp_var
+                    .as_deref()
+                    .filter(|target| !target.eq_ignore_ascii_case("@Temp"))
+                    .and_then(|target| {
+                        self.lookup(target)
+                            .cloned()
+                            .or_else(|| self.system_var(target))
+                    })
+                    .unwrap_or(Value::Empty),
+                "@activecompo" => Value::Str(self.active_component.clone()),
+                "@lclick" => Value::Bool(self.mouse_left_click),
+                "@rclick" => Value::Bool(self.mouse_right_click),
+                "@lpush" => Value::Bool(self.mouse_left),
+                "@rpush" => Value::Bool(self.mouse_right),
+                // docs/livenovel/calc.html: clic, pulsación y repetición por código de tecla.
+                "@keyclick" => self.key_flags(&self.key_clicks),
+                "@keypush" => self.key_flags(&self.pressed_keys),
+                "@keyrepeat" => self.key_flags(&self.key_repeats),
+                // Por marco de llamada: cada Call apila los suyos y se recuperan al volver
+                "@paramstr" => Value::Array(
+                    self.frames
+                        .last()
+                        .map(|f| f.params.iter().map(|v| Value::Str(v.as_str())).collect())
+                        .unwrap_or_default(),
+                ),
+                "@sender" => Value::Str(
+                    self.frames
+                        .iter()
+                        .rev()
+                        .find_map(|f| f.sender.clone())
+                        .unwrap_or_default(),
+                ),
+                "@paramcount" => Value::Int(
+                    self.frames
+                        .last()
+                        .map(|f| f.params.len() as i64)
+                        .unwrap_or(0),
+                ),
+                "@stackcount" => Value::Int(self.frames.len() as i64),
+                "@year" => Value::Str(format!("{}", crate::clock::calendar_now().0)),
+                "@month" => Value::Int(crate::clock::calendar_now().1),
+                "@day" => Value::Int(crate::clock::calendar_now().2),
+                "@hour" => Value::Int(crate::clock::calendar_now().3),
+                "@min" => Value::Int(crate::clock::calendar_now().4),
+                "@sec" => Value::Int(crate::clock::calendar_now().5),
+                "@tickcount" => Value::Int(self.now.round().max(0.0) as i64),
+                _ => return None,
+            });
+        }
         Some(match name {
-            "@ScrWidth" => Value::Int(w as i64),
-            "@ScrHeight" => Value::Int(h as i64),
-            "@WheelUp" => Value::Bool(self.wheel_up),
-            "@WheelDown" => Value::Bool(self.wheel_down),
-            "@SelStr" => self.selected_string.clone(),
-            "@Temp" => self
-                .temp_var
-                .as_deref()
-                .filter(|target| *target != "@Temp")
-                .and_then(|target| {
-                    self.lookup(target)
-                        .cloned()
-                        .or_else(|| self.system_var(target))
-                })
-                .unwrap_or(Value::Empty),
-            "@ActiveCompo" => Value::Str(self.active_component.clone()),
-            "@LClick" => Value::Bool(self.mouse_left_click),
-            "@RClick" => Value::Bool(self.mouse_right_click),
-            "@LPush" => Value::Bool(self.mouse_left),
-            "@RPush" => Value::Bool(self.mouse_right),
-            // docs/livenovel/calc.html: clic, pulsación y repetición por código de tecla.
-            "@KeyClick" => self.key_flags(&self.key_clicks),
-            "@KeyPush" => self.key_flags(&self.pressed_keys),
-            "@KeyRepeat" => self.key_flags(&self.key_repeats),
             // docs/livenovel/text.html: PR_TEXTDELAY 256 = velocidad normal.
             "StatusTextSpeed" => Value::Int(256),
             // El deslizador de auto guarda segundos × 1000. Sin valor de proyecto, 1 s.
             "StatusAutoTextWait" => Value::Int(1000),
             "StatusSkipRead" => Value::Bool(false),
-            // Por marco de llamada: cada Call apila los suyos y se recuperan al volver
-            "@ParamStr" => Value::Array(
-                self.frames
-                    .last()
-                    .map(|f| f.params.iter().map(|v| Value::Str(v.as_str())).collect())
-                    .unwrap_or_default(),
-            ),
-            "@Sender" => Value::Str(
-                self.frames
-                    .iter()
-                    .rev()
-                    .find_map(|f| f.sender.clone())
-                    .unwrap_or_default(),
-            ),
-            "@ParamCount" => Value::Int(
-                self.frames
-                    .last()
-                    .map(|f| f.params.len() as i64)
-                    .unwrap_or(0),
-            ),
-            "@StackCount" => Value::Int(self.frames.len() as i64),
-            "@Year" => Value::Str(format!("{}", crate::clock::calendar_now().0)),
-            "@Month" => Value::Int(crate::clock::calendar_now().1),
-            "@Day" => Value::Int(crate::clock::calendar_now().2),
-            "@Hour" => Value::Int(crate::clock::calendar_now().3),
-            "@Min" => Value::Int(crate::clock::calendar_now().4),
-            "@Sec" => Value::Int(crate::clock::calendar_now().5),
-            "@TickCount" => Value::Int(self.now.round().max(0.0) as i64),
             "StatusSoundON" => Value::Bool(true),
             "StatusSEVolume" => self.lookup("SE音量").cloned().unwrap_or(Value::Int(1000)),
             "ステータスフルスクリーン" => Value::Bool(false),

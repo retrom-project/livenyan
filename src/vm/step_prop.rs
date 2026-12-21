@@ -24,6 +24,14 @@ impl Vm {
         }
         let is_cinema = existing.is_cinema_component;
         let kind = existing.kind;
+        // Stale in-flight `ONNOTIFY("PAUSE")` frame must not re-pause a message box after click/resume.
+        if kind == Kind::Message
+            && p == Prop::TEXTPAUSED
+            && v.truthy()
+            && self.in_stale_pause_notify(obj)
+        {
+            return true;
+        }
         if p == Prop::SOURCE {
             let src = v.as_str();
             if src.to_lowercase().ends_with(".lcm") || (is_cinema && !src.is_empty()) {
@@ -73,9 +81,73 @@ impl Vm {
         };
         let clear_text_pause = p == Prop::TEXTPAUSED && !v.truthy();
         let advance_message_page = p == Prop::INDEX && kind == Kind::Message;
+        let set_media_index = p == Prop::INDEX && kind != Kind::Message;
         let show = p == Prop::VISIBLE && v.truthy();
         let explicit_size_pos = v.as_int() > 0;
+        let index_val = v.as_int();
         let ok = self.scene.set(obj, p, v);
+        if ok && set_media_index {
+            let now = self.now;
+            if is_cinema {
+                if let Some(super::Clock::Cinema {
+                    movie: Some(pb),
+                    until,
+                }) = self.clocks.get_mut(obj)
+                {
+                    let total = pb.movie.duration_frames;
+                    let clamped = (index_val.max(0) as u32).min(total.saturating_sub(1));
+                    let eff_now = pb.paused_at.unwrap_or(now);
+                    pb.started_at = eff_now - f64::from(clamped) * (1000.0 / 60.0);
+                    *until = (!pb.repeat).then_some(pb.started_at + pb.duration_ms);
+                    if let Some(o) = self.scene.get_mut(obj) {
+                        o.props.insert(Prop::INDEX, Value::Int(clamped as i64));
+                    }
+                }
+            } else if kind == Kind::Other(CmdType::Sound as u8) {
+                if let Some(super::Clock::Sound(sound)) = self.clocks.get_mut(obj) {
+                    let eff_now = sound.paused_at_ms.unwrap_or(now);
+                    let pos_ms = index_val.max(0) as f64;
+                    let clamped = sound.duration_ms.map_or(pos_ms, |dur| pos_ms.min(dur));
+                    sound.started_at_ms = Some(eff_now - clamped);
+                    if let Some(o) = self.scene.get_mut(obj) {
+                        o.props.insert(Prop::INDEX, Value::Int(clamped.round() as i64));
+                    }
+                }
+            } else if matches!(kind, Kind::Image | Kind::Button) {
+                let target_idx = index_val.max(0) as usize;
+                let anim_file = self
+                    .scene
+                    .get(obj)
+                    .and_then(|o| o.anim.as_ref().map(|a| a.source.clone()));
+                let (clamped_idx, offset_ms) = if let Some(file) = anim_file
+                    && let Some(crate::assets::Asset::Image(img)) = self.assets.try_get(&file)
+                {
+                    let max_idx = img.delays.len().saturating_sub(1);
+                    let idx = target_idx.min(max_idx);
+                    let off: f64 = img.delays.iter().take(idx).map(|d| *d as f64).sum();
+                    (idx, Some(off))
+                } else {
+                    let count = self
+                        .scene
+                        .get(obj)
+                        .map(|o| o.int(Prop::COUNT, 0))
+                        .unwrap_or(0);
+                    let idx = if count > 0 {
+                        target_idx.min((count - 1) as usize)
+                    } else {
+                        target_idx
+                    };
+                    (idx, None)
+                };
+                if let Some(o) = self.scene.get_mut(obj) {
+                    o.frame = clamped_idx;
+                    o.props.insert(Prop::INDEX, Value::Int(clamped_idx as i64));
+                    if let (Some(off), Some(anim)) = (offset_ms, o.anim.as_mut()) {
+                        anim.started = Some(now - off);
+                    }
+                }
+            }
+        }
         if ok && kind == Kind::Menu && !self.prevmenus.contains_key(obj) {
             if p == Prop::WIDTH
                 && let Some(o) = self.scene.get_mut(obj)

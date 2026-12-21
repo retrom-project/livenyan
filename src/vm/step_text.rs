@@ -66,12 +66,14 @@ impl Vm {
             .map(|frame| frame.script.name.clone())
             .unwrap_or_default();
         let already_read = self.note_text_read(&read_script, pc);
+        self.cancel_pending_pause_notify(&target);
         self.run_text(&target, &tw, wait, keep_history, already_read);
     }
 
     /// TextClr: vacía el texto mostrado del objeto y suelta espera de página si aplica.
     pub(crate) fn step_text_clr(&mut self, c: &Command) {
         let t = self.eval(c.expr("Target")).as_str();
+        let mut cleared_wait = false;
         if let Some(o) = self.scene.get_mut(&t) {
             o.text.clear();
             o.shown = 0;
@@ -82,8 +84,12 @@ impl Vm {
                 && play.waiting_click
             {
                 play.waiting_click = false;
+                cleared_wait = true;
                 o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
             }
+        }
+        if cleared_wait {
+            self.cancel_pending_pause_notify(&t);
         }
     }
 

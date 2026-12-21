@@ -762,6 +762,7 @@ impl Vm {
                 sender,
                 event_prop,
                 auto_scrap_sender,
+                stale_pause_notify: false,
             });
         }
 

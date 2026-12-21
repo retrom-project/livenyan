@@ -850,7 +850,8 @@ impl Vm {
             let Some(o) = self.scene.get(&n) else {
                 continue;
             };
-            let paused = o.get(Prop::PAUSED).is_some_and(|v| v.truthy());
+            let paused = o.get(Prop::PAUSED).is_some_and(|v| v.truthy())
+                || o.get(Prop::ANIPAUSED).is_some_and(|v| v.truthy());
             let repeat = o.get(Prop::REPEAT).is_some_and(|v| v.truthy());
             let Some(anim) = o.anim.clone() else {
                 continue;
@@ -862,7 +863,13 @@ impl Vm {
                 None => continue, // aún cargando
             };
             if delays.len() < 2 {
+                let frame_count = delays.len().max(1) as i64;
                 if let Some(object) = self.scene.get_mut(&n) {
+                    object.props.insert(Prop::COUNT, Value::Int(frame_count));
+                    object
+                        .props
+                        .entry(Prop::INDEX)
+                        .or_insert(Value::Int(object.frame as i64));
                     object.anim = None;
                 }
                 continue;
@@ -872,7 +879,13 @@ impl Vm {
                 Some(s) => s,
                 None => {
                     log::debug!("GAL animation {n}: {} frames, {total} ms", delays.len());
-                    self.now
+                    let init_idx = o.int(Prop::INDEX, 0).max(0) as usize;
+                    let init_off: f64 = delays
+                        .iter()
+                        .take(init_idx.min(delays.len().saturating_sub(1)))
+                        .map(|d| *d as f64)
+                        .sum();
+                    self.now - init_off
                 }
             };
             let mut start = start;
@@ -899,9 +912,12 @@ impl Vm {
                     break;
                 }
             }
+            let frame_count = delays.len() as i64;
             if let Some(o) = self.scene.get_mut(&n) {
                 o.frame = idx;
-                o.props.insert(Prop::PLAYING, Value::Bool(!done));
+                o.props.insert(Prop::INDEX, Value::Int(idx as i64));
+                o.props.insert(Prop::COUNT, Value::Int(frame_count));
+                o.props.insert(Prop::PLAYING, Value::Bool(!done && !paused));
                 if done {
                     o.anim = None;
                 } else if let Some(anim) = o.anim.as_mut() {
@@ -916,19 +932,71 @@ impl Vm {
     }
 
     pub(crate) fn update_cinemas(&mut self) {
-        let done = self
-            .one_shot_cinemas()
-            .into_iter()
-            .filter(|name| {
-                matches!(
-                    self.clocks.get(name),
-                    Some(Clock::Cinema {
-                        until: Some(until),
-                        ..
-                    }) if *until <= self.now || self.skip
+        let now = self.now;
+        let all_cinemas: Vec<String> = self
+            .clocks
+            .iter()
+            .filter_map(|(name, clock)| matches!(clock, Clock::Cinema { .. }).then(|| name.clone()))
+            .collect();
+        let mut done = Vec::new();
+        for name in all_cinemas {
+            let (paused, repeat) = self.scene.get(&name).map_or((false, false), |o| {
+                (
+                    o.get(Prop::PAUSED).is_some_and(Value::truthy)
+                        || o.get(Prop::ANIPAUSED).is_some_and(Value::truthy),
+                    o.get(Prop::REPEAT).is_some_and(Value::truthy),
                 )
-            })
-            .collect::<Vec<_>>();
+            });
+            let mut frame_props = None;
+            let mut finished_now = false;
+            if let Some(Clock::Cinema { movie, until }) = self.clocks.get_mut(&name) {
+                if let Some(pb) = movie.as_mut() {
+                    pb.repeat = repeat;
+                    if paused {
+                        pb.paused_at.get_or_insert(now);
+                    } else if let Some(paused_at) = pb.paused_at.take() {
+                        let delta = (now - paused_at).max(0.0);
+                        pb.started_at += delta;
+                        if let Some(u) = until.as_mut() {
+                            *u += delta;
+                        }
+                    }
+                    let total_frames = pb.movie.duration_frames;
+                    let playhead_ms = pb.playhead_ms(now);
+                    let cur_frame = if total_frames == 0 {
+                        0
+                    } else {
+                        ((playhead_ms * 60.0 / 1000.0).floor() as u32)
+                            .min(total_frames.saturating_sub(1))
+                    };
+                    if let Some(u) = *until
+                        && !paused
+                        && (u <= now || self.skip)
+                    {
+                        finished_now = true;
+                        frame_props = Some((total_frames.saturating_sub(1), total_frames, false));
+                    } else {
+                        let playing = !paused && (repeat || until.is_some());
+                        frame_props = Some((cur_frame, total_frames, playing));
+                    }
+                } else if let Some(u) = *until
+                    && !paused
+                    && (u <= now || self.skip)
+                {
+                    finished_now = true;
+                }
+            }
+            if let Some((idx, count, playing)) = frame_props
+                && let Some(o) = self.scene.get_mut(&name)
+            {
+                o.props.insert(Prop::INDEX, Value::Int(idx as i64));
+                o.props.insert(Prop::COUNT, Value::Int(count as i64));
+                o.props.insert(Prop::PLAYING, Value::Bool(playing));
+            }
+            if finished_now {
+                done.push(name);
+            }
+        }
         for n in done {
             let drop_clock = match self.clocks.get_mut(&n) {
                 Some(Clock::Cinema { movie, until }) => {
@@ -1072,17 +1140,41 @@ impl Vm {
                 missing.push(name);
                 continue;
             };
-            let paused = obj.get(Prop::PAUSED).is_some_and(Value::truthy);
+            let paused = obj.get(Prop::PAUSED).is_some_and(Value::truthy)
+                || obj.get(Prop::ANIPAUSED).is_some_and(Value::truthy);
             let repeat = obj.get(Prop::REPEAT).is_some_and(Value::truthy);
             let volume = obj
                 .get(Prop::VOLUME)
                 .map(|v| super::volume_gain(v.as_f64()))
                 .unwrap_or(1.0);
+            let initial_index_ms = obj.int(Prop::INDEX, 0).max(0) as f64;
 
             let Some(Clock::Sound(sound)) = self.clocks.get_mut(&name) else {
                 continue;
             };
             sound.repeat = repeat;
+
+            // Resolve PCM duration even while paused so `GetProp(snd, COUNT)` is available
+            // immediately (e.g. `SliderNew MAX=(GetProp("事典音声", 45) - 1)`).
+            if sound.duration_ms.is_none()
+                && let Some(path) = sound.file.clone()
+            {
+                match self.assets.try_get(&path) {
+                    Some(Asset::Sound(pcm)) => {
+                        let dur = super::step_media::pcm_duration_ms(&pcm);
+                        sound.duration_ms = Some(dur);
+                        let anchor = sound.paused_at_ms.unwrap_or(now);
+                        sound
+                            .started_at_ms
+                            .get_or_insert(anchor - initial_index_ms.min(dur));
+                    }
+                    Some(Asset::Failed(_)) | Some(_) => {
+                        sound.duration_ms = Some(0.0);
+                        sound.started_at_ms.get_or_insert(now);
+                    }
+                    None => {}
+                }
+            }
 
             if sound.playing && (sound.volume - volume).abs() > 1e-4 {
                 sound.volume = volume;
@@ -1099,41 +1191,65 @@ impl Vm {
                 continue;
             }
 
+            let mut sound_props: Option<(i64, i64, bool)> = None;
+
             if paused {
                 sound.paused = true;
                 sound.paused_at_ms.get_or_insert(now);
-                continue;
-            }
-            if let Some(paused_at_ms) = sound.paused_at_ms.take() {
-                let delta = (now - paused_at_ms).max(0.0);
-                if let Some(started) = sound.started_at_ms.as_mut() {
-                    *started += delta;
+                sound.playing = false;
+                if let Some(dur) = sound.duration_ms {
+                    let pos = sound
+                        .started_at_ms
+                        .map(|s| ((sound.paused_at_ms.unwrap_or(now) - s).max(0.0)).min(dur))
+                        .unwrap_or(initial_index_ms.min(dur));
+                    sound_props = Some((pos.round() as i64, dur.round() as i64, false));
                 }
-            }
-            sound.paused = false;
-
-            if !sound.repeat && sound.playing {
-                if sound.duration_ms.is_none()
-                    && let Some(path) = sound.file.clone()
-                {
-                    match self.assets.try_get(&path) {
-                        Some(Asset::Sound(pcm)) => {
-                            sound.started_at_ms = Some(now);
-                            sound.duration_ms = Some(super::step_media::pcm_duration_ms(&pcm));
-                        }
-                        Some(Asset::Failed(_)) | Some(_) => {
-                            sound.started_at_ms = Some(now);
-                            sound.duration_ms = Some(0.0);
-                        }
-                        None => {}
+            } else {
+                if let Some(paused_at_ms) = sound.paused_at_ms.take() {
+                    let delta = (now - paused_at_ms).max(0.0);
+                    if let Some(started) = sound.started_at_ms.as_mut() {
+                        *started += delta;
                     }
                 }
-                if let (Some(start), Some(dur)) = (sound.started_at_ms, sound.duration_ms)
-                    && now >= start + dur
+                sound.paused = false;
+                if !sound.audio_started
+                    && let Some(file) = sound.file.clone()
                 {
-                    sound.playing = false;
-                    naturally_finished.push(name);
+                    sound.audio_started = true;
+                    sound.playing = true;
+                    self.events.push(super::Event::PlaySound {
+                        channel: name.clone(),
+                        file,
+                        volume: sound.volume,
+                        repeat: sound.repeat,
+                    });
+                } else {
+                    sound.playing = true;
                 }
+
+                if let (Some(start), Some(dur)) = (sound.started_at_ms, sound.duration_ms) {
+                    let elapsed = (now - start).max(0.0);
+                    if !sound.repeat && elapsed >= dur {
+                        sound.playing = false;
+                        sound_props = Some((dur.round() as i64, dur.round() as i64, false));
+                        naturally_finished.push(name.clone());
+                    } else {
+                        let pos = if sound.repeat && dur > 0.0 {
+                            elapsed.rem_euclid(dur)
+                        } else {
+                            elapsed.min(dur)
+                        };
+                        sound_props = Some((pos.round() as i64, dur.round() as i64, true));
+                    }
+                }
+            }
+
+            if let Some((idx, count, playing)) = sound_props
+                && let Some(o) = self.scene.get_mut(&name)
+            {
+                o.props.insert(Prop::INDEX, Value::Int(idx));
+                o.props.insert(Prop::COUNT, Value::Int(count));
+                o.props.insert(Prop::PLAYING, Value::Bool(playing));
             }
         }
 
@@ -1221,11 +1337,20 @@ impl Vm {
     }
 
     pub(crate) fn start_lcm_movie(&mut self, object: &str, movie: crate::lcm::Movie) {
-        let duration_ms = movie.duration_frames as f64 * (1000.0 / 60.0);
-        let repeat = self
-            .scene
-            .get(object)
-            .is_some_and(|o| o.get(Prop::REPEAT).is_some_and(Value::truthy));
+        let total_frames = movie.duration_frames;
+        let duration_ms = total_frames as f64 * (1000.0 / 60.0);
+        let (repeat, paused, start_frame) = self.scene.get(object).map_or((false, false, 0u32), |o| {
+            (
+                o.get(Prop::REPEAT).is_some_and(Value::truthy),
+                o.get(Prop::PAUSED).is_some_and(Value::truthy)
+                    || o.get(Prop::ANIPAUSED).is_some_and(Value::truthy),
+                o.int(Prop::INDEX, 0).max(0) as u32,
+            )
+        });
+        let clamped_frame = start_frame.min(total_frames.saturating_sub(1));
+        let start_offset_ms = f64::from(clamped_frame) * (1000.0 / 60.0);
+        let started_at = self.now - start_offset_ms;
+        let paused_at = paused.then_some(self.now);
         // REPEAT en un GAL: bucle de frames. En un LCM de imágenes, los clips
         // anteriores se reproducen una vez y el último sigue (playhead_ms).
         // Un LCM de texto repite la línea entera. No es el reloj de los menús.
@@ -1233,12 +1358,13 @@ impl Vm {
         self.clocks.insert(
             object.to_string(),
             Clock::Cinema {
-                until: (!repeat).then_some(self.now + duration_ms),
+                until: (!repeat).then_some(started_at + duration_ms),
                 movie: Some(CinemaPlayback {
                     movie,
-                    started_at: self.now,
+                    started_at,
                     duration_ms,
                     repeat,
+                    paused_at,
                 }),
             },
         );
@@ -1252,7 +1378,9 @@ impl Vm {
                 .or_insert(Value::Int(mh as i64));
             o.props.entry(Prop::WIDTH).or_insert(Value::Int(mw as i64));
             o.props.entry(Prop::HEIGHT).or_insert(Value::Int(mh as i64));
-            o.props.insert(Prop::PLAYING, Value::Bool(true));
+            o.props.insert(Prop::INDEX, Value::Int(clamped_frame as i64));
+            o.props.insert(Prop::COUNT, Value::Int(total_frames as i64));
+            o.props.insert(Prop::PLAYING, Value::Bool(!paused));
         }
     }
 }
@@ -1454,6 +1582,7 @@ mod tests {
             started_at: 0.0,
             duration_ms: 160.0 * frame,
             repeat: true,
+            paused_at: None,
         };
         assert_eq!(playback.sprites_at(10.0)[0].media, "a.gal");
         let late = 96.0 * frame + 64.0 * frame * 2.0 + 10.0;

@@ -639,6 +639,7 @@ fn pc_reset_all_clear_drops_call_stack() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     });
     assert_eq!(vm.frames.len(), 2);
     let mut detail = String::new();
@@ -866,6 +867,7 @@ fn nested_calls_resolve_nearest_caller_local_variable() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     });
 
     assert_eq!(vm.lookup("SE音量"), Some(&Value::Int(80)));
@@ -1714,6 +1716,7 @@ fn only_idle_handlers_return_without_yielding_the_frame() {
             sender: None,
             event_prop: Some(prop),
             auto_scrap_sender: false,
+            stale_pause_notify: false,
         });
         vm.do_return(Value::Empty);
         assert_eq!(vm.yielded, expect_yield, "{}", crate::lsb::prop_name(prop));
@@ -2810,6 +2813,7 @@ fn while_loop_completes_data_iteration_within_single_tick() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     }];
     vm.state = State::Running;
     vm.update(16.0, 20_000);
@@ -2874,6 +2878,7 @@ fn while_loop_yields_bounded_busy_poll_without_exhausting_budget() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     }];
     vm.state = State::Running;
     let steps = vm.update(16.0, 20_000);
@@ -3983,4 +3988,175 @@ fn snapshot_roundtrip_preserves_layer_type_and_cinema_flag() {
     assert!(fx.is_cinema_component);
     let memo = vm.scene.get("memo").expect("memo restored");
     assert_eq!(memo.layer_type, LayerType::Memo as u8);
+}
+
+#[test]
+fn stale_inflight_pause_notify_frame_cannot_re_pause_after_click() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::TEXTPAUSED, Value::Bool(false)),
+        ]),
+    );
+    let script = vm.frames[0].script.clone();
+    // Simulate ONNOTIFY("PAUSE") already popped from queue onto self.frames.
+    vm.frames.push(Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![Value::Str("PAUSE".into())],
+        saved_state: Some(State::Running),
+        sender: Some("msg".into()),
+        event_prop: Some(Prop::ONNOTIFY),
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    });
+    vm.ensure_play("msg").unwrap().waiting_click = true;
+    vm.scene.set("msg", Prop::TEXTPAUSED, Value::Bool(true));
+
+    // Rapid click lands while ONNOTIFY("PAUSE") frame is still on self.frames.
+    vm.click();
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(vm.frames.last().unwrap().stale_pause_notify);
+
+    // Next tick: stale frame executes SetProp("msg", TEXTPAUSED, 1) -> must be ignored!
+    vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(true));
+    assert!(
+        !vm.get_prop("msg", Prop::TEXTPAUSED).truthy(),
+        "stale ONNOTIFY(PAUSE) frame must not strand TEXTPAUSED=true"
+    );
+
+    // Also verify click recovers if a message box is somehow stranded in TEXTPAUSED && !waiting_click.
+    vm.frames.pop();
+    vm.scene.set("msg", Prop::TEXTPAUSED, Value::Bool(true));
+    vm.play_mut("msg").unwrap().plan.push_back(Pending::Click);
+    vm.click();
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+}
+
+#[test]
+fn cinema_sound_and_img_expose_index_count_and_respect_paused_and_seek() {
+    let mut vm = fixture_vm();
+    // 1) Cinema: PAUSED=1 holds INDEX at 0; unpausing advances INDEX to COUNT-1; SetProp(INDEX) seeks.
+    vm.scene.create(
+        "intro",
+        Kind::Image,
+        HashMap::from([
+            (Prop::PAUSED, Value::Bool(true)),
+            (Prop::REPEAT, Value::Bool(false)),
+        ]),
+    );
+    if let Some(o) = vm.scene.get_mut("intro") {
+        o.is_cinema_component = true;
+    }
+    let movie = crate::lcm::Movie {
+        width: 16,
+        height: 16,
+        duration_frames: 60,
+        clips: vec![],
+    };
+    vm.start_lcm_movie("intro", movie);
+    assert_eq!(vm.get_prop("intro", Prop::COUNT), Value::Int(60));
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(0));
+    assert!(!vm.get_prop("intro", Prop::PLAYING).truthy());
+
+    // Advance 500ms while paused -> INDEX must stay 0.
+    vm.now = 500.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(0));
+
+    // Unpause -> advance 500ms (30 frames at 60fps) -> INDEX ~= 30.
+    vm.apply_set_prop("intro", Prop::PAUSED, Value::Bool(false));
+    vm.update_cinemas();
+    vm.now = 1000.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(30));
+
+    // Seek via SetProp(INDEX, 10).
+    vm.apply_set_prop("intro", Prop::INDEX, Value::Int(10));
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(10));
+
+    // Advance past end -> INDEX reaches COUNT - 1 = 59 and PLAYING becomes false.
+    vm.now = 3000.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(59));
+    assert!(!vm.get_prop("intro", Prop::PLAYING).truthy());
+
+    // 2) ImgNew: SetProp(INDEX) updates o.frame and Prop::INDEX.
+    vm.scene.create(
+        "pages",
+        Kind::Image,
+        HashMap::from([(Prop::COUNT, Value::Int(5)), (Prop::INDEX, Value::Int(0))]),
+    );
+    vm.apply_set_prop("pages", Prop::INDEX, Value::Int(3));
+    assert_eq!(vm.scene.get("pages").unwrap().frame, 3);
+    assert_eq!(vm.get_prop("pages", Prop::INDEX), Value::Int(3));
+}
+
+#[test]
+fn system_vars_are_case_insensitive_for_at_prefix() {
+    let mut vm = fixture_vm();
+    vm.now = 1234.0;
+    vm.set_mouse_button(false, true);
+    assert_eq!(vm.system_var("@LClicK"), Some(Value::Bool(true)));
+    assert_eq!(vm.system_var("@Tickcount"), Some(Value::Int(1234)));
+    assert_eq!(vm.system_var("@sender"), Some(Value::Str(String::new())));
+    vm.assign("@selstr", Value::Str("hello".into()));
+    assert_eq!(vm.lookup("@SELSTR"), Some(&Value::Str("hello".into())));
+}
+
+#[test]
+fn dbfindnext_reaches_eof_so_record_count_loop_terminates() {
+    let mut db = crate::db::Db::default();
+    db.call(Func::DBCREATETABLE, &[Value::Str("t".into())], &|_| None);
+    db.load_tsv("t", "ID\tName\n1\ta\n2\tb\n");
+    assert_eq!(db.call(Func::DBRECORDCOUNT, &[], &|_| None), Some(Value::Int(2)));
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(0)));
+    assert_eq!(db.call(Func::DBFINDNEXT, &[], &|_| None), Some(Value::Bool(true)));
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(1)));
+    assert_eq!(db.call(Func::DBFINDNEXT, &[], &|_| None), Some(Value::Bool(false)));
+    // At EOF recno == record_count so `While (DBRecordCount() > DBGetRecNo())` exits.
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(2)));
+}
+
+#[test]
+fn gal_1bpp_and_lcm_negative_opacity_parse_cleanly() {
+    // Minimal Gale106 1-bpp 8x2 frame:
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"Gale106");
+    let mut hdr = vec![0u8; 0x28];
+    hdr[4..8].copy_from_slice(&8i32.to_le_bytes()); // w
+    hdr[8..12].copy_from_slice(&2i32.to_le_bytes()); // h
+    hdr[12..16].copy_from_slice(&1i32.to_le_bytes()); // bpp=1
+    hdr[16..20].copy_from_slice(&1i32.to_le_bytes()); // 1 frame
+    hdr[0x16] = 1; // raw compression (uncompressed)
+    buf.extend_from_slice(&(hdr.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // frame name len
+    buf.extend_from_slice(&[0xFF; 13]); // frame hdr (no colorkey)
+    buf.extend_from_slice(&1i32.to_le_bytes()); // 1 layer
+    buf.extend_from_slice(&8i32.to_le_bytes()); // w
+    buf.extend_from_slice(&2i32.to_le_bytes()); // h
+    buf.extend_from_slice(&1i32.to_le_bytes()); // bpp=1
+    // 2-entry BGRA palette: index 0 = black, index 1 = white
+    buf.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // left
+    buf.extend_from_slice(&0i32.to_le_bytes()); // top
+    buf.push(1); // visible
+    buf.extend_from_slice(&(-1i32).to_le_bytes()); // trans
+    buf.extend_from_slice(&255i32.to_le_bytes()); // alpha
+    buf.push(0); // alpha_on
+    buf.extend_from_slice(&0i32.to_le_bytes()); // layer name len
+    // 2 rows, 1 byte per row: 0b1010_0000 and 0b0101_0000
+    buf.extend_from_slice(&2i32.to_le_bytes());
+    buf.extend_from_slice(&[0b1010_0000, 0b0101_0000]);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // no alpha mask
+    let decoded = crate::gal::decode(&buf).expect("1-bpp GAL decodes");
+    assert_eq!((decoded.w, decoded.h), (8, 2));
+    assert_eq!(&decoded.rgba[0..4], &[255, 255, 255, 255]);
+    assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 255]);
 }
