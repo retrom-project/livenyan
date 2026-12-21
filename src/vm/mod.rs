@@ -482,6 +482,8 @@ pub struct Vm {
     vfs_layout: HashMap<String, (u32, u32)>,
     /// Variable temporal de sistema `@Temp` (`AssignTemp`): nombre de la variable enlazada.
     temp_var: Option<String>,
+    /// Pila de snapshots de variables guardadas por `PushVar(...)` / restauradas por `PopVar()`.
+    pub(super) var_stack: Vec<Vec<(String, Option<Value>)>>,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -1020,6 +1022,7 @@ impl Vm {
             vfs_image_cache: std::cell::RefCell::new(HashMap::new()),
             vfs_layout: HashMap::new(),
             temp_var: None,
+            var_stack: Vec::new(),
         };
         // Seed scope-3 status globals from the project's `.lpb` settings table
         // (e.g., `ステータス最終セーブ番号 = -1`, `StatusBGMVolume = 1000`, etc.)

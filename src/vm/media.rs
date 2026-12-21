@@ -1428,6 +1428,7 @@ mod tests {
 
     fn digit_movie() -> crate::lcm::Movie {
         let clip = |start: u32, value: &str| crate::lcm::Track {
+            name: String::new(),
             previous: None,
             start,
             duration: 4,
@@ -1560,6 +1561,7 @@ mod tests {
         use crate::lcm::{Movie, Track, TrackContent};
 
         let clip = |start: u32, dur: u32, name: &str| Track {
+            name: String::new(),
             previous: None,
             start,
             duration: dur,

@@ -20,13 +20,14 @@ use std::io::{Read, Write};
 
 const SNAP_MAGIC_V1: &[u8] = b"LNYM1";
 const SNAP_MAGIC_V2: &[u8] = b"LNYM2";
+const SNAP_MAGIC_V3: &[u8] = b"LNYM3";
 
 struct Writer(Vec<u8>);
 
 impl Writer {
     fn new() -> Self {
         let mut w = Self(Vec::with_capacity(4096));
-        w.0.extend_from_slice(SNAP_MAGIC_V2);
+        w.0.extend_from_slice(SNAP_MAGIC_V3);
         w
     }
     fn u8(&mut self, v: u8) {
@@ -281,7 +282,13 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(d: &'a [u8]) -> Result<Self, String> {
-        if d.len() >= SNAP_MAGIC_V2.len() && &d[..SNAP_MAGIC_V2.len()] == SNAP_MAGIC_V2 {
+        if d.len() >= SNAP_MAGIC_V3.len() && &d[..SNAP_MAGIC_V3.len()] == SNAP_MAGIC_V3 {
+            Ok(Self {
+                d,
+                p: SNAP_MAGIC_V3.len(),
+                version: 3,
+            })
+        } else if d.len() >= SNAP_MAGIC_V2.len() && &d[..SNAP_MAGIC_V2.len()] == SNAP_MAGIC_V2 {
             Ok(Self {
                 d,
                 p: SNAP_MAGIC_V2.len(),
@@ -715,6 +722,22 @@ impl Vm {
         w.flag_map(&self.selected);
         w.flag_map(&self.checked);
 
+        // 7. PushVar / PopVar stack (LNYM3+)
+        w.u32(self.var_stack.len() as u32);
+        for frame in &self.var_stack {
+            w.u32(frame.len() as u32);
+            for (name, val) in frame {
+                w.str(name);
+                match val {
+                    Some(v) => {
+                        w.u8(1);
+                        w.value(v);
+                    }
+                    None => w.u8(0),
+                }
+            }
+        }
+
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
         let _ = enc.write_all(&w.0);
         enc.finish().unwrap_or(w.0)
@@ -901,6 +924,25 @@ impl Vm {
         let visible = r.flag_map()?;
         let selected = r.flag_map()?;
         let checked = r.flag_map()?;
+        let mut var_stack = Vec::new();
+        if r.version >= 3 {
+            let stack_len = r.u32()? as usize;
+            var_stack.reserve(stack_len.min(256));
+            for _ in 0..stack_len {
+                let frame_len = r.u32()? as usize;
+                let mut frame = Vec::with_capacity(frame_len.min(256));
+                for _ in 0..frame_len {
+                    let name = r.str()?;
+                    let val = if r.u8()? != 0 {
+                        Some(r.value()?)
+                    } else {
+                        None
+                    };
+                    frame.push((name, val));
+                }
+                var_stack.push(frame);
+            }
+        }
 
         // Stop currently playing sounds before swapping scene.
         let old_sounds: Vec<String> = self
@@ -961,6 +1003,7 @@ impl Vm {
         self.slider_drag = None;
         self.hovered_object = None;
         self.temp_var = None;
+        self.var_stack = var_stack;
 
         // Re-request visual assets & restart repeating BGM / playing Movie channels from restored scene.
         let data = self.assets.data().clone();

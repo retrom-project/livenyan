@@ -249,7 +249,13 @@ impl Env for Vm {
             }
             Func::GETHISTORYMAXCOUNT => Value::Int(self.history_max),
             Func::SETHISTORYMAXCOUNT => {
-                self.history_max = a.first().map(|v| v.as_int()).unwrap_or(0).max(0);
+                // LiveMaker signature: SetHistoryMaxCount(format, count)
+                let count = if a.len() >= 2 {
+                    a[1].as_int()
+                } else {
+                    a.first().map(|v| v.as_int()).unwrap_or(0)
+                };
+                self.history_max = count.max(0);
                 if self.history_max > 0 {
                     while self.history.len() > self.history_max as usize {
                         self.history.pop_front();
@@ -257,9 +263,148 @@ impl Env for Vm {
                 }
                 Value::Bool(true)
             }
-            // Ventana = espacio lógico (letterbox lo resuelve SDL), así que la conversión es identidad
+            // docs/livenovel/calc.html: ToScreenX/Y(comp, coord) and ToClientX/Y(comp, coord).
             Func::TOSCREENX | Func::TOSCREENY | Func::TOCLIENTX | Func::TOCLIENTY => {
-                a.last().cloned().unwrap_or(Value::Int(0))
+                if a.len() >= 2 {
+                    let (ox, oy) = self
+                        .scene
+                        .get(&s(0))
+                        .map(|o| self.scene.abs_pos(o))
+                        .unwrap_or((0.0, 0.0));
+                    let coord = a[1].as_int();
+                    Value::Int(match f {
+                        Func::TOSCREENX => ox.round() as i64 + coord,
+                        Func::TOSCREENY => oy.round() as i64 + coord,
+                        Func::TOCLIENTX => coord - ox.round() as i64,
+                        Func::TOCLIENTY => coord - oy.round() as i64,
+                        _ => coord,
+                    })
+                } else {
+                    a.last().cloned().unwrap_or(Value::Int(0))
+                }
+            }
+            // docs/livenovel/calc.html: DBGetTable(index, out_name, out_is_status) -> bool.
+            Func::DBGETTABLE if raw.len() >= 2 => {
+                let idx = a.first().map(Value::as_int).unwrap_or(-1);
+                if idx >= 0
+                    && let Some((name, is_status)) = self
+                        .db
+                        .table_at(idx as usize)
+                        .map(|(n, st)| (n.to_string(), st))
+                {
+                    if let Some(Param::Var(name_var)) = raw.get(1)
+                        && !name_var.starts_with("____")
+                    {
+                        self.assign(name_var, Value::Str(name));
+                    }
+                    if let Some(Param::Var(status_var)) = raw.get(2)
+                        && !status_var.starts_with("____")
+                    {
+                        self.assign(status_var, Value::Bool(is_status));
+                    }
+                    Value::Bool(true)
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            // LiveMaker 3: PushVar("var1", "var2", ...) / PopVar()
+            Func::PUSHVAR => {
+                let mut frame = Vec::with_capacity(a.len());
+                for (i, val) in a.iter().enumerate() {
+                    let name = {
+                        let s_val = val.as_str();
+                        if !s_val.is_empty() {
+                            s_val
+                        } else if let Some(Param::Var(v)) = raw.get(i)
+                            && !v.starts_with("____")
+                        {
+                            v.clone()
+                        } else {
+                            continue;
+                        }
+                    };
+                    let prev = self.lookup(&name).cloned();
+                    frame.push((name, prev));
+                }
+                self.var_stack.push(frame);
+                Value::Bool(true)
+            }
+            Func::POPVAR => {
+                let Some(frame) = self.var_stack.pop() else {
+                    return Some(Value::Bool(false));
+                };
+                for (name, prev) in frame.into_iter().rev() {
+                    if let Some(val) = prev {
+                        self.assign(&name, val);
+                    } else {
+                        if let Some(f) = self.frames.last_mut() {
+                            f.locals.remove(&name);
+                        }
+                        self.globals.remove(&name);
+                    }
+                }
+                Value::Bool(true)
+            }
+            // docs/livenovel/calc.html: SetCinemaProp(comp, clip, prop, value) / GetCinemaProp
+            Func::SETCINEMAPROP => {
+                let comp = s(0);
+                let clip = s(1);
+                let prop_val = a.get(2).cloned().unwrap_or_default();
+                let prop_str = prop_val.as_str();
+                let prop_id = match &prop_val {
+                    Value::Int(n) => Some(*n),
+                    Value::Str(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                };
+                let value = a.get(3).map(Value::as_str).unwrap_or_default();
+                let result = self
+                    .cinema_mut(&comp)
+                    .map(|c| c.movie.set_clip_prop(&clip, &prop_str, prop_id, &value));
+                if let Some((matched, new_media)) = result {
+                    if let Some(media) = new_media
+                        && let Some(resolved) =
+                            self.assets.data().resolve(&media, crate::assets::IMAGE_EXTS)
+                    {
+                        self.assets.request(&resolved);
+                    }
+                    Value::Bool(matched)
+                } else {
+                    Value::Bool(false)
+                }
+            }
+            Func::GETCINEMAPROP => {
+                let comp = s(0);
+                let clip = s(1);
+                let prop_val = a.get(2).cloned().unwrap_or_default();
+                let prop_str = prop_val.as_str();
+                let prop_id = match &prop_val {
+                    Value::Int(n) => Some(*n),
+                    Value::Str(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                };
+                let val = self
+                    .cinema(&comp)
+                    .and_then(|c| c.movie.get_clip_prop(&clip, &prop_str, prop_id))
+                    .unwrap_or_default();
+                Value::Str(val)
+            }
+            // docs/livenovel/calc.html: ExtractFile(files, confirm, dest_dir) -> bool
+            Func::EXTRACTFILE => {
+                let patterns: Vec<String> = match a.first() {
+                    Some(Value::Array(items)) => items.iter().map(Value::as_str).collect(),
+                    Some(v) => vec![v.as_str()],
+                    None => vec![],
+                };
+                let dest_dir = a
+                    .get(2)
+                    .map(Value::as_str)
+                    .unwrap_or_default()
+                    .replace("{Desktop}\\", "")
+                    .replace("{Desktop}/", "")
+                    .replace("{MyDocuments}\\", "")
+                    .replace("{MyDocuments}/", "");
+                let dest_dir = dest_dir.trim_matches(['\\', '/']).to_string();
+                Value::Bool(extract_files(self, &patterns, &dest_dir))
             }
             // docs/livenovel/calc.html: LoadTextFile(variable, archivo) deja en la
             // variable un array de una entrada por línea y devuelve verdadero si leyó.
@@ -490,6 +635,90 @@ fn copy_file(vm: &mut Vm, src: &str, dst: &str) -> bool {
         return false;
     };
     write_vfs_bytes(vm, dst, &data)
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.replace('/', "\\").to_lowercase().chars().collect();
+    let t: Vec<char> = text.replace('/', "\\").to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut match_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            match_t = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            match_t += 1;
+            ti = match_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn extract_files(vm: &mut Vm, patterns: &[String], dest_dir: &str) -> bool {
+    let mut extracted = false;
+    let join_dest = |rel: &str| -> String {
+        let base = rel
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(rel)
+            .trim_matches(['\\', '/']);
+        if dest_dir.is_empty() {
+            base.to_string()
+        } else {
+            format!("{dest_dir}\\{base}")
+        }
+    };
+    for pat in patterns {
+        let pat = pat.trim();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(bytes) = read_vfs_bytes(vm, pat) {
+            let rel = strip_vfs_prefix(pat, "mem:")
+                .or_else(|| strip_vfs_prefix(pat, "save:"))
+                .unwrap_or(pat);
+            let dst = join_dest(rel);
+            if write_vfs_bytes(vm, &dst, &bytes) {
+                extracted = true;
+            }
+            continue;
+        }
+        let data = vm.assets.data().clone();
+        if pat.contains('*') || pat.contains('?') {
+            let names: Vec<String> = data
+                .names()
+                .into_iter()
+                .filter(|n| wildcard_matches(pat, n))
+                .cloned()
+                .collect();
+            for name in names {
+                if let Ok(bytes) = data.read(&name) {
+                    let dst = join_dest(&name);
+                    if write_vfs_bytes(vm, &dst, &bytes) {
+                        extracted = true;
+                    }
+                }
+            }
+        } else if let Some(resolved) = data.resolve(pat, &[""])
+            && let Ok(bytes) = data.read(&resolved)
+        {
+            let dst = join_dest(&resolved);
+            if write_vfs_bytes(vm, &dst, &bytes) {
+                extracted = true;
+            }
+        }
+    }
+    extracted
 }
 
 /// Abre una URL con el manejador del sistema. **fuente primaria** script.html OPENURL.

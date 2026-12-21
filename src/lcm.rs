@@ -17,6 +17,7 @@ pub struct Movie {
 
 #[derive(Debug, Clone)]
 pub struct Track {
+    pub name: String,
     pub previous: Option<usize>,
     pub start: u32,
     pub duration: u32,
@@ -416,6 +417,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         // Otros tipos desconocidos se saltan como opacos buscando el siguiente clip.
         if !matches!(kind, 0 | 1 | 2 | 4) {
             clips.push(Track {
+                name: String::new(),
                 previous: None,
                 start: 0,
                 duration: duration as u32,
@@ -448,9 +450,11 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             continue;
         }
 
-        if version >= 113 {
-            let _clip_name = r.string()?;
-        }
+        let clip_name = if version >= 113 {
+            r.string()?
+        } else {
+            String::new()
+        };
 
         if kind == 2 {
             // Clip de figura/rectángulo: posición, opacidad, tamaño, color, borde,
@@ -475,6 +479,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
                 let _extra = [r.int()?, r.int()?, r.int()?, r.int()?];
             }
             clips.push(Track {
+                name: clip_name,
                 previous: None,
                 start: 0,
                 duration: duration as u32,
@@ -502,6 +507,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
             let _pan = [r.int()?, r.int()?];
             let _curves = [r.curve()?, r.curve()?];
             clips.push(Track {
+                name: clip_name,
                 previous: None,
                 start: 0,
                 duration: duration as u32,
@@ -588,6 +594,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         }
         let _ = (angle, clip_start, clip_end, extra);
         clips.push(Track {
+            name: clip_name,
             previous: None,
             start: 0,
             duration: duration as u32,
@@ -645,6 +652,161 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
 }
 
 impl Movie {
+    /// Updates a named clip's property (`SetCinemaProp`).
+    /// Returns `Some(new_media)` when an image clip's media path changed so the VM can
+    /// prefetch the replacement asset, or `None` when no clip matched / non-media prop updated.
+    pub fn set_clip_prop(
+        &mut self,
+        clip_name: &str,
+        prop_str: &str,
+        prop_id: Option<i64>,
+        value: &str,
+    ) -> (bool, Option<String>) {
+        let key = prop_str.trim().to_ascii_uppercase();
+        let mut matched = false;
+        let mut new_media = None;
+        for clip in &mut self.clips {
+            if !clip.name.eq_ignore_ascii_case(clip_name) {
+                continue;
+            }
+            matched = true;
+            match key.as_str() {
+                "COP_SOURCE" | "SOURCE" => {
+                    if let TrackContent::Image(ref mut media) = clip.content {
+                        *media = value.to_string();
+                        new_media = Some(value.to_string());
+                    }
+                }
+                "COP_TEXT" | "TEXT" => {
+                    if let TrackContent::Text {
+                        value: ref mut t, ..
+                    } = clip.content
+                    {
+                        *t = value.to_string();
+                    }
+                }
+                "COP_ALPHA" | "ALPHA" | "OPACITY" => {
+                    if let Ok(v) = value.trim().parse::<i32>() {
+                        let v = v.clamp(-255, 255);
+                        clip.opacity_start = v;
+                        clip.opacity_end = v;
+                    }
+                }
+                "COP_LEFT" | "LEFT" | "X" => {
+                    if let Ok(v) = value.trim().parse::<i32>() {
+                        clip.position_start[0] = v;
+                        clip.position_end[0] = v;
+                    }
+                }
+                "COP_TOP" | "TOP" | "Y" => {
+                    if let Ok(v) = value.trim().parse::<i32>() {
+                        clip.position_start[1] = v;
+                        clip.position_end[1] = v;
+                    }
+                }
+                "COP_ZOOMX" | "ZOOMX" | "SCALEX" => {
+                    if let Ok(v) = value.trim().parse::<f64>()
+                        && v >= 0.0
+                    {
+                        clip.scale_x = [v, v];
+                    }
+                }
+                "COP_ZOOMY" | "ZOOMY" | "SCALEY" => {
+                    if let Ok(v) = value.trim().parse::<f64>()
+                        && v >= 0.0
+                    {
+                        clip.scale_y = [v, v];
+                    }
+                }
+                "COP_COLOR" | "COLOR" => {
+                    if let Ok(v) = value.trim().parse::<i32>()
+                        && let TrackContent::Text {
+                            color: ref mut c, ..
+                        } = clip.content
+                    {
+                        *c = v;
+                    }
+                }
+                _ => match prop_id {
+                    // COP_SOURCE (0/1) or PR_SOURCE (3)
+                    Some(0 | 1 | 3) => {
+                        if let TrackContent::Image(ref mut media) = clip.content {
+                            *media = value.to_string();
+                            new_media = Some(value.to_string());
+                        } else if let TrackContent::Text {
+                            value: ref mut t, ..
+                        } = clip.content
+                        {
+                            *t = value.to_string();
+                        }
+                    }
+                    // PR_TEXT (50) or COP_TEXT (2)
+                    Some(2 | 50) => {
+                        if let TrackContent::Text {
+                            value: ref mut t, ..
+                        } = clip.content
+                        {
+                            *t = value.to_string();
+                        }
+                    }
+                    // PR_ALPHA (12)
+                    Some(12) => {
+                        if let Ok(v) = value.trim().parse::<i32>() {
+                            let v = v.clamp(-255, 255);
+                            clip.opacity_start = v;
+                            clip.opacity_end = v;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        (matched, new_media)
+    }
+
+    pub fn get_clip_prop(
+        &self,
+        clip_name: &str,
+        prop_str: &str,
+        prop_id: Option<i64>,
+    ) -> Option<String> {
+        let clip = self
+            .clips
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(clip_name))?;
+        let key = prop_str.trim().to_ascii_uppercase();
+        match key.as_str() {
+            "COP_SOURCE" | "SOURCE" => match &clip.content {
+                TrackContent::Image(m) => Some(m.clone()),
+                _ => None,
+            },
+            "COP_TEXT" | "TEXT" => match &clip.content {
+                TrackContent::Text { value, .. } => Some(value.clone()),
+                _ => None,
+            },
+            "COP_ALPHA" | "ALPHA" | "OPACITY" => Some(clip.opacity_start.to_string()),
+            "COP_LEFT" | "LEFT" | "X" => Some(clip.position_start[0].to_string()),
+            "COP_TOP" | "TOP" | "Y" => Some(clip.position_start[1].to_string()),
+            "COP_COLOR" | "COLOR" => match &clip.content {
+                TrackContent::Text { color, .. } => Some(color.to_string()),
+                _ => None,
+            },
+            _ => match prop_id {
+                Some(0 | 1 | 3) => match &clip.content {
+                    TrackContent::Image(m) => Some(m.clone()),
+                    TrackContent::Text { value, .. } => Some(value.clone()),
+                    _ => None,
+                },
+                Some(2 | 50) => match &clip.content {
+                    TrackContent::Text { value, .. } => Some(value.clone()),
+                    _ => None,
+                },
+                Some(12) => Some(clip.opacity_start.to_string()),
+                _ => None,
+            },
+        }
+    }
+
     /// Último clip de imagen que llega al final de la línea, si lo hay.
     /// `REPEAT` repite ese tramo; los clips anteriores no vuelven.
     /// Un cine solo de texto no entra aquí y la línea se repite entera.
@@ -1217,6 +1379,7 @@ mod tests {
     #[test]
     fn image_playlist_repeat_keeps_the_last_clip() {
         let clip = |start: u32, dur: u32, name: &str| Track {
+            name: String::new(),
             previous: None,
             start,
             duration: dur,

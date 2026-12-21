@@ -394,6 +394,7 @@ impl Vm {
             self.queue.clear();
             self.state = State::Running;
             self.temp_var = None;
+            self.var_stack.clear();
             if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
                 self.state = State::Ended;
             }
@@ -433,6 +434,7 @@ impl Vm {
         self.queue.clear();
         self.state = State::Running;
         self.temp_var = None;
+        self.var_stack.clear();
         if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
             self.state = State::Ended;
         }

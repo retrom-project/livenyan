@@ -11,6 +11,7 @@ pub struct Table {
     pub fields: Vec<String>,
     pub rows: Vec<Vec<Value>>,
     pub recno: usize,
+    pub is_status: bool,
 }
 
 fn value_list(v: &Value) -> Vec<Value> {
@@ -187,6 +188,13 @@ impl Db {
         t.rows.len()
     }
 
+    pub fn table_at(&self, index: usize) -> Option<(&str, bool)> {
+        self.tables
+            .iter()
+            .nth(index)
+            .map(|(name, tb)| (name.as_str(), tb.is_status))
+    }
+
     /// Ejecuta una función DB*. `load` lee un fichero del juego (para DBLoadTsvFile).
     pub fn call(
         &mut self,
@@ -200,7 +208,14 @@ impl Db {
         Some(match f {
             Func::DBCREATETABLE => {
                 let name = s(a, 0);
-                self.tables.insert(name.clone(), Table::default());
+                let is_status = b(a, 1);
+                self.tables.insert(
+                    name.clone(),
+                    Table {
+                        is_status,
+                        ..Table::default()
+                    },
+                );
                 self.active = name;
                 Value::Bool(true)
             }
@@ -268,6 +283,7 @@ impl Db {
                     fields: src.fields.clone(),
                     rows: Vec::new(),
                     recno: 0,
+                    is_status: src.is_status,
                 };
                 if a.len() >= 3 {
                     let fields = value_list(&a[1]);

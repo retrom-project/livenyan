@@ -4245,3 +4245,191 @@ fn sysevents_delegate_to_onnotify_and_listcompo_reads_cabinets() {
         Some(&Value::Array(vec![Value::Str("bg_saved".into())]))
     );
 }
+
+#[test]
+fn engine_builtins_history_coords_db_pushvar_cinema_and_extract() {
+    let mut vm = fixture_vm();
+
+    // 1. SetHistoryMaxCount(format, count) uses arg 1 and trims history.
+    for i in 0..5 {
+        vm.history.push_back(HistoryEntry {
+            page: "p".into(),
+            text: vec![TextItem::Char(i.to_string())],
+        });
+    }
+    assert_eq!(
+        vm.call_engine(
+            Func::SETHISTORYMAXCOUNT,
+            &[Value::Str("標準".into()), Value::Int(2)],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(vm.history_max, 2);
+    assert_eq!(vm.history.len(), 2);
+
+    // 2. ToScreenX/Y & ToClientX/Y transform via abs_pos(obj).
+    vm.scene.create(
+        "panel",
+        Kind::Box,
+        HashMap::from([(Prop::LEFT, Value::Int(100)), (Prop::TOP, Value::Int(50))]),
+    );
+    vm.scene.create(
+        "child",
+        Kind::Box,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("panel".into())),
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(30)),
+        ]),
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOSCREENX, &[Value::Str("child".into()), Value::Int(5)], &[]),
+        Some(Value::Int(125))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOSCREENY, &[Value::Str("child".into()), Value::Int(7)], &[]),
+        Some(Value::Int(87))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOCLIENTX, &[Value::Str("child".into()), Value::Int(125)], &[]),
+        Some(Value::Int(5))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOCLIENTY, &[Value::Str("child".into()), Value::Int(87)], &[]),
+        Some(Value::Int(7))
+    );
+
+    // 3. DBCreateTable(name, is_status) + DBGetTable(i, out_name, out_is_status) -> bool.
+    vm.call_engine(
+        Func::DBCREATETABLE,
+        &[Value::Str("a_normal".into()), Value::Bool(false)],
+        &[],
+    );
+    vm.call_engine(
+        Func::DBCREATETABLE,
+        &[Value::Str("b_status".into()), Value::Bool(true)],
+        &[],
+    );
+    let r0 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(0), Value::Empty, Value::Empty],
+        &[Param::Int(0), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r0, Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("nm"), Some(&Value::Str("a_normal".into())));
+    assert_eq!(vm.lookup("st"), Some(&Value::Bool(false)));
+    let r1 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(1), Value::Empty, Value::Empty],
+        &[Param::Int(1), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r1, Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("nm"), Some(&Value::Str("b_status".into())));
+    assert_eq!(vm.lookup("st"), Some(&Value::Bool(true)));
+    let r2 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(2), Value::Empty, Value::Empty],
+        &[Param::Int(2), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r2, Some(Value::Bool(false)));
+
+    // 4. PushVar / PopVar + LNYM3 snapshot roundtrip.
+    vm.assign("選択値", Value::Str("orig".into()));
+    vm.assign("選択番号", Value::Int(3));
+    assert_eq!(
+        vm.call_engine(
+            Func::PUSHVAR,
+            &[Value::Str("選択値".into()), Value::Str("選択番号".into())],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    vm.assign("選択値", Value::Str("nested".into()));
+    vm.assign("選択番号", Value::Int(9));
+    let snap = vm.encode_snapshot();
+    vm.restore_snapshot(&snap).expect("restore LNYM3 snapshot");
+    assert_eq!(vm.lookup("選択値"), Some(&Value::Str("nested".into())));
+    assert_eq!(vm.call_engine(Func::POPVAR, &[], &[]), Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("選択値"), Some(&Value::Str("orig".into())));
+    assert_eq!(vm.lookup("選択番号"), Some(&Value::Int(3)));
+
+    // 5. SetCinemaProp / GetCinemaProp.
+    let movie = crate::lcm::Movie {
+        width: 100,
+        height: 100,
+        duration_frames: 10,
+        clips: vec![crate::lcm::Track {
+            name: "chara".into(),
+            previous: None,
+            start: 0,
+            duration: 10,
+            order: 0,
+            pivot: [0, 0],
+            position_start: [0, 0],
+            position_end: [0, 0],
+            position_curve: [0, 0],
+            scale_x: [1.0, 1.0],
+            scale_y: [1.0, 1.0],
+            scale_curve: [0, 0],
+            opacity_start: 255,
+            opacity_end: 255,
+            period: 0,
+            flags: [false, false, false],
+            content: crate::lcm::TrackContent::Image("old.gal".into()),
+        }],
+    };
+    vm.scene.create("cin", Kind::Image, HashMap::new());
+    vm.start_lcm_movie("cin", movie);
+    assert_eq!(
+        vm.call_engine(
+            Func::SETCINEMAPROP,
+            &[
+                Value::Str("cin".into()),
+                Value::Str("chara".into()),
+                Value::Str("COP_SOURCE".into()),
+                Value::Str("new.gal".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::GETCINEMAPROP,
+            &[
+                Value::Str("cin".into()),
+                Value::Str("chara".into()),
+                Value::Str("COP_SOURCE".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Str("new.gal".into()))
+    );
+
+    // 6. ExtractFile(mem:..., 0, "SS") writes into save_dir/SS/<file>.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "livenyan_extract_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    vm.save_dir = tmp_dir.clone();
+    vm.mem_files.insert("shot1.gal".into(), b"GALDATA".to_vec());
+    assert_eq!(
+        vm.call_engine(
+            Func::EXTRACTFILE,
+            &[
+                Value::Str("mem:shot1.gal".into()),
+                Value::Int(0),
+                Value::Str("SS".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        std::fs::read(tmp_dir.join("SS").join("shot1.gal")).unwrap(),
+        b"GALDATA"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
