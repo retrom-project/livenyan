@@ -370,6 +370,9 @@ impl<B: RenderBackend> WebSession<B> {
                     channel,
                     duration_ms,
                 } => self.audio.fade_out(&channel, duration_ms),
+                VmEvent::SetSoundVolume { channel, volume } => {
+                    self.audio.set_volume(&channel, volume)
+                }
             }
         }
         self.audio.update(&self.assets, vm_now);

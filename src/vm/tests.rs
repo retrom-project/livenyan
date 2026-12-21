@@ -3444,3 +3444,257 @@ fn setprop_text_on_open_modal_menu_refreshes_choices_saved_state_and_auto_width(
                 && values == &vec!["01. 2026/12/21 19:45 第一章 教室".to_string(), "02. ----".to_string()]
     ));
 }
+
+#[test]
+fn sound_autoscraps_after_pcm_duration_and_unblocks_wait_exists() {
+    let mut vm = fixture_vm();
+    vm.now = 100.0;
+
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("キャンセル".into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(1000)),
+                (Prop::REPEAT, int_expr(0)),
+                (Prop::AUTOSCRAP, int_expr(1)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+
+    assert!(vm.scene.get("キャンセル").is_some());
+    assert_eq!(
+        vm.get_prop("キャンセル", Prop::PLAYING),
+        Value::Bool(true)
+    );
+    assert!(
+        vm.events
+            .iter()
+            .any(|e| matches!(e, Event::PlaySound { channel, repeat: false, .. } if channel == "キャンセル"))
+    );
+
+    // Wait a tiny amount — sound should still exist before PCM duration completes.
+    vm.now = 101.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("キャンセル").is_some(),
+        "AUTOSCRAP sound must remain alive while playing"
+    );
+
+    // Advance well past se.wav clip duration — sound must auto-scrap so Exists() becomes false.
+    vm.now = 10_000.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("キャンセル").is_none(),
+        "one-shot AUTOSCRAP=1 sound must auto-scrap after finishing"
+    );
+    assert_eq!(
+        vm.call_engine(Func::EXISTS, &[Value::Str("キャンセル".into())], &[]),
+        Some(Value::Bool(false))
+    );
+}
+
+#[test]
+fn sound_autoscraps_immediately_when_asset_missing() {
+    let mut vm = fixture_vm();
+    vm.now = 50.0;
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("missing_se".into()))),
+                (Prop::SOURCE, literal(Param::Str("nonexistent.ogg".into()))),
+                (Prop::REPEAT, int_expr(0)),
+                (Prop::AUTOSCRAP, int_expr(1)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+    assert!(vm.scene.get("missing_se").is_some());
+
+    vm.now = 51.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("missing_se").is_none(),
+        "missing AUTOSCRAP=1 sound must not stall Wait(Exists(...) == 1)"
+    );
+}
+
+#[test]
+fn movie_stop_fades_and_scraps_sound_channels_and_respects_replacement() {
+    let mut vm = fixture_vm();
+    vm.now = 1000.0;
+
+    let make_bgm = |name: &str| Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str(name.into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(1000)),
+                (Prop::REPEAT, int_expr(1)),
+                (Prop::AUTOSCRAP, int_expr(0)),
+            ]),
+        )],
+    };
+    let make_stop = |target: &str, time_ms: i32, wait: i32| Command {
+        kind: CmdType::MovieStop as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 2,
+        fields: vec![
+            (
+                "Target".into(),
+                crate::lsb::Field::Expr(literal(Param::Str(target.into()))),
+            ),
+            ("Time".into(), crate::lsb::Field::Expr(int_expr(time_ms))),
+            ("Wait".into(), crate::lsb::Field::Expr(int_expr(wait))),
+            ("StopEvent".into(), crate::lsb::Field::Expr(int_expr(0))),
+        ],
+    };
+
+    // 1) Time=0 immediately stops and scraps the Sound object.
+    vm.step_sound(&make_bgm("bgm_instant"));
+    vm.events.clear();
+    vm.step_movie_stop(&make_stop("bgm_instant", 0, 0));
+    assert!(vm.scene.get("bgm_instant").is_none());
+    assert!(
+        vm.events
+            .iter()
+            .any(|e| matches!(e, Event::StopSound { channel } if channel == "bgm_instant"))
+    );
+
+    // 2) Time=500, Wait=0 emits FadeSound, keeps object alive during fade, then scraps at deadline.
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.events.clear();
+    vm.step_movie_stop(&make_stop("ワードBGM", 500, 0));
+    assert!(matches!(vm.state, State::Running));
+    assert!(vm.scene.get("ワードBGM").is_some());
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::FadeSound {
+            channel,
+            duration_ms: 500
+        } if channel == "ワードBGM"
+    )));
+
+    vm.now = 1499.0;
+    vm.update_sounds();
+    assert!(vm.scene.get("ワードBGM").is_some());
+
+    vm.now = 1500.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("ワードBGM").is_none(),
+        "MovieStop fade must scrap the sound object once fade completes"
+    );
+
+    // 3) Replacing a fading Sound channel with a new Sound must cancel the old stop deadline.
+    vm.now = 2000.0;
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.step_movie_stop(&make_stop("ワードBGM", 2000, 0));
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.now = 5000.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("ワードBGM").is_some(),
+        "new Sound created on the same channel must not be scrapped by an earlier MovieStop"
+    );
+
+    // 4) Time=500, Wait=1 enters State::WaitUntil for 500ms.
+    vm.now = 6000.0;
+    vm.step_movie_stop(&make_stop("ワードBGM", 500, 1));
+    assert!(matches!(
+        vm.state,
+        State::WaitUntil {
+            until,
+            skippable: false
+        } if (until - 6500.0).abs() < 1e-6
+    ));
+}
+
+#[test]
+fn sound_volume_motion_and_snapshot_restore_sync_set_sound_volume() {
+    let mut vm = fixture_vm();
+    vm.now = 0.0;
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("BGM".into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(0)),
+                (Prop::REPEAT, int_expr(1)),
+                (Prop::AUTOSCRAP, int_expr(0)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+
+    // Snapshot & restore (simulating GameSave(50) -> GameLoad(50) when BGM was faded to 0).
+    let snap = vm.encode_snapshot();
+    vm.events.clear();
+    vm.restore_snapshot(&snap).expect("restore snapshot");
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::PlaySound {
+            channel,
+            volume,
+            repeat: true,
+            ..
+        } if channel == "BGM" && volume.abs() < 1e-6
+    )));
+
+    // PropMotion fades BGM volume back up to 1000 over 500ms — update_sounds must emit SetSoundVolume.
+    vm.events.clear();
+    vm.scene.add_motion(crate::scene::Motion {
+        name: Some("BGMフェード".into()),
+        obj: "BGM".into(),
+        prop: Prop::VOLUME,
+        from: 0.0,
+        to: 1000.0,
+        start: 0.0,
+        dur: 500.0,
+        soft: false,
+        move_type: 0,
+    });
+    vm.now = 250.0;
+    vm.scene.update(250.0);
+    vm.update_sounds();
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 0.5).abs() < 0.02
+    )));
+
+    vm.events.clear();
+    vm.now = 500.0;
+    vm.scene.update(500.0);
+    vm.update_sounds();
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 1.0).abs() < 0.02
+    )));
+}

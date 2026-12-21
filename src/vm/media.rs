@@ -1052,6 +1052,109 @@ impl Vm {
             }
         }
     }
+
+    fn sound_names(&self) -> Vec<String> {
+        self.clocks
+            .iter()
+            .filter_map(|(name, clock)| matches!(clock, Clock::Sound(_)).then(|| name.clone()))
+            .collect()
+    }
+
+    pub(crate) fn update_sounds(&mut self) {
+        let now = self.now;
+        let names = self.sound_names();
+        let mut stop_scrapped = Vec::new();
+        let mut naturally_finished = Vec::new();
+        let mut missing = Vec::new();
+
+        for name in names {
+            let Some(obj) = self.scene.get(&name) else {
+                missing.push(name);
+                continue;
+            };
+            let paused = obj.get(Prop::PAUSED).is_some_and(Value::truthy);
+            let repeat = obj.get(Prop::REPEAT).is_some_and(Value::truthy);
+            let volume = obj
+                .get(Prop::VOLUME)
+                .map(|v| super::volume_gain(v.as_f64()))
+                .unwrap_or(1.0);
+
+            let Some(Clock::Sound(sound)) = self.clocks.get_mut(&name) else {
+                continue;
+            };
+            sound.repeat = repeat;
+
+            if sound.playing && (sound.volume - volume).abs() > 1e-4 {
+                sound.volume = volume;
+                self.events.push(super::Event::SetSoundVolume {
+                    channel: name.clone(),
+                    volume,
+                });
+            }
+
+            if let Some(deadline) = sound.stop_at_ms
+                && now >= deadline
+            {
+                stop_scrapped.push(name);
+                continue;
+            }
+
+            if paused {
+                sound.paused = true;
+                sound.paused_at_ms.get_or_insert(now);
+                continue;
+            }
+            if let Some(paused_at_ms) = sound.paused_at_ms.take() {
+                let delta = (now - paused_at_ms).max(0.0);
+                if let Some(started) = sound.started_at_ms.as_mut() {
+                    *started += delta;
+                }
+            }
+            sound.paused = false;
+
+            if !sound.repeat && sound.playing {
+                if sound.duration_ms.is_none()
+                    && let Some(path) = sound.file.clone()
+                {
+                    match self.assets.try_get(&path) {
+                        Some(Asset::Sound(pcm)) => {
+                            sound.started_at_ms = Some(now);
+                            sound.duration_ms = Some(super::step_media::pcm_duration_ms(&pcm));
+                        }
+                        Some(Asset::Failed(_)) | Some(_) => {
+                            sound.started_at_ms = Some(now);
+                            sound.duration_ms = Some(0.0);
+                        }
+                        None => {}
+                    }
+                }
+                if let (Some(start), Some(dur)) = (sound.started_at_ms, sound.duration_ms)
+                    && now >= start + dur
+                {
+                    sound.playing = false;
+                    naturally_finished.push(name);
+                }
+            }
+        }
+
+        for name in missing {
+            self.clocks.remove(&name);
+        }
+        for name in stop_scrapped {
+            self.clocks.remove(&name);
+            self.events.push(super::Event::StopSound {
+                channel: name.clone(),
+            });
+            self.scrap_component(&name);
+        }
+        for name in naturally_finished {
+            self.clocks.remove(&name);
+            if let Some(o) = self.scene.get_mut(&name) {
+                o.props.insert(Prop::PLAYING, Value::Bool(false));
+            }
+            self.finish_visual_playback(&name);
+        }
+    }
     /// Estado de reproducción de una caja, a debug, como mucho una vez por segundo y caja.
     fn play_debug(&mut self, name: &str, st: &str) {
         if !log::log_enabled!(log::Level::Debug) {

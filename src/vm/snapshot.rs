@@ -928,6 +928,7 @@ impl Vm {
         // Re-request visual assets & restart repeating BGM / playing Movie channels from restored scene.
         let data = self.assets.data().clone();
         let mut restart_sounds = Vec::new();
+        let mut restored_sound_clocks = Vec::new();
         let mut restart_movies = Vec::new();
         for o in self.scene.live() {
             let src = o.str(Prop::SOURCE);
@@ -936,18 +937,26 @@ impl Vm {
             {
                 self.assets.request(&resolved);
             }
-            if o.kind == Kind::Other(CmdType::Sound as u8)
-                && o.get(Prop::REPEAT).is_some_and(Value::truthy)
-                && !o.get(Prop::PAUSED).is_some_and(Value::truthy)
-                && let Some(file) = data.resolve(&src, SOUND_EXTS)
-            {
+            if o.kind == Kind::Other(CmdType::Sound as u8) {
+                let repeat = o.get(Prop::REPEAT).is_some_and(Value::truthy);
+                let paused = o.get(Prop::PAUSED).is_some_and(Value::truthy);
                 let vol = (o.int(Prop::VOLUME, 1000).clamp(0, 1000) as f32) / 1000.0;
-                restart_sounds.push(Event::PlaySound {
-                    channel: o.name.clone(),
-                    file,
-                    volume: vol,
-                    repeat: true,
-                });
+                if repeat
+                    && !paused
+                    && let Some(file) = data.resolve(&src, SOUND_EXTS)
+                {
+                    restart_sounds.push(Event::PlaySound {
+                        channel: o.name.clone(),
+                        file: file.clone(),
+                        volume: vol,
+                        repeat: true,
+                    });
+                    restored_sound_clocks.push((o.name.clone(), Some(file), vol, true, false));
+                } else if !repeat && o.get(Prop::AUTOSCRAP).is_some_and(Value::truthy) {
+                    // One-shot SEs are not restarted across GameLoad; finish on next tick so
+                    // Wait(Exists(se) == 1) cannot stall on a stale snapshot sound.
+                    restored_sound_clocks.push((o.name.clone(), None, vol, false, false));
+                }
             }
             if o.kind == Kind::Movie
                 && o.get(Prop::PLAYING).is_some_and(Value::truthy)
@@ -957,6 +966,9 @@ impl Vm {
             }
         }
         self.events.extend(restart_sounds);
+        for (name, file, vol, repeat, paused) in restored_sound_clocks {
+            self.start_sound_clock(&name, file, vol, repeat, paused);
+        }
         for name in restart_movies {
             let _ = self.restart_video(&name);
         }

@@ -927,6 +927,11 @@ pub fn run(
                         a.fade_out(&channel, duration_ms)
                     }
                 }
+                VmEvent::SetSoundVolume { channel, volume } => {
+                    if let Some(a) = audio.as_mut() {
+                        a.set_volume(&channel, volume)
+                    }
+                }
             }
         }
         if let Some(a) = audio.as_mut() {

@@ -110,6 +110,18 @@ impl WebAudioMixer {
         }
     }
 
+    pub fn set_volume(&mut self, channel: &str, volume: f32) {
+        let clamped = bounded_gain(volume);
+        for p in &mut self.pending {
+            if p.channel == channel {
+                p.volume = clamped;
+            }
+        }
+        if let Some(ch) = self.channels.get_mut(channel) {
+            ch.base_gain = bounded_gain(clamped * self.master);
+        }
+    }
+
     pub fn update(&mut self, assets: &Assets, now_ms: f64) {
         self.now_ms = now_ms;
         let mut still = Vec::new();
@@ -331,5 +343,26 @@ mod tests {
         let mut out = vec![0.0f32; 64];
         mixer.render(&mut out);
         assert_eq!(mixer.active_channels(), 0);
+    }
+
+    #[test]
+    fn mixer_set_volume_updates_pending_and_active_channels() {
+        let pcm = Arc::new(Pcm {
+            rate: 48_000,
+            channels: 1,
+            samples: vec![16384; 256],
+        });
+        let mut mixer = WebAudioMixer::new(48_000, 1.0);
+        mixer.play("bgm".into(), "bgm.wav".into(), 0.0, true);
+        mixer.set_volume("bgm", 0.75);
+        assert_eq!(mixer.pending.len(), 1);
+        assert!((mixer.pending[0].volume - 0.75).abs() < 1e-6);
+
+        let pending = mixer.pending.pop().unwrap();
+        mixer.start_channel(pending, pcm);
+        assert!((mixer.channels["bgm"].base_gain - 0.75).abs() < 1e-6);
+
+        mixer.set_volume("bgm", 0.25);
+        assert!((mixer.channels["bgm"].base_gain - 0.25).abs() < 1e-6);
     }
 }

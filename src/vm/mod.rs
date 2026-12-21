@@ -90,6 +90,10 @@ pub enum Event {
         channel: String,
         duration_ms: u64,
     },
+    SetSoundVolume {
+        channel: String,
+        volume: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -199,10 +203,28 @@ struct ExternalVideoPlayback {
     repeat: bool,
 }
 
+struct SoundPlayback {
+    /// Resolved asset path for duration lookup (`None` when source is empty or missing).
+    file: Option<String>,
+    /// Playback start timestamp once PCM duration is known.
+    started_at_ms: Option<f64>,
+    /// Natural clip duration in milliseconds once decoded (`Some(0.0)` if empty/missing/failed).
+    duration_ms: Option<f64>,
+    /// Explicit fade/stop deadline set by `MovieStop` (always stops & scraps when reached).
+    stop_at_ms: Option<f64>,
+    /// Last volume gain (`0.0..=1.0`) synchronized to the host audio mixer.
+    volume: f32,
+    repeat: bool,
+    paused: bool,
+    paused_at_ms: Option<f64>,
+    playing: bool,
+}
+
 /// Un reloj de medio por objeto. El placeholder, el LCM y el vídeo no conviven.
 enum Clock {
     Video(VideoPlayback),
     ExternalVideo(ExternalVideoPlayback),
+    Sound(SoundPlayback),
     Cinema {
         movie: Option<CinemaPlayback>,
         /// Plazo de una pasada. `None` si repite, o si ese plazo ya disparó ONPLAYEND.
@@ -670,7 +692,7 @@ impl Vm {
             .iter()
             .filter_map(|(name, clock)| match clock {
                 Clock::Video(_) | Clock::ExternalVideo(_) => Some(name.clone()),
-                Clock::Cinema { .. } => None,
+                Clock::Cinema { .. } | Clock::Sound(_) => None,
             })
             .collect()
     }
@@ -1872,6 +1894,7 @@ impl Vm {
         self.update_anims();
         self.update_cinemas();
         self.update_videos();
+        self.update_sounds();
         self.fire_idle_events();
         self.dispatch_events();
         self.yielded = false;
@@ -2484,6 +2507,11 @@ impl Vm {
 
     fn retire_objects(&mut self, objects: Vec<crate::scene::Obj>) {
         for o in objects {
+            if o.kind == Kind::Other(CmdType::Sound as u8) {
+                self.events.push(Event::StopSound {
+                    channel: o.name.clone(),
+                });
+            }
             self.clear_clock(&o.name);
             self.timers.remove(&o.name);
             self.prevmenus.remove(&o.name);
