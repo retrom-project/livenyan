@@ -10,7 +10,7 @@ use crate::lsb::names::Func;
 use crate::lsb::{CmdType, Command, LiveParser, Lsb, Param, Prop};
 pub use crate::scene::ROOT;
 use crate::scene::{Kind, Pending, Playback, Scene, TextItem, prop_of};
-use crate::text::TextRenderer;
+use crate::text::{FontCacheKey, TextRenderer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -370,7 +370,7 @@ pub struct Vm {
     pub save_dir: PathBuf,
     translations: HashMap<String, String>,
     pending_component_dimensions: Option<(String, u32, u32)>,
-    menu_fonts: HashMap<String, Option<TextRenderer>>,
+    menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     menu_font_override: Option<(PathBuf, u32)>,
     pixel_fonts: Arc<PixelFontCatalog>,
     frames: Vec<Frame>,
@@ -2679,7 +2679,7 @@ impl Vm {
         let line_count = prepared.lines().count().max(1) as i64;
         let measured_w = if prepared.is_empty() {
             0i64
-        } else if let Some(renderer) = self.message_font(&family) {
+        } else if let Some(renderer) = self.message_font(&family, font_h, font_style) {
             let px = renderer.size_for_cell_height(font_h);
             prepared
                 .lines()

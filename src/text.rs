@@ -532,6 +532,45 @@ enum FontBackend {
     },
 }
 
+/// Cache key for loaded `TextRenderer` instances across VM and renderers.
+/// Exact-matched `.lft` pixel fonts are keyed by `(family, cell_height, bold/italic)`;
+/// outline fonts are size-independent (`pixel_height = 0`, `pixel_style = 0`) so glyph caches
+/// are shared across sizes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FontCacheKey {
+    family: String,
+    pixel_height: u16,
+    pixel_style: u8,
+}
+
+impl FontCacheKey {
+    pub fn for_request(
+        family: &str,
+        font_height: f32,
+        font_style: u8,
+        catalog: &PixelFontCatalog,
+    ) -> Self {
+        let req_h = font_height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        let req_style = font_style & 0x03;
+        if outline_family_query(family).is_none()
+            && !family.is_empty()
+            && catalog.get_exact(family, req_h, req_style).is_some()
+        {
+            Self {
+                family: family.to_string(),
+                pixel_height: req_h,
+                pixel_style: req_style,
+            }
+        } else {
+            Self {
+                family: family.to_string(),
+                pixel_height: 0,
+                pixel_style: 0,
+            }
+        }
+    }
+}
+
 pub struct TextRenderer {
     backend: FontBackend,
     /// Etiqueta para logs (ruta TTF o `LivePixelFont:nombre`).
@@ -626,6 +665,40 @@ impl TextRenderer {
         matches!(self.backend, FontBackend::Pixel { .. })
     }
 
+    fn baked_style(&self) -> u8 {
+        match &self.backend {
+            FontBackend::Pixel { font, .. } => font.font_style & (STYLE_BOLD | STYLE_ITALIC),
+            FontBackend::Outline { .. } => 0,
+        }
+    }
+
+    /// Resuelve `FONTNAME` para una altura y estilo dados: primero coincidencia exacta en
+    /// catálogo `.lft` (`(family, cell_height, bold/italic)`, idéntico a `TPixelFontManager`),
+    /// y si no existe coincidencia exacta cae a fuentes de contorno (Web host o TTF del sistema).
+    pub fn load_family_for_size(
+        family: &str,
+        font_height: f32,
+        font_style: u8,
+        catalog: &PixelFontCatalog,
+        outline_override: Option<(PathBuf, u32)>,
+    ) -> Option<Self> {
+        let req_h = font_height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
+        let req_style = font_style & 0x03;
+        // Un nombre con sustituto de contorno no pasa por el `.lft` embebido.
+        if outline_family_query(family).is_none()
+            && !family.is_empty()
+            && let Some(pixel) = catalog.get_exact(family, req_h, req_style)
+        {
+            let renderer = Self::load_lft(pixel);
+            log::info!(
+                "font family {family:?} ({req_h}px style={req_style}) using {}",
+                renderer.face()
+            );
+            return Some(renderer);
+        }
+        Self::load_outline_family(family, outline_override)
+    }
+
     /// Resuelve `FONTNAME`: primero catálogo `.lft`, luego fuentes host (Web) o TTF del sistema.
     pub fn load_family(
         family: &str,
@@ -641,6 +714,13 @@ impl TextRenderer {
             log::info!("font family {family:?} using {}", renderer.face());
             return Some(renderer);
         }
+        Self::load_outline_family(family, outline_override)
+    }
+
+    fn load_outline_family(
+        family: &str,
+        outline_override: Option<(PathBuf, u32)>,
+    ) -> Option<Self> {
         if outline_override.is_none() {
             let guard = host_fonts_cell().lock().unwrap();
             if let Some((primary, face)) = guard.primary.clone() {
@@ -710,7 +790,8 @@ impl TextRenderer {
         px: f32,
         font_style: u8,
     ) -> f32 {
-        let bold_extra = if (font_style & STYLE_BOLD) != 0 {
+        let synth_style = font_style & !self.baked_style();
+        let bold_extra = if (synth_style & STYLE_BOLD) != 0 {
             bold_extra_advance(px)
         } else {
             0.0
@@ -847,6 +928,7 @@ impl TextRenderer {
             }
         };
 
+        let baked_style = self.baked_style();
         for item in items {
             match item {
                 TextItem::Newline => {
@@ -857,7 +939,7 @@ impl TextRenderer {
                     cur_style = st.font_style.unwrap_or(base_style);
                 }
                 TextItem::Char(text) => {
-                    let bold_extra = if (cur_style & STYLE_BOLD) != 0 {
+                    let bold_extra = if ((cur_style & !baked_style) & STYLE_BOLD) != 0 {
                         bold_extra_advance(px)
                     } else {
                         0.0
@@ -1231,10 +1313,12 @@ impl TextRenderer {
             rgba[o + 3] = oa as u8;
         };
 
+        let baked_style = self.baked_style();
         let blit_glyph =
             |rgba: &mut [u8], g: &Glyph, pen_x: f32, top: f32, col: [u8; 4], style: u8| {
-                let bold = (style & STYLE_BOLD) != 0;
-                let italic = (style & STYLE_ITALIC) != 0;
+                let synth_style = style & !baked_style;
+                let bold = (synth_style & STYLE_BOLD) != 0;
+                let italic = (synth_style & STYLE_ITALIC) != 0;
                 let baseline = (top + ascent).round() as i32;
                 let base_gx = pen_x.round() as i32 + g.ox;
                 let base_gy = baseline + g.oy;
@@ -1953,5 +2037,107 @@ mod tests {
         );
         assert_ne!(top.rgba, scrolled.rgba);
         assert!(scrolled.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn load_family_for_size_matches_lft_only_on_exact_height_and_style() {
+        use crate::lft::{LivePixelFont, build_synthetic_lft_styled};
+        let font_candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        ];
+        let Some(outline_path) = font_candidates
+            .iter()
+            .map(std::path::Path::new)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+
+        let cov = [255u8; 16];
+        let (name_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("07やさしさゴシック");
+        let lft20 = LivePixelFont::parse(&build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            20,
+            0,
+            &[(u16::from(b'A'), 10, &cov)],
+        ))
+        .unwrap();
+        let lft20_bold = LivePixelFont::parse(&build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            20,
+            1,
+            &[(u16::from(b'A'), 11, &cov)],
+        ))
+        .unwrap();
+        let mut catalog = PixelFontCatalog::default();
+        catalog.insert_parsed(lft20);
+        catalog.insert_parsed(lft20_bold);
+
+        let override_outline = Some((outline_path.to_path_buf(), 0));
+        let exact_20 = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            0,
+            &catalog,
+            override_outline.clone(),
+        )
+        .expect("exact 20px lft");
+        assert!(exact_20.is_pixel_font(), "exact 20px regular must use .lft");
+
+        let exact_20_underline = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            super::STYLE_UNDERLINE | super::STYLE_STRIKEOUT,
+            &catalog,
+            override_outline.clone(),
+        )
+        .expect("exact 20px lft with underline");
+        assert!(
+            exact_20_underline.is_pixel_font(),
+            "underline/strikeout bits must not prevent .lft match"
+        );
+
+        let mut exact_20_bold = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            super::STYLE_BOLD,
+            &catalog,
+            override_outline.clone(),
+        )
+        .expect("exact 20px bold lft");
+        assert!(exact_20_bold.is_pixel_font(), "exact 20px bold must use bold .lft");
+        // Baked-bold .lft must not add synthetic bold extra advance on top of its native advance.
+        assert_eq!(
+            exact_20_bold.measure_text_width_raw_styled("A", 20.0, super::STYLE_BOLD),
+            11.0
+        );
+
+        let mismatch_28 = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            28.0,
+            0,
+            &catalog,
+            override_outline.clone(),
+        )
+        .expect("28px outline fallback");
+        assert!(
+            !mismatch_28.is_pixel_font(),
+            "28px request must fall back to outline font instead of stretching 20px .lft"
+        );
+
+        let mismatch_italic = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            super::STYLE_ITALIC,
+            &catalog,
+            override_outline,
+        )
+        .expect("20px italic outline fallback");
+        assert!(
+            !mismatch_italic.is_pixel_font(),
+            "italic request without italic .lft must fall back to outline font"
+        );
     }
 }

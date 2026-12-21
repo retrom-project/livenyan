@@ -3,7 +3,7 @@ use super::scene::image_for;
 use crate::assets::Assets;
 use crate::lsb::{Prop, expr::Value};
 use crate::scene::{Obj, TextItem, menu_line_height, menu_visible_range, native_menu_size};
-use crate::text::{TextRenderer, tcolor};
+use crate::text::{FontCacheKey, TextRenderer, tcolor};
 use crate::vm::Vm;
 
 pub(crate) fn menu_geometry(
@@ -359,18 +359,28 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         .unwrap_or(border_color);
     let hover_bg = menu.map(|o| o.int(Prop::HOVERCOLOR, -1)).unwrap_or(-1);
     let fill = menu.map(|o| o.int(Prop::COLOR, -1)).unwrap_or(-1);
+    let font_style = menu
+        .map(|o| o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8)
+        .unwrap_or(0);
     let use_named = !font_family.is_empty();
-    if use_named && !gfx.menu_fonts.contains_key(&font_family) {
-        let loaded = TextRenderer::load_family(&font_family, &gfx.pixel_fonts, None);
-        gfx.menu_fonts.insert(font_family.clone(), loaded);
+    let font_key = use_named.then(|| {
+        FontCacheKey::for_request(&font_family, font_height as f32, font_style, &gfx.pixel_fonts)
+    });
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &font_family,
+            font_height as f32,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        gfx.menu_fonts.insert(key.clone(), loaded);
     }
-    let font_size = if let Some(renderer) = use_named
-        .then(|| {
-            gfx.menu_fonts
-                .get_mut(&font_family)
-                .and_then(Option::as_mut)
-        })
-        .flatten()
+    let font_size = if let Some(renderer) = font_key
+        .as_ref()
+        .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut))
     {
         Some(renderer.size_for_cell_height(font_height as f32))
     } else {
@@ -379,14 +389,10 @@ pub(crate) fn draw_menu<B: RenderBackend>(
     };
     let border_pad = if border { 2.0 } else { 0.0 };
     let measured_text_width = font_size.and_then(|font_size| {
-        let renderer = if use_named {
-            gfx.menu_fonts
-                .get_mut(&font_family)
-                .and_then(Option::as_mut)
-        } else {
-            None
-        }
-        .or(font.as_deref_mut())?;
+        let renderer = font_key
+            .as_ref()
+            .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut))
+            .or(font.as_deref_mut())?;
         choices
             .iter()
             .map(|choice| renderer.measure_text_width(choice, font_size))
@@ -444,13 +450,9 @@ pub(crate) fn draw_menu<B: RenderBackend>(
                 backend.destroy_texture(tex);
             }
         }
-        let selected_font = if use_named {
-            gfx.menu_fonts
-                .get_mut(&font_family)
-                .and_then(Option::as_mut)
-        } else {
-            None
-        };
+        let selected_font = font_key
+            .as_ref()
+            .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
         let textures = if let Some(f) = selected_font.or(font) {
             render_menu_textures(
                 f,

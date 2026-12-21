@@ -2,7 +2,7 @@ use super::{PmButton, PrevMenu, Vm};
 use crate::assets::{Assets, IMAGE_EXTS};
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
-use crate::text::TextRenderer;
+use crate::text::{FontCacheKey, TextRenderer};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -264,12 +264,20 @@ impl Vm {
         &mut self,
         font_family: &str,
         font_height: f64,
+        font_style: u8,
         choices: &[String],
     ) -> Option<f32> {
-        let key = font_family.to_string();
+        let key = FontCacheKey::for_request(
+            font_family,
+            font_height as f32,
+            font_style,
+            &self.pixel_fonts,
+        );
         if !self.menu_fonts.contains_key(&key) {
-            let loaded = TextRenderer::load_family(
+            let loaded = TextRenderer::load_family_for_size(
                 font_family,
+                font_height as f32,
+                font_style,
                 &self.pixel_fonts,
                 self.menu_font_override.clone(),
             );
@@ -303,7 +311,11 @@ impl Vm {
             .get(&Prop::FONTNAME)
             .map(Value::as_str)
             .unwrap_or_default();
-        let text_width = self.menu_text_width(&font_family, font_height, choices)?;
+        let font_style = props
+            .get(&Prop::FONTSTYLE)
+            .map(|v| v.as_int().clamp(0, 15) as u8)
+            .unwrap_or(0);
+        let text_width = self.menu_text_width(&font_family, font_height, font_style, choices)?;
 
         let border_size = |prop| {
             props

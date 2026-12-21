@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::lsb::{Prop, expr::Value};
 use crate::scene::{Kind, Obj, TextItem, brightness_draw};
 use crate::slider::{SliderPart, slider_size};
-use crate::text::{TextRenderer, tcolor};
+use crate::text::{FontCacheKey, TextRenderer, tcolor};
 use crate::vm::Vm;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -278,10 +278,6 @@ fn draw_caption_text<B: RenderBackend>(
     }
     let text = crate::text::prepare_display_text(&raw_text);
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let width = o.int(Prop::WIDTH, 0).max(0) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(0) as u32;
     let font_height = o
@@ -295,12 +291,24 @@ fn draw_caption_text<B: RenderBackend>(
     let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
     let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
     let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
-    let mut selected = if !family.is_empty() {
-        gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-    } else {
-        None
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        gfx.menu_fonts.insert(key.clone(), loaded);
     }
-    .or(font);
+    let mut selected = font_key
+        .as_ref()
+        .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut))
+        .or(font);
     let measured_width = if width == 0 {
         selected.as_deref_mut().map(|renderer| {
             let px = renderer.size_for_cell_height(font_height);
@@ -432,10 +440,6 @@ fn draw_message_text<B: RenderBackend>(
     }
     let items = o.text.clone();
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let font_height = o
         .get(Prop::FONTHEIGHT)
         .map(|v| v.as_f64() as f32)
@@ -460,6 +464,20 @@ fn draw_message_text<B: RenderBackend>(
         .map(|v| tcolor(v.as_int(), 255))
         .unwrap_or([0, 0, 0, 255]);
     let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        gfx.menu_fonts.insert(key.clone(), loaded);
+    }
     let scroll_y = o.scroll_y;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (
@@ -493,11 +511,9 @@ fn draw_message_text<B: RenderBackend>(
                 _ => None,
             })
             .collect();
-        let selected = if !family.is_empty() {
-            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-        } else {
-            None
-        };
+        let selected = font_key
+            .as_ref()
+            .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
         let renderer = selected.unwrap_or(font);
         let px = renderer.size_for_cell_height(font_height);
         let img = renderer.render_styled(

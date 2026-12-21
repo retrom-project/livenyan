@@ -7,7 +7,7 @@ pub mod session;
 pub use session::{HostEvent, InputEvent, WebSession};
 
 use crate::lft::PixelFontCatalog;
-use crate::text::TextRenderer;
+use crate::text::{FontCacheKey, TextRenderer};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -187,7 +187,7 @@ pub(crate) struct GfxState<T> {
     pub(crate) video_textures: HashMap<String, (T, u64, u64, u32, u32)>,
     pub(crate) texts: HashMap<String, (u64, usize, T)>,
     pub(crate) menu_animation_starts: HashMap<String, f64>,
-    pub(crate) menu_fonts: HashMap<String, Option<TextRenderer>>,
+    pub(crate) menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     pub(crate) pixel_fonts: Arc<PixelFontCatalog>,
     pub(crate) animation_delays: HashMap<String, Vec<u32>>,
     pub(crate) menu: Option<MenuCache<T>>,

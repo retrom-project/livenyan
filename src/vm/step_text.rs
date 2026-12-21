@@ -568,7 +568,7 @@ impl Vm {
                 images.insert(source.clone(), image);
             }
         }
-        if let Some(renderer) = self.message_font(&family) {
+        if let Some(renderer) = self.message_font(&family, font_h, font_style) {
             let px = renderer.size_for_cell_height(font_h);
             return i64::from(renderer.measure_total_height(
                 &items,

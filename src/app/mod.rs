@@ -14,7 +14,7 @@ use crate::scene::{
     Kind, Obj, Scene, TextItem, menu_line_height, menu_visible_range, native_menu_size,
 };
 use crate::slider::{SliderPart, slider_size};
-use crate::text::{TextRenderer, tcolor};
+use crate::text::{FontCacheKey, TextRenderer, tcolor};
 use crate::vm::{Event as VmEvent, Vm};
 use sdl3::event::{Event, WindowEvent};
 use sdl3::keyboard::Mod;
@@ -52,7 +52,7 @@ struct Gfx {
     texts: HashMap<String, (u64, usize, Texture)>,
     debug_labels: HashMap<String, (String, Texture, u32, u32)>,
     menu_animation_starts: HashMap<String, f64>,
-    menu_fonts: HashMap<String, Option<TextRenderer>>,
+    menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     pixel_fonts: Arc<PixelFontCatalog>,
     toolbar_texts: HashMap<String, (usize, Texture)>,
     crossfade_safety: HashMap<String, bool>,

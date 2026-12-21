@@ -620,15 +620,6 @@ fn draw_caption_text(
         return "empty caption";
     }
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        if loaded.is_none() {
-            log::warn!(
-                "no font match for caption font family {family:?}; using configured fallback"
-            );
-        }
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let width = o.int(Prop::WIDTH, 0).max(0) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(0) as u32;
     let font_height = o
@@ -636,6 +627,26 @@ fn draw_caption_text(
         .map(Value::as_f64)
         .filter(|v| *v > 0.0)
         .unwrap_or(24.0) as f32;
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        if loaded.is_none() {
+            log::warn!(
+                "no font match for caption font family {family:?}; using configured fallback"
+            );
+        }
+        gfx.menu_fonts.insert(key.clone(), loaded);
+    }
     let bounds = (
         if width > 0 {
             width
@@ -681,11 +692,9 @@ fn draw_caption_text(
             })
             .collect();
         let rendered = {
-            let selected = if !family.is_empty() {
-                gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-            } else {
-                None
-            };
+            let selected = font_key
+                .as_ref()
+                .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
             let selected = selected.or(font);
             selected.map(|renderer| {
                 let px = renderer.size_for_cell_height(font_height);
@@ -754,18 +763,29 @@ fn draw_message_text(
         return "empty text";
     }
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        if loaded.is_none() {
-            log::warn!("no font match for message font {family:?}; using configured fallback");
-        }
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let font_height = o
         .get(Prop::FONTHEIGHT)
         .map(|v| v.as_f64() as f32)
         .filter(|v| *v > 4.0)
         .unwrap_or(cfg.text.size);
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        if loaded.is_none() {
+            log::warn!("no font match for message font {family:?}; using configured fallback");
+        }
+        gfx.menu_fonts.insert(key.clone(), loaded);
+    }
     let mut color = o
         .get(Prop::FONTCOLOR)
         .map(|v| tcolor(v.as_int(), 255))
@@ -820,11 +840,9 @@ fn draw_message_text(
                 _ => None,
             })
             .collect();
-        let selected = if !family.is_empty() {
-            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-        } else {
-            None
-        };
+        let selected = font_key
+            .as_ref()
+            .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
         let renderer = selected.unwrap_or(font);
         // FONTHEIGHT = "フォントの高さ" (docs/livenovel/text.html); unidades exactas no confirmadas.
         let px = renderer.size_for_cell_height(font_height);

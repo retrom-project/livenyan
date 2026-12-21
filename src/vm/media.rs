@@ -117,7 +117,7 @@ impl Vm {
             }
         }
         let pen = self
-            .message_font(&family)
+            .message_font(&family, font_h as f32, font_style)
             .map(|renderer| {
                 let px = renderer.size_for_cell_height(font_h as f32);
                 renderer.pen_after_styled(
@@ -151,16 +151,29 @@ impl Vm {
             .insert(Prop::CARETHEIGHT, Value::Int(font_h.round() as i64));
     }
 
-    pub(super) fn message_font(&mut self, family: &str) -> Option<&mut crate::text::TextRenderer> {
-        if !self.menu_fonts.contains_key(family) {
-            let loaded = crate::text::TextRenderer::load_family(
+    pub(super) fn message_font(
+        &mut self,
+        family: &str,
+        font_height: f32,
+        font_style: u8,
+    ) -> Option<&mut crate::text::TextRenderer> {
+        let key = crate::text::FontCacheKey::for_request(
+            family,
+            font_height,
+            font_style,
+            &self.pixel_fonts,
+        );
+        if !self.menu_fonts.contains_key(&key) {
+            let loaded = crate::text::TextRenderer::load_family_for_size(
                 family,
+                font_height,
+                font_style,
                 &self.pixel_fonts,
                 self.menu_font_override.clone(),
             );
-            self.menu_fonts.insert(family.to_string(), loaded);
+            self.menu_fonts.insert(key.clone(), loaded);
         }
-        self.menu_fonts.get_mut(family)?.as_mut()
+        self.menu_fonts.get_mut(&key)?.as_mut()
     }
 
     pub fn video_frame(&self, name: &str) -> Option<(u64, u64, &[u8], u32, u32)> {
