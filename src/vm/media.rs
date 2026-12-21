@@ -1294,11 +1294,16 @@ impl Vm {
     }
 
     pub(crate) fn load_lcm_movie(&self, src: &str) -> Result<Option<crate::lcm::Movie>, String> {
-        let Some(name) = self.assets.data().resolve(src, &[".lcm"]).filter(|name| {
-            name.rsplit('.')
-                .next()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lcm"))
-        }) else {
+        let Some(name) = self
+            .assets
+            .data()
+            .resolve(src, &[".lcm", ".lmt"])
+            .filter(|name| {
+                name.rsplit('.').next().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("lcm") || ext.eq_ignore_ascii_case("lmt")
+                })
+            })
+        else {
             return Ok(None);
         };
         let started = crate::clock::Instant::now();

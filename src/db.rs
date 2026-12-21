@@ -137,7 +137,8 @@ fn unescape_tsv_cell(cell: &str) -> String {
     }
     let lower = cell.to_ascii_lowercase();
     let looks_like_asset_path = [
-        ".gal", ".ogg", ".wav", ".mp3", ".lcm", ".lsb", ".lpm", ".wmv", ".png", ".bmp", ".txt",
+        ".gal", ".ogg", ".wav", ".mp3", ".lcm", ".lmt", ".lsb", ".lpm", ".imp", ".wmv", ".png",
+        ".bmp", ".txt",
         ".tsv",
     ]
     .iter()

@@ -740,7 +740,7 @@ pub(crate) fn draw_scene<B: RenderBackend>(
 
         match o.kind {
             Kind::Image | Kind::Button | Kind::Tile => {
-                let src = if o.kind == Kind::Button {
+                let src = if matches!(o.kind, Kind::Button | Kind::Image) {
                     let hover = o
                         .get(Prop::HOVERSOURCE)
                         .map(Value::as_str)
@@ -772,8 +772,25 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 if ow <= 0 || oh <= 0 {
                     sizes.push((o.name.clone(), iw, ih));
                 }
-                let base_w = if ow > 0 { ow as f64 } else { f64::from(iw) };
-                let base_h = if oh > 0 { oh as f64 } else { f64::from(ih) };
+                let clip_src = if o.kind != Kind::Tile {
+                    o.clip_rect(iw, ih)
+                } else {
+                    None
+                };
+                let base_w = if let Some((_, _, cw, _)) = clip_src {
+                    f64::from(cw)
+                } else if ow > 0 {
+                    ow as f64
+                } else {
+                    f64::from(iw)
+                };
+                let base_h = if let Some((_, _, _, ch)) = clip_src {
+                    f64::from(ch)
+                } else if oh > 0 {
+                    oh as f64
+                } else {
+                    f64::from(ih)
+                };
                 let (x, y, dw, dh) = if o.kind == Kind::Tile {
                     (
                         x - o.int(Prop::OFFSETX, 0) as f64,
@@ -787,6 +804,11 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 };
                 let flip_h = o.get(Prop::FLIPH).is_some_and(Value::truthy);
                 let flip_v = o.get(Prop::FLIPV).is_some_and(Value::truthy);
+                let angle_rad = if o.kind != Kind::Tile {
+                    o.angle_rad() as f32
+                } else {
+                    0.0
+                };
                 let (brightness_rgb, brightness_white) = brightness_draw(o.int(Prop::BRIGHTNESS, 0));
                 if let Some((texture, _, _)) = gfx.images.get(&current_key) {
                     let color_mod = [brightness_rgb, brightness_rgb, brightness_rgb];
@@ -812,16 +834,39 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                             ty += ih as f32;
                         }
                     } else {
-                        backend.blit_flipped(
-                            texture,
-                            None,
-                            Rect::new(x as f32, y as f32, dw, dh),
-                            alpha,
-                            color_mod,
-                            Blend::Blend,
-                            flip_h,
-                            flip_v,
-                        );
+                        let src_rect = clip_src.map(|(cl, ct, cw, ch)| Rect::new(cl, ct, cw, ch));
+                        if angle_rad.abs() > 1e-6 {
+                            // Pivot is XY中心座標 (OFFSETX/Y) which placed_rect aligns to abs_pos.
+                            let (mut ax, mut ay) = vm.scene.abs_pos(o);
+                            if o.get(Prop::POSZOOMED).is_some_and(Value::truthy) {
+                                let (zx, zy) = o.zoom_xy();
+                                ax *= zx;
+                                ay *= zy;
+                            }
+                            backend.blit_transformed(
+                                texture,
+                                src_rect,
+                                Rect::new(x as f32, y as f32, dw, dh),
+                                alpha,
+                                color_mod,
+                                Blend::Blend,
+                                flip_h,
+                                flip_v,
+                                angle_rad,
+                                [(ax + qx) as f32, (ay + qy) as f32],
+                            );
+                        } else {
+                            backend.blit_flipped(
+                                texture,
+                                src_rect,
+                                Rect::new(x as f32, y as f32, dw, dh),
+                                alpha,
+                                color_mod,
+                                Blend::Blend,
+                                flip_h,
+                                flip_v,
+                            );
+                        }
                     }
                 }
                 if brightness_white > 0 {

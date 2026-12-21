@@ -102,7 +102,11 @@ impl Vm {
                 let listens = matches!(object.kind, Kind::Button | Kind::Slider)
                     || object
                         .get(Prop::ONMOUSEIN)
-                        .is_some_and(|v| !v.as_str().trim().is_empty());
+                        .is_some_and(|v| !v.as_str().trim().is_empty())
+                    || object
+                        .get(Prop::HOVERSOURCE)
+                        .is_some_and(|v| !v.as_str().trim().is_empty())
+                    || self.image_maps.contains_key(&object.name);
                 if !listens
                     || object.ignores_mouse(crate::scene::MouseHit::Hover)
                     || !self.scene.effective_visible(object)
@@ -115,12 +119,25 @@ impl Vm {
                     let (width, height) = pointer_box(self, object);
                     self.scene.placed_rect(object, width, height)
                 };
-                width > 0.0
+                if !(width > 0.0
                     && height > 0.0
                     && x >= left
                     && y >= top
                     && x < left + width
-                    && y < top + height
+                    && y < top + height)
+                {
+                    return false;
+                }
+                if let Some(map) = self.image_maps.get(&object.name) {
+                    let (base_w, base_h) = pointer_box(self, object);
+                    if map.fits_in_local_bounds(base_w, base_h) {
+                        let (zx, zy) = object.zoom_xy();
+                        let lx = (x - left) / zx.max(1e-6);
+                        let ly = (y - top) / zy.max(1e-6);
+                        return map.hit_test(lx, ly).is_some();
+                    }
+                }
+                true
             })
             .map(|object| object.name.clone());
         if hovered != self.hovered_object {
@@ -132,9 +149,84 @@ impl Vm {
             }
             self.hovered_object = hovered;
         }
+        // Update `.imp` hotspot area hover (ONMAPIN / ONMAPOUT) for MapImgNew objects.
+        let map_names: Vec<String> = self.image_maps.keys().cloned().collect();
+        for name in map_names {
+            let now_area = self.image_map_hit_area(&name, x, y);
+            let prev_idx = self.image_map_hover.get(&name).copied();
+            let now_idx = now_area.as_ref().map(|(idx, _)| *idx);
+            if now_idx == prev_idx {
+                continue;
+            }
+            if let Some(old_idx) = prev_idx {
+                self.image_map_hover.remove(&name);
+                let old_name = self
+                    .image_maps
+                    .get(&name)
+                    .and_then(|m| m.areas.get(old_idx))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                self.fire(
+                    &name,
+                    Prop::ONMAPOUT,
+                    vec![Value::Str(old_name), Value::Int(old_idx as i64)],
+                );
+            }
+            if let Some((idx, area_name)) = now_area {
+                self.image_map_hover.insert(name.clone(), idx);
+                self.fire(
+                    &name,
+                    Prop::ONMAPIN,
+                    vec![Value::Str(area_name), Value::Int(idx as i64)],
+                );
+            }
+        }
         if let Some(name) = self.slider_drag.clone() {
             self.set_slider_from_pointer(&name, x, y);
         }
+    }
+
+    /// Returns `(area_index, area_name)` when `(x, y)` hits an `.imp` region on `name`.
+    pub(crate) fn image_map_hit_area(&self, name: &str, x: f64, y: f64) -> Option<(usize, String)> {
+        let map = self.image_maps.get(name)?;
+        let object = self.scene.get(name)?;
+        if object.ignores_mouse(crate::scene::MouseHit::Hover)
+            || !self.scene.effective_visible(object)
+        {
+            return None;
+        }
+        let (base_w, base_h) = pointer_box(self, object);
+        let (left, top, width, height) = self.scene.placed_rect(object, base_w, base_h);
+        if !(width > 0.0
+            && height > 0.0
+            && x >= left
+            && y >= top
+            && x < left + width
+            && y < top + height)
+        {
+            return None;
+        }
+        let (zx, zy) = object.zoom_xy();
+        let lx = (x - left) / zx.max(1e-6);
+        let ly = (y - top) / zy.max(1e-6);
+        if let Some((idx, area_name)) = map.hit_test(lx, ly) {
+            return Some((idx, area_name.to_string()));
+        }
+        if !map.fits_in_local_bounds(base_w, base_h) {
+            // Template/canvas-coordinate `.imp` (e.g. Shigetsu scenario map): try parent-relative
+            // coords first, then fall back to single-area hotspot when pointer is inside the rect.
+            let parent_name = object.str(Prop::PARENT);
+            if let Some(parent) = self.scene.get(&parent_name) {
+                let (px, py) = self.scene.abs_pos(parent);
+                if let Some((idx, area_name)) = map.hit_test(x - px, y - py) {
+                    return Some((idx, area_name.to_string()));
+                }
+            }
+            if map.areas.len() == 1 {
+                return Some((0, map.areas[0].name.clone()));
+            }
+        }
+        None
     }
 
     /// Dispatches `Prop::ONWHEELUP` / `Prop::ONWHEELDOWN` on the topmost visible

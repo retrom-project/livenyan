@@ -115,6 +115,24 @@ pub trait RenderBackend {
         self.blit(tex, src, dst, alpha, color_mod, blend);
     }
 
+    /// Blits a texture with optional mirroring and rotation (`angle_rad` clockwise around `pivot_xy`).
+    #[allow(clippy::too_many_arguments)]
+    fn blit_transformed(
+        &mut self,
+        tex: &Self::Tex,
+        src: Option<Rect>,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        flip_h: bool,
+        flip_v: bool,
+        _angle_rad: f32,
+        _pivot_xy: [f32; 2],
+    ) {
+        self.blit_flipped(tex, src, dst, alpha, color_mod, blend, flip_h, flip_v);
+    }
+
     /// Sets or clears the active scissor clip rectangle in logical coordinates.
     fn set_clip(&mut self, _rect: Option<Rect>) {}
 

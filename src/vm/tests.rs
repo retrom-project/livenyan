@@ -3686,6 +3686,8 @@ fn sound_volume_motion_and_snapshot_restore_sync_set_sound_volume() {
         soft: false,
         move_type: 0,
         is_prop_motion: true,
+        paused: false,
+        paused_at: None,
     });
     vm.now = 250.0;
     vm.scene.update(250.0);
@@ -3907,6 +3909,8 @@ fn listcompo_propmotion_tracks_active_motions_only_and_drops_to_zero() {
         soft: false,
         move_type: 0,
         is_prop_motion: false,
+        paused: false,
+        paused_at: None,
     });
     assert_eq!(
         vm.call_engine(
@@ -3929,6 +3933,8 @@ fn listcompo_propmotion_tracks_active_motions_only_and_drops_to_zero() {
         soft: false,
         move_type: 2,
         is_prop_motion: true,
+        paused: false,
+        paused_at: None,
     });
     assert_eq!(
         vm.call_engine(
@@ -4432,4 +4438,125 @@ fn engine_builtins_history_coords_db_pushvar_cinema_and_extract() {
         b"GALDATA"
     );
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn prop_motion_preserves_floats_honors_paused_and_plusxy_angle_clip_mapimg() {
+    use crate::scene::Motion;
+
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "parent",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(50)),
+            (Prop::PLUSX, Value::Int(10)),
+            (Prop::PLUSY, Value::Int(-5)),
+        ]),
+    );
+    vm.scene.create(
+        "sprite",
+        Kind::Image,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("parent".into())),
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(30)),
+            (Prop::PLUSX, Value::Int(3)),
+            (Prop::PLUSY, Value::Int(7)),
+            (Prop::WIDTH, Value::Int(100)),
+            (Prop::HEIGHT, Value::Int(80)),
+            (Prop::FLOATZOOMX, Value::Float(1.0)),
+            (Prop::HOVERSOURCE, Value::Str("hover.gal".into())),
+            (Prop::CLIPLEFT, Value::Int(10)),
+            (Prop::CLIPTOP, Value::Int(5)),
+            (Prop::CLIPWIDTH, Value::Int(40)),
+            (Prop::CLIPHEIGHT, Value::Int(30)),
+        ]),
+    );
+
+    // 1. PLUSX / PLUSY apply on both parent and child in abs_pos.
+    let (ax, ay) = vm.scene.abs_pos(vm.scene.get("sprite").unwrap());
+    assert_eq!((ax, ay), (133.0, 82.0));
+
+    // 2. CLIP* produces expected source crop rectangle.
+    assert_eq!(
+        vm.scene.get("sprite").unwrap().clip_rect(100, 80),
+        Some((10.0, 5.0, 40.0, 30.0))
+    );
+
+    // 3. ANGLE (256=360deg) <-> FLOATANGLE (2pi=360deg) sync & angle_rad().
+    vm.apply_set_prop("sprite", Prop::ANGLE, Value::Int(64)); // 90 deg = pi/2
+    assert!(
+        (vm.scene.get("sprite").unwrap().angle_rad() - std::f64::consts::FRAC_PI_2).abs() < 1e-6
+    );
+    vm.apply_set_prop("sprite", Prop::FLOATANGLE, Value::Float(std::f64::consts::PI));
+    assert_eq!(vm.get_prop("sprite", Prop::ANGLE), Value::Int(128));
+
+    // 4. PropMotion preserves float values and honors Paused=1 until unpaused via SetProp.
+    vm.now = 100.0;
+    vm.scene.add_motion(Motion {
+        name: Some("zoom_m".into()),
+        obj: "sprite".into(),
+        prop: Prop::FLOATZOOMX,
+        from: 1.0,
+        to: 2.0,
+        start: 100.0,
+        dur: 200.0,
+        soft: false,
+        move_type: 0,
+        is_prop_motion: true,
+        paused: true,
+        paused_at: Some(100.0),
+    });
+    assert_eq!(vm.get_prop("zoom_m", Prop::PAUSED), Value::Bool(true));
+    // While paused, advancing time must NOT move FLOATZOOMX.
+    vm.now = 500.0;
+    vm.scene.update(vm.now);
+    assert_eq!(vm.get_prop("sprite", Prop::FLOATZOOMX), Value::Float(1.0));
+    // Unpause at t=500 -> midpoint at t=600 must be exact Value::Float(1.5)!
+    assert!(vm.apply_set_prop("zoom_m", Prop::PAUSED, Value::Bool(false)));
+    assert_eq!(vm.get_prop("zoom_m", Prop::PAUSED), Value::Bool(false));
+    vm.now = 600.0;
+    vm.scene.update(vm.now);
+    match vm.get_prop("sprite", Prop::FLOATZOOMX) {
+        Value::Float(z) => assert!((z - 1.5).abs() < 1e-6, "expected 1.5, got {z}"),
+        other => panic!("expected Value::Float(1.5), got {other:?}"),
+    }
+
+    // 5. Image with HOVERSOURCE & MapImgNew .imp fires ONMAPIN / ONMAPOUT on mouse_move.
+    vm.apply_set_prop("sprite", Prop::ONMAPIN, Value::Str("ev.lsb".into()));
+    vm.apply_set_prop("sprite", Prop::ONMAPOUT, Value::Str("ev.lsb".into()));
+    vm.image_maps.insert(
+        "sprite".into(),
+        crate::imp::ImageMap {
+            areas: vec![crate::imp::MapArea {
+                name: "zoneA".into(),
+                shape: crate::imp::MapShape::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 50,
+                    bottom: 40,
+                },
+            }],
+        },
+    );
+    // Pointer inside sprite (abs_pos 133, 82) & inside zoneA (0..50, 0..40) -> hovered + ONMAPIN.
+    vm.queue.clear();
+    vm.mouse_move(145.0, 95.0);
+    assert!(vm.is_hovered("sprite"));
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "sprite"
+            && e.prop == Prop::ONMAPIN
+            && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
+    }));
+    // Move outside zoneA (still inside sprite rect 133..233, 82..162) -> ONMAPOUT + unhovered.
+    vm.queue.clear();
+    vm.mouse_move(220.0, 150.0);
+    assert!(!vm.is_hovered("sprite"));
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "sprite"
+            && e.prop == Prop::ONMAPOUT
+            && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
+    }));
 }

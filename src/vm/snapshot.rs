@@ -508,9 +508,10 @@ impl<'a> Reader<'a> {
             (self.u8()?, self.bool()?)
         } else {
             let is_lcm = kind == Kind::Image
-                && props
-                    .get(&Prop::SOURCE)
-                    .is_some_and(|v| v.as_str().to_ascii_lowercase().ends_with(".lcm"));
+                && props.get(&Prop::SOURCE).is_some_and(|v| {
+                    let s = v.as_str().to_ascii_lowercase();
+                    s.ends_with(".lcm") || s.ends_with(".lmt")
+                });
             let lt = if is_lcm {
                 crate::scene::LayerType::Cinema as u8
             } else {
@@ -1004,6 +1005,25 @@ impl Vm {
         self.hovered_object = None;
         self.temp_var = None;
         self.var_stack = var_stack;
+        self.image_maps.clear();
+        self.image_map_hover.clear();
+        let data_for_maps = self.assets.data().clone();
+        let map_entries: Vec<(String, String)> = self
+            .scene
+            .live()
+            .filter_map(|o| {
+                let ms = o.str(Prop::MAPSOURCE);
+                (!ms.is_empty()).then(|| (o.name.clone(), ms))
+            })
+            .collect();
+        for (obj_name, map_src) in map_entries {
+            if let Some(resolved) = data_for_maps.resolve(&map_src, &[".imp"])
+                && let Ok(bytes) = data_for_maps.read(&resolved)
+                && let Ok(map) = crate::imp::ImageMap::parse(&bytes)
+            {
+                self.image_maps.insert(obj_name, map);
+            }
+        }
 
         // Re-request visual assets & restart repeating BGM / playing Movie channels from restored scene.
         let data = self.assets.data().clone();

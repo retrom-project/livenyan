@@ -22,17 +22,21 @@ impl Vm {
             .get(&Prop::SOURCE)
             .map(|v| v.as_str())
             .unwrap_or_default();
-        let movie = if kind == CmdType::Cinema {
+        let src_lower = src.to_ascii_lowercase();
+        let is_motion_src = src_lower.ends_with(".lcm") || src_lower.ends_with(".lmt");
+        let movie = if kind == CmdType::Cinema || is_motion_src {
             match self.load_lcm_movie(&src) {
                 Ok(Some(movie)) => Some(movie),
                 Ok(None) => {
-                    log::warn!(
-                        "Cinema {name:?}: no LiveCinema .lcm for source {src:?} (missing or not .lcm)"
-                    );
+                    if kind == CmdType::Cinema {
+                        log::warn!(
+                            "Cinema {name:?}: no LiveCinema/LiveMotion for source {src:?}"
+                        );
+                    }
                     None
                 }
                 Err(e) => {
-                    log::warn!("Cinema {name:?}: cannot load movie: {e}");
+                    log::warn!("{} {name:?}: cannot load movie {src:?}: {e}", c.name());
                     None
                 }
             }
@@ -54,7 +58,7 @@ impl Vm {
                             .unwrap_or_default(),
                     ]);
                 }
-                CmdType::Button => {
+                CmdType::Button | CmdType::ImgNew | CmdType::MapImgNew => {
                     sources.extend([
                         props
                             .get(&Prop::HOVERSOURCE)
@@ -285,6 +289,27 @@ impl Vm {
         }
         if kind == CmdType::PrevMenuNew {
             self.load_prevmenu(&name, &src);
+        }
+        let map_src = self
+            .scene
+            .get(&name)
+            .map(|o| o.str(Prop::MAPSOURCE))
+            .unwrap_or_default();
+        if !map_src.is_empty() {
+            if let Some(resolved) = self.assets.data().resolve(&map_src, &[".imp"])
+                && let Ok(bytes) = self.assets.data().read(&resolved)
+            {
+                match crate::imp::ImageMap::parse(&bytes) {
+                    Ok(map) => {
+                        self.image_maps.insert(name.clone(), map);
+                        self.image_map_hover.remove(&name);
+                    }
+                    Err(e) => log::warn!("MapImg {name:?}: failed to parse {resolved:?}: {e}"),
+                }
+            }
+        } else {
+            self.image_maps.remove(&name);
+            self.image_map_hover.remove(&name);
         }
         if let Some(movie) = movie {
             self.start_lcm_movie(&name, movie);

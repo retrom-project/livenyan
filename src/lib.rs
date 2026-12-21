@@ -12,6 +12,7 @@ pub mod config;
 pub mod db;
 pub mod gal;
 pub mod game;
+pub mod imp;
 pub mod input;
 pub mod interpolation;
 pub mod lcm;

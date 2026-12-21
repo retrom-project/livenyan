@@ -317,6 +317,8 @@ mod tests {
             soft: false,
             move_type: 0,
             is_prop_motion: true,
+            paused: false,
+            paused_at: None,
         });
         vm.scene.update(50.0);
         assert!(vm.focus_edit_at(210.0, 25.0));

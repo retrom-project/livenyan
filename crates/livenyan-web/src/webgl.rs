@@ -14,9 +14,16 @@ layout(location = 0) in vec2 a_pos;
 uniform vec2 u_viewport;
 uniform vec4 u_dst;
 uniform vec4 u_uv;
+uniform vec2 u_pivot;
+uniform vec2 u_rot;
 out vec2 v_uv;
 void main() {
     vec2 px = u_dst.xy + a_pos * u_dst.zw;
+    vec2 rel = px - u_pivot;
+    px = u_pivot + vec2(
+        rel.x * u_rot.x - rel.y * u_rot.y,
+        rel.x * u_rot.y + rel.y * u_rot.x
+    );
     vec2 ndc = vec2(
         (px.x / u_viewport.x) * 2.0 - 1.0,
         1.0 - (px.y / u_viewport.y) * 2.0
@@ -57,6 +64,8 @@ pub struct WebGl2Backend {
     u_viewport: WebGlUniformLocation,
     u_dst: WebGlUniformLocation,
     u_uv: WebGlUniformLocation,
+    u_pivot: WebGlUniformLocation,
+    u_rot: WebGlUniformLocation,
     u_use_tex: WebGlUniformLocation,
     u_color: WebGlUniformLocation,
     u_tex: WebGlUniformLocation,
@@ -117,6 +126,12 @@ impl WebGl2Backend {
         let u_uv = gl
             .get_uniform_location(&program, "u_uv")
             .ok_or("missing u_uv")?;
+        let u_pivot = gl
+            .get_uniform_location(&program, "u_pivot")
+            .ok_or("missing u_pivot")?;
+        let u_rot = gl
+            .get_uniform_location(&program, "u_rot")
+            .ok_or("missing u_rot")?;
         let u_use_tex = gl
             .get_uniform_location(&program, "u_use_tex")
             .ok_or("missing u_use_tex")?;
@@ -158,6 +173,8 @@ impl WebGl2Backend {
             u_viewport,
             u_dst,
             u_uv,
+            u_pivot,
+            u_rot,
             u_use_tex,
             u_color,
             u_tex,
@@ -266,6 +283,8 @@ impl WebGl2Backend {
         blend: Blend,
         flip_h: bool,
         flip_v: bool,
+        angle_rad: f32,
+        pivot_xy: [f32; 2],
     ) {
         if dst.w <= 0.0 || dst.h <= 0.0 || tex_w == 0 || tex_h == 0 {
             return;
@@ -287,6 +306,11 @@ impl WebGl2Backend {
             v0 += vh;
             vh = -vh;
         }
+        let (sin_a, cos_a) = if angle_rad.abs() > 1e-6 {
+            angle_rad.sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
         self.apply_blend(blend);
         self.gl.use_program(Some(&self.program));
         self.gl.bind_vertex_array(Some(&self.vao));
@@ -298,6 +322,9 @@ impl WebGl2Backend {
         self.gl
             .uniform4f(Some(&self.u_dst), dst.x, dst.y, dst.w, dst.h);
         self.gl.uniform4f(Some(&self.u_uv), u0, v0, uw, vh);
+        self.gl
+            .uniform2f(Some(&self.u_pivot), pivot_xy[0], pivot_xy[1]);
+        self.gl.uniform2f(Some(&self.u_rot), cos_a, sin_a);
         self.gl.uniform1f(Some(&self.u_use_tex), 1.0);
         self.gl.uniform4f(
             Some(&self.u_color),
@@ -499,6 +526,8 @@ impl RenderBackend for WebGl2Backend {
         self.gl
             .uniform4f(Some(&self.u_dst), rect.x, rect.y, rect.w, rect.h);
         self.gl.uniform4f(Some(&self.u_uv), 0.0, 0.0, 1.0, 1.0);
+        self.gl.uniform2f(Some(&self.u_pivot), 0.0, 0.0);
+        self.gl.uniform2f(Some(&self.u_rot), 1.0, 0.0);
         self.gl.uniform1f(Some(&self.u_use_tex), 0.0);
         self.gl.uniform4f(
             Some(&self.u_color),
@@ -544,6 +573,37 @@ impl RenderBackend for WebGl2Backend {
             blend,
             flip_h,
             flip_v,
+            0.0,
+            [0.0, 0.0],
+        );
+    }
+
+    fn blit_transformed(
+        &mut self,
+        tex: &Self::Tex,
+        src: Option<Rect>,
+        dst: Rect,
+        alpha: u8,
+        color_mod: [u8; 3],
+        blend: Blend,
+        flip_h: bool,
+        flip_v: bool,
+        angle_rad: f32,
+        pivot_xy: [f32; 2],
+    ) {
+        self.blit_handle(
+            &tex.handle,
+            tex.width,
+            tex.height,
+            src,
+            dst,
+            alpha,
+            color_mod,
+            blend,
+            flip_h,
+            flip_v,
+            angle_rad,
+            pivot_xy,
         );
     }
 
@@ -571,6 +631,8 @@ impl RenderBackend for WebGl2Backend {
             blend,
             flip_h,
             flip_v,
+            0.0,
+            [0.0, 0.0],
         );
         true
     }

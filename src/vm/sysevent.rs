@@ -450,7 +450,10 @@ impl Vm {
                             && let Some(r) = &resolved
                         {
                             self.assets.request(r);
-                        } else if movie.is_none() && !src.to_lowercase().ends_with(".lcm") {
+                        } else if movie.is_none()
+                            && !src.to_ascii_lowercase().ends_with(".lcm")
+                            && !src.to_ascii_lowercase().ends_with(".lmt")
+                        {
                             log::warn!("{name}: image not found: {src:?}");
                         }
                         let (iw, ih) = size.map(|(w, h)| (w as i64, h as i64)).unwrap_or((sw, sh));
@@ -499,6 +502,8 @@ impl Vm {
                         soft: false,
                         move_type: 0,
                         is_prop_motion: false,
+                        paused: false,
+                        paused_at: None,
                     });
                 }
                 if let Some(movie) = movie {
@@ -838,6 +843,8 @@ impl Vm {
                             soft: false,
                             move_type: 0,
                             is_prop_motion: false,
+                            paused: false,
+                            paused_at: None,
                         });
                     }
                 }

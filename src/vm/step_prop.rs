@@ -16,6 +16,9 @@ impl Vm {
             return self.scene.set(ROOT, p, v);
         }
         let Some(existing) = self.scene.get(obj) else {
+            if p == Prop::PAUSED && self.scene.set_motion_paused(obj, v.truthy(), self.now) {
+                return true;
+            }
             return false;
         };
         // LiveMaker Cinema components do not expose PR_ALPHA; ignore SetProp(ALPHA) on them.
@@ -34,7 +37,11 @@ impl Vm {
         }
         if p == Prop::SOURCE {
             let src = v.as_str();
-            if src.to_lowercase().ends_with(".lcm") || (is_cinema && !src.is_empty()) {
+            let src_lower = src.to_ascii_lowercase();
+            if src_lower.ends_with(".lcm")
+                || src_lower.ends_with(".lmt")
+                || (is_cinema && !src.is_empty())
+            {
                 match self.load_lcm_movie(&src) {
                     Ok(Some(movie)) => {
                         let (mw, mh) = (movie.width as i64, movie.height as i64);
@@ -85,7 +92,21 @@ impl Vm {
         let show = p == Prop::VISIBLE && v.truthy();
         let explicit_size_pos = v.as_int() > 0;
         let index_val = v.as_int();
+        let angle_sync = match p {
+            Prop::ANGLE => Some((
+                Prop::FLOATANGLE,
+                Value::Float(v.as_f64() * std::f64::consts::TAU / 256.0),
+            )),
+            Prop::FLOATANGLE => Some((
+                Prop::ANGLE,
+                Value::Int((v.as_f64() * 256.0 / std::f64::consts::TAU).round() as i64),
+            )),
+            _ => None,
+        };
         let ok = self.scene.set(obj, p, v);
+        if ok && let Some((other_p, other_v)) = angle_sync {
+            let _ = self.scene.set(obj, other_p, other_v);
+        }
         if ok && set_media_index {
             let now = self.now;
             if is_cinema {
@@ -288,6 +309,8 @@ impl Vm {
             self.clear_clock(&o.name);
             self.timers.remove(&o.name);
             self.prevmenus.remove(&o.name);
+            self.image_maps.remove(&o.name);
+            self.image_map_hover.remove(&o.name);
             self.forget_deleted_component(&o.name);
             gone.push(o.name.clone());
             self.scene.retain_deleted(o);
@@ -303,18 +326,25 @@ impl Vm {
         let to = self.eval(c.expr("Value")).as_f64();
         let dur = self.eval(c.expr("Time")).as_f64();
         let move_type = self.eval(c.expr("MoveType")).as_int().clamp(0, 2) as u8;
+        let paused = self.eval(c.expr("Paused")).truthy();
         if let Some(p) = prop_of(&pv) {
             if p == Prop::ALPHA && self.scene.get(&obj).is_some_and(|o| o.is_cinema_component) {
                 return format!("{obj:?}.ALPHA (ignored on Cinema)");
             }
+            let default_from = if matches!(p, Prop::FLOATZOOMX | Prop::FLOATZOOMY) {
+                1.0
+            } else {
+                0.0
+            };
             let from = self
                 .scene
                 .get(&obj)
-                .map(|o| o.int(p, 0) as f64)
-                .unwrap_or(0.0);
+                .and_then(|o| o.get(p).map(Value::as_f64))
+                .unwrap_or(default_from);
             let detail = format!(
-                "{obj:?}.{} {from}->{to} in {dur}ms",
-                crate::lsb::prop_name(p)
+                "{obj:?}.{} {from}->{to} in {dur}ms{}",
+                crate::lsb::prop_name(p),
+                if paused { " (paused)" } else { "" }
             );
             self.scene.add_motion(Motion {
                 name: (!motion_name.is_empty()).then_some(motion_name),
@@ -327,6 +357,8 @@ impl Vm {
                 soft: false,
                 move_type,
                 is_prop_motion: true,
+                paused,
+                paused_at: paused.then_some(self.now),
             });
             detail
         } else {

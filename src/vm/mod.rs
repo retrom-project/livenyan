@@ -484,6 +484,10 @@ pub struct Vm {
     temp_var: Option<String>,
     /// Pila de snapshots de variables guardadas por `PushVar(...)` / restauradas por `PopVar()`.
     pub(super) var_stack: Vec<Vec<(String, Option<Value>)>>,
+    /// Mapas de zonas interactivas `.imp` cargados para componentes `MapImgNew` (`PR_MAPSOURCE`).
+    pub(super) image_maps: HashMap<String, crate::imp::ImageMap>,
+    /// Índice del área `.imp` actualmente bajo el ratón por cada `MapImgNew`.
+    pub(super) image_map_hover: HashMap<String, usize>,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -1023,6 +1027,8 @@ impl Vm {
             vfs_layout: HashMap::new(),
             temp_var: None,
             var_stack: Vec::new(),
+            image_maps: HashMap::new(),
+            image_map_hover: HashMap::new(),
         };
         // Seed scope-3 status globals from the project's `.lpb` settings table
         // (e.g., `ステータス最終セーブ番号 = -1`, `StatusBGMVolume = 1000`, etc.)
@@ -2749,6 +2755,8 @@ impl Vm {
                         } else {
                             None
                         }
+                    } else if p == Prop::PAUSED {
+                        self.scene.motion_paused(obj).map(Value::Bool)
                     } else {
                         None
                     },

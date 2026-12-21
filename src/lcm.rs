@@ -361,7 +361,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         .ok()
         .and_then(|text| text.parse::<u32>().ok())
         .ok_or("invalid LCM version")?;
-    if signature != b"LiveCinema" || !(108..=113).contains(&version) {
+    if !matches!(signature, b"LiveCinema" | b"LiveMotion") || !(108..=113).contains(&version) {
         return Err(format!(
             "unsupported LCM version {version} (supported: 108-113)"
         ));
@@ -1656,5 +1656,27 @@ mod tests {
         assert_eq!(movie.clips.len(), 2);
         assert!(matches!(movie.clips[0].content, TrackContent::Opaque));
         assert_eq!(movie.sprites_at(10.0 * 1000.0 / 60.0)[0].media, "after.gal");
+    }
+
+    #[test]
+    fn parses_live_motion_lmt_header_and_clip_props() {
+        let mut out = Vec::new();
+        push_header(&mut out, 113, [960, 540], 1);
+        out[..10].copy_from_slice(b"LiveMotion");
+        push_image_clip(&mut out, 113, -1, 30, 1, 0, [10, 20], [10, 20], [0, 0], "face.gal");
+
+        let mut movie = parse(&out).unwrap();
+        assert_eq!((movie.width, movie.height, movie.duration_frames), (960, 540, 30));
+        assert_eq!(movie.sprites_at(0.0)[0].media, "face.gal");
+
+        // Verify named clip SetCinemaProp / GetCinemaProp roundtrip.
+        movie.clips[0].name = "chara".into();
+        let (ok, new_media) = movie.set_clip_prop("chara", "COP_SOURCE", None, "face2.gal");
+        assert!(ok);
+        assert_eq!(new_media.as_deref(), Some("face2.gal"));
+        assert_eq!(
+            movie.get_clip_prop("chara", "COP_SOURCE", None).as_deref(),
+            Some("face2.gal")
+        );
     }
 }

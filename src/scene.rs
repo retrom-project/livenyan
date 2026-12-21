@@ -313,6 +313,42 @@ impl Obj {
         zoom_xy_from_props(&self.props)
     }
 
+    /// Rotation angle in radians around `(OFFSETX, OFFSETY)`.
+    /// Primary source (`docs/livenovel/graphic.html`):
+    /// `PR_FLOATANGLE` is in radians (`2π = 360°`); `PR_ANGLE` is `256 = 360°`.
+    pub fn angle_rad(&self) -> f64 {
+        if let Some(v) = self.props.get(&Prop::FLOATANGLE) {
+            let rad = v.as_f64();
+            if rad.is_finite() {
+                return rad;
+            }
+        }
+        if let Some(v) = self.props.get(&Prop::ANGLE) {
+            let a = v.as_f64();
+            if a.is_finite() {
+                return a * (std::f64::consts::TAU / 256.0);
+            }
+        }
+        0.0
+    }
+
+    /// Source clip rectangle `(left, top, width, height)` in source pixels when
+    /// `PR_CLIPWIDTH > 0` or `PR_CLIPHEIGHT > 0`; `None` means draw full image.
+    pub fn clip_rect(&self, iw: u32, ih: u32) -> Option<(f32, f32, f32, f32)> {
+        let cw = self.int(Prop::CLIPWIDTH, 0);
+        let ch = self.int(Prop::CLIPHEIGHT, 0);
+        if cw <= 0 && ch <= 0 {
+            return None;
+        }
+        let cl = self.int(Prop::CLIPLEFT, 0).max(0) as f32;
+        let ct = self.int(Prop::CLIPTOP, 0).max(0) as f32;
+        let max_w = (iw as f32 - cl).max(0.0);
+        let max_h = (ih as f32 - ct).max(0.0);
+        let w = if cw > 0 { (cw as f32).min(max_w) } else { max_w };
+        let h = if ch > 0 { (ch as f32).min(max_h) } else { max_h };
+        Some((cl, ct, w, h))
+    }
+
     /// `docs/livenovel/graphic.html` (マウス透過) enumera IM_NONE, IM_ALL,
     /// IM_CLICK, IM_LCLICK e IM_RCLICK como modos, no como flags combinables.
     pub fn ignores_mouse(&self, hit: MouseHit) -> bool {
@@ -381,6 +417,38 @@ mod zoom_tests {
     }
 }
 
+/// Properties whose LiveMaker value type is floating-point rather than integer.
+pub fn is_float_prop(prop: u8) -> bool {
+    matches!(
+        prop,
+        Prop::FLOATZOOMX | Prop::FLOATZOOMY | Prop::FLOATANGLE
+    )
+}
+
+fn motion_value(prop: u8, v: f64) -> Value {
+    if is_float_prop(prop) {
+        Value::Float(v)
+    } else {
+        Value::Int(v.round() as i64)
+    }
+}
+
+fn apply_motion_prop(props: &mut HashMap<u8, Value>, prop: u8, v: f64) {
+    props.insert(prop, motion_value(prop, v));
+    // Primary source (graphic.html): PR_ANGLE (256=360°) and PR_FLOATANGLE (2π=360°) stay synced.
+    if prop == Prop::FLOATANGLE {
+        props.insert(
+            Prop::ANGLE,
+            Value::Int((v * 256.0 / std::f64::consts::TAU).round() as i64),
+        );
+    } else if prop == Prop::ANGLE {
+        props.insert(
+            Prop::FLOATANGLE,
+            Value::Float(v * std::f64::consts::TAU / 256.0),
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Motion {
     pub name: Option<String>,
@@ -397,6 +465,10 @@ pub struct Motion {
     /// True for script `CmdType::PropMotion` components (`LT_PROPMOTION`), false for
     /// internal synthetic fades (e.g. `CREATECG` alpha transition).
     pub is_prop_motion: bool,
+    /// LiveMaker `PropMotion` `Paused` flag (paused motions hold until unpaused via `SetProp`).
+    pub paused: bool,
+    /// Timestamp when the motion was paused, so resuming preserves elapsed progress.
+    pub paused_at: Option<f64>,
 }
 
 #[allow(clippy::large_enum_variant)] // Gone es transitorio; boxear Live añadiría una indirección a cada acceso
@@ -1089,10 +1161,10 @@ impl Scene {
         (x - dx, y - dy, w, h)
     }
 
-    /// Posición absoluta sumando las de los padres (respetando OFFSETX/Y y FLIPH/V del padre).
+    /// Posición absoluta sumando las de los padres (respetando OFFSETX/Y, PLUSX/Y y FLIPH/V).
     pub fn abs_pos(&self, o: &Obj) -> (f64, f64) {
-        let mut x = o.int(Prop::LEFT, 0) as f64;
-        let mut y = o.int(Prop::TOP, 0) as f64;
+        let mut x = (o.int(Prop::LEFT, 0) + o.int(Prop::PLUSX, 0)) as f64;
+        let mut y = (o.int(Prop::TOP, 0) + o.int(Prop::PLUSY, 0)) as f64;
         let mut p = o.str(Prop::PARENT);
         let mut guard = 0;
         while !p.is_empty() && guard < 32 {
@@ -1113,8 +1185,8 @@ impl Scene {
                     } else {
                         poy * pzy
                     };
-                    x += po.int(Prop::LEFT, 0) as f64 - pdx;
-                    y += po.int(Prop::TOP, 0) as f64 - pdy;
+                    x += (po.int(Prop::LEFT, 0) + po.int(Prop::PLUSX, 0)) as f64 - pdx;
+                    y += (po.int(Prop::TOP, 0) + po.int(Prop::PLUSY, 0)) as f64 - pdy;
                     p = po.str(Prop::PARENT);
                 }
                 None => break,
@@ -1204,9 +1276,9 @@ impl Scene {
                 .is_some_and(|n| !n.is_empty() && x.name.as_deref() == Some(n));
             !same_target && !same_name
         });
-        if m.dur <= 0.0 {
+        if m.dur <= 0.0 && !m.paused {
             if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
-                o.props.insert(m.prop, Value::Int(m.to.round() as i64));
+                apply_motion_prop(&mut o.props, m.prop, m.to);
             }
             return;
         }
@@ -1219,6 +1291,41 @@ impl Scene {
                 .motions
                 .iter()
                 .any(|m| m.name.as_deref() == Some(name))
+    }
+
+    pub fn motion_paused(&self, name: &str) -> Option<bool> {
+        if name.is_empty() {
+            return None;
+        }
+        self.motions
+            .iter()
+            .find(|m| m.name.as_deref() == Some(name))
+            .map(|m| m.paused)
+    }
+
+    pub fn set_motion_paused(&mut self, name: &str, paused: bool, now: f64) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let Some(m) = self
+            .motions
+            .iter_mut()
+            .find(|m| m.name.as_deref() == Some(name))
+        else {
+            return false;
+        };
+        if paused && !m.paused {
+            m.paused = true;
+            m.paused_at = Some(now);
+        } else if !paused && m.paused {
+            if let Some(at) = m.paused_at.take() {
+                m.start += (now - at).max(0.0);
+            } else {
+                m.start = now;
+            }
+            m.paused = false;
+        }
+        true
     }
 
     pub fn cancel_motion(&mut self, name: &str) -> bool {
@@ -1234,7 +1341,7 @@ impl Scene {
     pub fn update(&mut self, now: f64) {
         let mut done = vec![];
         for (i, m) in self.motions.iter().enumerate() {
-            if now < m.start {
+            if m.paused || now < m.start {
                 continue;
             }
             let raw_t = if m.dur <= 0.0 {
@@ -1253,7 +1360,7 @@ impl Scene {
             };
             let v = m.from + (m.to - m.from) * t;
             if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
-                o.props.insert(m.prop, Value::Int(v.round() as i64));
+                apply_motion_prop(&mut o.props, m.prop, v);
             }
             if raw_t >= 1.0 {
                 done.push(i);
@@ -1485,6 +1592,8 @@ mod tests {
             soft: false,
             move_type: 2,
             is_prop_motion: true,
+            paused: false,
+            paused_at: None,
         });
         assert!(scene.has_motion("fade"));
         scene.update(50.0);

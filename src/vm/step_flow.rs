@@ -435,6 +435,8 @@ impl Vm {
         self.state = State::Running;
         self.temp_var = None;
         self.var_stack.clear();
+        self.image_maps.clear();
+        self.image_map_hover.clear();
         if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
             self.state = State::Ended;
         }
