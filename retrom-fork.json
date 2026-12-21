@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/livenyan",
+  "defaultBranch": "retrom/g7b898829e69c",
+  "upstreamMirrorBranch": "main",
+  "upstreams": [
+    {
+      "role": "engine",
+      "repository": "https://github.com/GeMu404/livenyan",
+      "refType": "COMMIT",
+      "ref": "7b898829e69c9ab5e03df41d65057b57085738d5",
+      "commit": "7b898829e69c9ab5e03df41d65057b57085738d5"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-g7b898829e69c-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "livenyan-host-v1",
+  "releaseAssets": [
+    "livenyan.mjs",
+    "livenyan-worker.mjs",
+    "livenyan_bg.wasm",
+    "audio-worklet.mjs",
+    "font.ttf",
+    "LICENSE",
+    "FONT-OFL.txt",
+    "THIRD-PARTY-NOTICES.md",
+    "livenyan-source.tar.gz",
+    "rpg-runtime-release.json"
+  ]
+}

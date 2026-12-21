@@ -1,2 +1,6 @@
 /target
+/build
+/dist
+platform/retrom/node_modules
+tools/__pycache__
 livenyan.log

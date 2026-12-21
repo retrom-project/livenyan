@@ -5,12 +5,68 @@
 //! Nunca escribe en los ficheros del juego.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::util::{cp932, read_at};
+use crate::util::decode_cp932_strict;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::util::read_at;
+
+/// Posicional read-only byte source (native `File`, in-memory `Vec<u8>`, or browser sync Range reader).
+pub trait ByteSource: Send + Sync {
+    fn len(&self) -> u64;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct FileByteSource {
+    file: File,
+    len: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileByteSource {
+    fn open(path: &Path) -> io::Result<Arc<dyn ByteSource>> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Arc::new(Self { file, len }))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ByteSource for FileByteSource {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        read_at(&self.file, buf, offset)
+    }
+}
+
+impl ByteSource for Vec<u8> {
+    fn len(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        if end > self.len() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        buf.copy_from_slice(&self[start..end]);
+        Ok(())
+    }
+}
 
 pub const SPLIT_PART_SIZE: u64 = 1 << 30;
 const XOR_SEED: u32 = 0x75D6_EE39;
@@ -115,7 +171,7 @@ pub fn parse_directory(buf: &[u8]) -> io::Result<(u32, Vec<Entry>)> {
     for _ in 0..count {
         let len = c.u32()? as usize;
         let raw: Vec<u8> = c.take(len)?.iter().map(|b| b ^ (ob.next() as u8)).collect();
-        names.push(cp932(&raw));
+        names.push(decode_cp932_strict(&raw));
     }
     // offset_low y offset_high usan cada uno su propio keystream (igual que pylivemaker).
     let mut ob_lo = Obfuscator::new();
@@ -284,22 +340,33 @@ pub struct VfArchive {
     pub is_exe: bool,
     pub archive_offset: u64,
     pub entries: Vec<Entry>,
-    parts: Vec<File>,
+    parts: Vec<Arc<dyn ByteSource>>,
     split: bool,
 }
 
 impl VfArchive {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let f = File::open(path)?;
-        let len = f.metadata()?.len();
+    /// Opens a VF archive from a generic positional `ByteSource` and an optional part lookup
+    /// callback (used for `.ext`/`.dat` + `.001`, `.002`… split archives).
+    pub fn open_source<F>(
+        path: PathBuf,
+        primary: Arc<dyn ByteSource>,
+        mut open_part: F,
+    ) -> io::Result<Self>
+    where
+        F: FnMut(&str) -> Option<Arc<dyn ByteSource>>,
+    {
+        let len = primary.len();
+        if len < 2 {
+            return Err(bad("file too small"));
+        }
         let mut head = [0u8; 2];
-        read_at(&f, &mut head, 0)?;
+        primary.read_exact_at(&mut head, 0)?;
         let (is_exe, archive_offset) = if &head == b"MZ" {
             let mut tail = [0u8; 6];
             if len < 6 {
                 return Err(bad("file too small"));
             }
-            read_at(&f, &mut tail, len - 6)?;
+            primary.read_exact_at(&mut tail, len - 6)?;
             if &tail[4..6] != b"lv" {
                 return Err(bad("EXE does not contain a LiveMaker archive"));
             }
@@ -318,7 +385,7 @@ impl VfArchive {
         let (version, entries) = loop {
             let n = want.min(len - archive_offset) as usize;
             let mut buf = vec![0u8; n];
-            read_at(&f, &mut buf, archive_offset)?;
+            primary.read_exact_at(&mut buf, archive_offset)?;
             match parse_directory(&buf) {
                 Ok(r) => break r,
                 Err(e)
@@ -330,34 +397,34 @@ impl VfArchive {
                 Err(e) => return Err(e),
             }
         };
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let path_str = path.to_string_lossy().replace('\\', "/");
+        let (base_no_ext, ext) = match path_str.rsplit_once('.') {
+            Some((b, e)) => (b, e.to_ascii_lowercase()),
+            None => (path_str.as_str(), String::new()),
+        };
         let mut parts = Vec::new();
         let split = !is_exe && (ext == "dat" || ext == "ext");
         if split {
-            let base = path.with_extension("");
             if ext == "ext" {
-                let dat = base.with_extension("dat");
-                parts
-                    .push(File::open(&dat).map_err(|_| bad(format!("missing {}", dat.display())))?);
+                let dat_name = format!("{base_no_ext}.dat");
+                let dat = open_part(&dat_name)
+                    .ok_or_else(|| bad(format!("missing {dat_name}")))?;
+                parts.push(dat);
             } else {
-                parts.push(f.try_clone()?);
+                parts.push(primary);
             }
             for i in 1..100 {
-                let p = PathBuf::from(format!("{}.{:03}", base.display(), i));
-                match File::open(&p) {
-                    Ok(pf) => parts.push(pf),
-                    Err(_) => break,
+                let part_name = format!("{base_no_ext}.{i:03}");
+                match open_part(&part_name) {
+                    Some(pf) => parts.push(pf),
+                    None => break,
                 }
             }
         } else {
-            parts.push(f);
+            parts.push(primary);
         }
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             version,
             is_exe,
             archive_offset,
@@ -367,11 +434,19 @@ impl VfArchive {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let primary = FileByteSource::open(path)?;
+        Self::open_source(path.to_path_buf(), primary, |part_path| {
+            FileByteSource::open(Path::new(part_path)).ok()
+        })
+    }
+
     pub fn read_raw(&self, e: &Entry) -> io::Result<Vec<u8>> {
         let mut out = vec![0u8; e.size as usize];
         let mut off = self.archive_offset + e.offset;
         if !self.split {
-            read_at(&self.parts[0], &mut out, off)?;
+            self.parts[0].read_exact_at(&mut out, off)?;
             return Ok(out);
         }
         let mut done = 0usize;
@@ -383,7 +458,7 @@ impl VfArchive {
                 .parts
                 .get(idx)
                 .ok_or_else(|| bad("missing split part"))?;
-            read_at(part, &mut out[done..done + n], within)?;
+            part.read_exact_at(&mut out[done..done + n], within)?;
             done += n;
             off += n as u64;
         }
@@ -395,10 +470,21 @@ impl VfArchive {
     }
 }
 
-/// Fuente de datos del juego: archivo VF o directorio extraído.
+/// Fuente de datos del juego: archivo VF, directorio extraído o sistema de ficheros del host.
 pub enum Source {
     Vf(VfArchive),
     Dir(PathBuf),
+    Host {
+        vf: Option<VfArchive>,
+        overlay_vfs: Vec<VfArchive>,
+        /// Normalized path -> (overlay_vf_index, entry_index).
+        overlay_vf_index: HashMap<String, (usize, usize)>,
+        /// Active overlay loose files (highest priority).
+        overlay_loose: HashMap<String, Arc<dyn ByteSource>>,
+        /// Base loose files outside `.retrom/` (priority below active overlays, above base VF).
+        loose: HashMap<String, Arc<dyn ByteSource>>,
+        label: String,
+    },
 }
 
 /// Índice unificado con búsqueda insensible a mayúsculas y separadores.
@@ -415,7 +501,53 @@ pub fn normalize(name: &str) -> String {
         .to_lowercase()
 }
 
+fn is_retrom_metadata_path(path: &str) -> bool {
+    path.replace('\\', "/")
+        .split('/')
+        .any(|part| part.eq_ignore_ascii_case(".retrom"))
+}
+
+fn normalize_host_path(path: &str) -> String {
+    path.replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn is_overlay_metadata_file(rel_path: &str) -> bool {
+    rel_path
+        .replace('\\', "/")
+        .split('/')
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case("metadata"))
+}
+
+fn is_container_or_system_file(rel_path: &str) -> bool {
+    let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(base, "save.dat" | "install.dat" | "install.exe" | "uninstall.exe") {
+        return true;
+    }
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        if matches!(ext, "exe" | "dll" | "dat" | "ext") {
+            return true;
+        }
+        if ext.len() == 3 && ext.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn vf_looks_like_game_archive(vf: &VfArchive) -> bool {
+    vf.entries.iter().any(|e| {
+        let lower = e.name.to_ascii_lowercase();
+        lower.ends_with(".lpb") || lower.ends_with(".lsb")
+    })
+}
+
 impl GameData {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path) -> io::Result<Arc<Self>> {
         if path.is_dir() {
             // ¿Hay un .exe o .dat con archivo dentro? Si no, se trata como extraído.
@@ -453,6 +585,251 @@ impl GameData {
             return Ok(Arc::new(Self::from_dir(path)?));
         }
         Ok(Arc::new(Self::from_vf(VfArchive::open(path)?)))
+    }
+
+    /// Opens a LiveMaker game from a host-provided read-only file listing (`.exe`, `.dat`,
+    /// split `.ext`/`.dat` + `.001`…, or loose extracted files). Ignores `.retrom/` metadata.
+    pub fn open_host(files: Vec<(String, Arc<dyn ByteSource>)>) -> io::Result<Arc<Self>> {
+        Self::open_host_with_overlays(files, &[])
+    }
+
+    /// Opens a LiveMaker game from a host-provided read-only file listing with ordered
+    /// `overlay_roots` (priority: active overlay loose > active overlay VF archives >
+    /// base loose > base VF). When `overlay_roots` is empty, `.retrom/` is completely invisible.
+    pub fn open_host_with_overlays(
+        files: Vec<(String, Arc<dyn ByteSource>)>,
+        overlay_roots: &[String],
+    ) -> io::Result<Arc<Self>> {
+        let mut all_files: Vec<(String, Arc<dyn ByteSource>)> = files
+            .into_iter()
+            .map(|(p, s)| (normalize_host_path(&p), s))
+            .filter(|(p, _)| !p.is_empty())
+            .collect();
+        all_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let clean_files: Vec<(String, Arc<dyn ByteSource>)> = all_files
+            .iter()
+            .filter(|(p, _)| !is_retrom_metadata_path(p))
+            .cloned()
+            .collect();
+
+        let lookup_by_lower: HashMap<String, Arc<dyn ByteSource>> = clean_files
+            .iter()
+            .map(|(p, s)| (p.to_ascii_lowercase(), s.clone()))
+            .collect();
+
+        // Archive candidates at any depth (shallowest first, then .ext > .dat > .exe; skip save/install archives).
+        let mut candidates: Vec<(usize, u8, String, Arc<dyn ByteSource>)> = clean_files
+            .iter()
+            .filter_map(|(p, s)| {
+                let lower = p.to_ascii_lowercase();
+                let base = lower.rsplit('/').next().unwrap_or(&lower);
+                if matches!(
+                    base,
+                    "save.dat" | "install.dat" | "install.exe" | "uninstall.exe"
+                ) {
+                    return None;
+                }
+                let prio = if base.ends_with(".ext") {
+                    0
+                } else if base.ends_with(".dat") {
+                    1
+                } else if base.ends_with(".exe") {
+                    2
+                } else {
+                    return None;
+                };
+                let depth = p.matches('/').count();
+                Some((depth, prio, p.clone(), s.clone()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+
+        let mut chosen_vf: Option<(String, VfArchive)> = None;
+        let mut fallback_vf: Option<(String, VfArchive)> = None;
+        for (_, _, path, src) in candidates {
+            if let Ok(vf) = VfArchive::open_source(PathBuf::from(&path), src, |part| {
+                lookup_by_lower.get(&part.to_ascii_lowercase()).cloned()
+            }) {
+                if vf_looks_like_game_archive(&vf) {
+                    log::info!("using host archive {path} ({} entries)", vf.entries.len());
+                    chosen_vf = Some((path, vf));
+                    break;
+                } else if fallback_vf.is_none() {
+                    fallback_vf = Some((path, vf));
+                }
+            }
+        }
+        if chosen_vf.is_none() {
+            chosen_vf = fallback_vf;
+        }
+
+        let prefix = chosen_vf
+            .as_ref()
+            .and_then(|(p, _)| p.rsplit_once('/').map(|(dir, _)| format!("{dir}/")))
+            .unwrap_or_default();
+
+        let mut loose: HashMap<String, Arc<dyn ByteSource>> = HashMap::new();
+        let mut loose_names: Vec<String> = Vec::new();
+        let has_vf = chosen_vf.is_some();
+        for (p, src) in &clean_files {
+            let rel = if !prefix.is_empty() {
+                match p.strip_prefix(&prefix) {
+                    Some(r) => r,
+                    None => continue,
+                }
+            } else {
+                p.as_str()
+            };
+            if has_vf && is_container_or_system_file(rel) {
+                continue;
+            }
+            let rel_bs = rel.replace('/', "\\");
+            let norm = normalize(&rel_bs);
+            if !loose.contains_key(&norm) {
+                loose.insert(norm, src.clone());
+                loose_names.push(rel_bs);
+            }
+        }
+
+        // Mount active overlay roots (in declared order: earlier root takes precedence).
+        let mut overlay_loose: HashMap<String, Arc<dyn ByteSource>> = HashMap::new();
+        let mut overlay_loose_names: Vec<String> = Vec::new();
+        let mut overlay_vfs: Vec<VfArchive> = Vec::new();
+        let mut overlay_vf_index: HashMap<String, (usize, usize)> = HashMap::new();
+        let mut overlay_vf_names: Vec<String> = Vec::new();
+
+        for raw_root in overlay_roots {
+            let root = normalize_host_path(raw_root);
+            if root.is_empty() {
+                continue;
+            }
+            let full_prefix = if !prefix.is_empty() && !root.starts_with(&prefix) {
+                format!("{prefix}{root}/")
+            } else {
+                format!("{root}/")
+            };
+            let alt_prefix = format!("{root}/");
+            let mut root_files: Vec<(String, String, Arc<dyn ByteSource>)> = Vec::new();
+            for (p, src) in &all_files {
+                let rel = p
+                    .strip_prefix(&full_prefix)
+                    .or_else(|| p.strip_prefix(&alt_prefix));
+                if let Some(rel) = rel
+                    && !rel.is_empty()
+                    && !is_overlay_metadata_file(rel)
+                {
+                    root_files.push((p.clone(), rel.to_string(), src.clone()));
+                }
+            }
+            let root_lookup: HashMap<String, Arc<dyn ByteSource>> = root_files
+                .iter()
+                .map(|(full, _, src)| (full.to_ascii_lowercase(), src.clone()))
+                .collect();
+
+            let mut root_archives: Vec<(u8, String, Arc<dyn ByteSource>)> = root_files
+                .iter()
+                .filter_map(|(full, rel, src)| {
+                    let lower = rel.to_ascii_lowercase();
+                    let base = lower.rsplit('/').next().unwrap_or(&lower);
+                    let prio = if base.ends_with(".ext") {
+                        0
+                    } else if base.ends_with(".dat") {
+                        1
+                    } else {
+                        return None;
+                    };
+                    Some((prio, full.clone(), src.clone()))
+                })
+                .collect();
+            root_archives.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            for (_, full, src) in root_archives {
+                if let Ok(vf) = VfArchive::open_source(PathBuf::from(&full), src, |part| {
+                    root_lookup.get(&part.to_ascii_lowercase()).cloned()
+                }) {
+                    let vf_idx = overlay_vfs.len();
+                    for (entry_idx, e) in vf.entries.iter().enumerate() {
+                        let norm = normalize(&e.name);
+                        if !overlay_vf_index.contains_key(&norm) {
+                            overlay_vf_index.insert(norm, (vf_idx, entry_idx));
+                            overlay_vf_names.push(e.name.clone());
+                        }
+                    }
+                    overlay_vfs.push(vf);
+                }
+            }
+
+            for (_, rel, src) in &root_files {
+                if is_container_or_system_file(rel) {
+                    continue;
+                }
+                let rel_bs = rel.replace('/', "\\");
+                let norm = normalize(&rel_bs);
+                if !overlay_loose.contains_key(&norm) {
+                    overlay_loose.insert(norm, src.clone());
+                    overlay_loose_names.push(rel_bs);
+                }
+            }
+        }
+
+        let mut names: Vec<String> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut label = String::from("host directory");
+        let vf_only = if let Some((path, vf)) = chosen_vf {
+            label = format!(
+                "host VF v{} ({}{}) {}",
+                vf.version,
+                if vf.is_exe { "exe" } else { "dat" },
+                if vf.split { ", split" } else { "" },
+                path
+            );
+            for e in &vf.entries {
+                let norm = normalize(&e.name);
+                let idx = names.len();
+                names.push(e.name.clone());
+                index.insert(norm, idx);
+            }
+            for rel in loose_names
+                .into_iter()
+                .chain(overlay_vf_names)
+                .chain(overlay_loose_names)
+            {
+                let norm = normalize(&rel);
+                if !index.contains_key(&norm) {
+                    let idx = names.len();
+                    names.push(rel);
+                    index.insert(norm, idx);
+                }
+            }
+            Some(vf)
+        } else {
+            for rel in loose_names
+                .into_iter()
+                .chain(overlay_vf_names)
+                .chain(overlay_loose_names)
+            {
+                let norm = normalize(&rel);
+                if !index.contains_key(&norm) {
+                    let idx = names.len();
+                    names.push(rel);
+                    index.insert(norm, idx);
+                }
+            }
+            None
+        };
+
+        Ok(Arc::new(Self {
+            source: Source::Host {
+                vf: vf_only,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
+                loose,
+                label,
+            },
+            index,
+            names,
+        }))
     }
 
     pub fn from_vf(a: VfArchive) -> Self {
@@ -556,7 +933,8 @@ impl GameData {
     }
 
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let i = *self.index.get(&normalize(name)).ok_or_else(|| {
+        let norm = normalize(name);
+        let i = *self.index.get(&norm).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("{name} not in archive"))
         })?;
         match &self.source {
@@ -564,12 +942,48 @@ impl GameData {
             Source::Dir(root) => {
                 std::fs::read(root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)))
             }
+            Source::Host {
+                vf,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
+                loose,
+                ..
+            } => {
+                // Priority: active overlay loose > active overlay VF > base loose > base VF.
+                if let Some(src) = overlay_loose.get(&norm) {
+                    let len = usize::try_from(src.len()).map_err(|_| bad("host file too large"))?;
+                    let mut buf = vec![0u8; len];
+                    src.read_exact_at(&mut buf, 0)?;
+                    return Ok(buf);
+                }
+                if let Some(&(vf_idx, entry_idx)) = overlay_vf_index.get(&norm) {
+                    let ov = &overlay_vfs[vf_idx];
+                    return ov.read(&ov.entries[entry_idx]);
+                }
+                if let Some(src) = loose.get(&norm) {
+                    let len = usize::try_from(src.len()).map_err(|_| bad("host file too large"))?;
+                    let mut buf = vec![0u8; len];
+                    src.read_exact_at(&mut buf, 0)?;
+                    return Ok(buf);
+                }
+                if let Some(a) = vf
+                    && i < a.entries.len()
+                {
+                    return a.read(&a.entries[i]);
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{name} not in host files"),
+                ))
+            }
         }
     }
 
     /// Primeros `n` bytes descomprimidos si es barato (entrada sin compresión o directorio).
     pub fn read_prefix(&self, name: &str, n: usize) -> Option<Vec<u8>> {
-        let i = *self.index.get(&normalize(name))?;
+        let norm = normalize(name);
+        let i = *self.index.get(&norm)?;
         match &self.source {
             Source::Vf(a) => {
                 let e = &a.entries[i];
@@ -583,17 +997,86 @@ impl GameData {
                         v
                     });
                 }
-                read_at(&a.parts[0], &mut buf, a.archive_offset + e.offset).ok()?;
+                a.parts[0]
+                    .read_exact_at(&mut buf, a.archive_offset + e.offset)
+                    .ok()?;
                 Some(buf)
             }
             Source::Dir(root) => {
-                let f = File::open(
-                    root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)),
-                )
-                .ok()?;
-                let mut buf = Vec::with_capacity(n);
-                f.take(n as u64).read_to_end(&mut buf).ok()?;
-                Some(buf)
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let f = File::open(
+                        root.join(self.names[i].replace('\\', std::path::MAIN_SEPARATOR_STR)),
+                    )
+                    .ok()?;
+                    let mut buf = Vec::with_capacity(n);
+                    f.take(n as u64).read_to_end(&mut buf).ok()?;
+                    Some(buf)
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = root;
+                    None
+                }
+            }
+            Source::Host {
+                vf,
+                overlay_vfs,
+                overlay_vf_index,
+                overlay_loose,
+                loose,
+                ..
+            } => {
+                if let Some(src) = overlay_loose.get(&norm) {
+                    let want = (src.len() as usize).min(n);
+                    let mut buf = vec![0u8; want];
+                    src.read_exact_at(&mut buf, 0).ok()?;
+                    return Some(buf);
+                }
+                if let Some(&(vf_idx, entry_idx)) = overlay_vf_index.get(&norm) {
+                    let ov = &overlay_vfs[vf_idx];
+                    let e = &ov.entries[entry_idx];
+                    if e.compress != Compress::None {
+                        return None;
+                    }
+                    let mut buf = vec![0u8; (e.size as usize).min(n)];
+                    if ov.split {
+                        return ov.read_raw(e).ok().map(|mut v| {
+                            v.truncate(n);
+                            v
+                        });
+                    }
+                    ov.parts[0]
+                        .read_exact_at(&mut buf, ov.archive_offset + e.offset)
+                        .ok()?;
+                    return Some(buf);
+                }
+                if let Some(src) = loose.get(&norm) {
+                    let want = (src.len() as usize).min(n);
+                    let mut buf = vec![0u8; want];
+                    src.read_exact_at(&mut buf, 0).ok()?;
+                    return Some(buf);
+                }
+                if let Some(a) = vf
+                    && i < a.entries.len()
+                {
+                    let e = &a.entries[i];
+                    if e.compress != Compress::None {
+                        return None;
+                    }
+                    let mut buf = vec![0u8; (e.size as usize).min(n)];
+                    if a.split {
+                        return a.read_raw(e).ok().map(|mut v| {
+                            v.truncate(n);
+                            v
+                        });
+                    }
+                    a.parts[0]
+                        .read_exact_at(&mut buf, a.archive_offset + e.offset)
+                        .ok()?;
+                    return Some(buf);
+                }
+                None
             }
         }
     }
@@ -601,7 +1084,11 @@ impl GameData {
     pub fn entry(&self, name: &str) -> Option<&Entry> {
         match &self.source {
             Source::Vf(a) => self.index.get(&normalize(name)).map(|&i| &a.entries[i]),
-            Source::Dir(_) => None,
+            Source::Host { vf: Some(a), .. } => self
+                .index
+                .get(&normalize(name))
+                .and_then(|&i| a.entries.get(i)),
+            Source::Dir(_) | Source::Host { vf: None, .. } => None,
         }
     }
 
@@ -615,6 +1102,7 @@ impl GameData {
                 a.archive_offset
             ),
             Source::Dir(p) => format!("directory {}", p.display()),
+            Source::Host { label, .. } => label.clone(),
         }
     }
 }
@@ -846,6 +1334,95 @@ mod tests {
             let decompressed = decompress(entry, slice.to_vec()).expect("decompress ok");
             assert_eq!(decompressed.as_slice(), orig.1);
         }
+    }
+
+    #[test]
+    fn host_open_prefers_game_vf_over_install_dat_and_applies_loose_overrides() {
+        let install_vf = write_vf_archive(&[("README.txt", b"installer")]).unwrap();
+        let game_vf = write_vf_archive(&[
+            ("live.lpb", b"lpb-bytes"),
+            ("data\\bg.gal", b"original-gal"),
+            ("main.lsb", b"script-bytes"),
+        ])
+        .unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> = vec![
+            ("install.dat".into(), Arc::new(install_vf)),
+            ("game.dat".into(), Arc::new(game_vf)),
+            ("data/bg.gal".into(), Arc::new(b"patched-gal".to_vec())),
+            ("extra/table.tsv".into(), Arc::new(b"a\tb\n".to_vec())),
+            (
+                ".retrom/manifest.json".into(),
+                Arc::new(b"{}".to_vec()),
+            ),
+        ];
+        let gd = GameData::open_host(files).unwrap();
+        assert_eq!(gd.read("live.lpb").unwrap(), b"lpb-bytes");
+        assert_eq!(gd.read("data\\bg.gal").unwrap(), b"patched-gal");
+        assert_eq!(gd.read("extra\\table.tsv").unwrap(), b"a\tb\n");
+        assert!(gd.find(".retrom\\manifest.json").is_none());
+    }
+
+    #[test]
+    fn host_open_with_overlays_enforces_priority_and_isolates_inactive_retrom() {
+        let base_vf = write_vf_archive(&[
+            ("live.lpb", b"base-lpb"),
+            ("data\\a.tsv", b"base-vf-a"),
+            ("data\\b.tsv", b"base-vf-b"),
+            ("data\\c.tsv", b"base-vf-c"),
+        ])
+        .unwrap();
+        let overlay_vf = write_vf_archive(&[
+            ("data\\b.tsv", b"overlay-vf-b"),
+            ("data\\c.tsv", b"overlay-vf-c"),
+        ])
+        .unwrap();
+        let files: Vec<(String, Arc<dyn ByteSource>)> = vec![
+            ("game.dat".into(), Arc::new(base_vf)),
+            ("data/b.tsv".into(), Arc::new(b"base-loose-b".to_vec())),
+            (
+                ".retrom/patches/chs/patch.dat".into(),
+                Arc::new(overlay_vf),
+            ),
+            (
+                ".retrom/patches/chs/data/c.tsv".into(),
+                Arc::new(b"overlay-loose-c".to_vec()),
+            ),
+            (
+                ".retrom/patches/chs/metadata/text-codepage.bin".into(),
+                Arc::new(b"meta".to_vec()),
+            ),
+            (
+                ".retrom/patches/other/data/a.tsv".into(),
+                Arc::new(b"other-overlay-a".to_vec()),
+            ),
+        ];
+
+        // Empty overlayRoots: zero leak from .retrom/
+        let unpatched = GameData::open_host_with_overlays(files.clone(), &[]).unwrap();
+        assert_eq!(unpatched.read("data\\a.tsv").unwrap(), b"base-vf-a");
+        assert_eq!(unpatched.read("data\\b.tsv").unwrap(), b"base-loose-b");
+        assert_eq!(unpatched.read("data\\c.tsv").unwrap(), b"base-vf-c");
+        assert!(unpatched.find("metadata\\text-codepage.bin").is_none());
+
+        // Active overlayRoot: overlay loose > overlay VF > base loose > base VF; inactive overlay untouched.
+        let patched =
+            GameData::open_host_with_overlays(files, &[".retrom/patches/chs".into()]).unwrap();
+        assert_eq!(patched.read("data\\a.tsv").unwrap(), b"base-vf-a");
+        assert_eq!(patched.read("data\\b.tsv").unwrap(), b"overlay-vf-b");
+        assert_eq!(patched.read("data\\c.tsv").unwrap(), b"overlay-loose-c");
+        assert!(patched.find("metadata\\text-codepage.bin").is_none());
+    }
+
+    #[test]
+    fn vf_directory_names_stay_cp932_even_when_text_encoding_is_gbk() {
+        let prev = crate::util::text_encoding();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Sjis);
+        let jp_name = "データベース\\システム.tsv";
+        let vf_bytes = write_vf_archive(&[(jp_name, b"ok")]).unwrap();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Gbk);
+        let (_, entries) = parse_directory(&vf_bytes).unwrap();
+        crate::util::set_text_encoding(prev);
+        assert_eq!(entries[0].name, jp_name);
     }
 }
 

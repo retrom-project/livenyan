@@ -2,14 +2,17 @@
 //! y hace prefetch de lo que el script va a necesitar.
 
 use crate::archive::GameData;
+use crate::clock::Instant;
 use crate::gal;
 use crate::lsb::Lsb;
+#[cfg(feature = "desktop")]
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "desktop")]
+use std::sync::Condvar;
 
 /// PCM entrelazado i16.
 #[derive(Debug)]
@@ -56,6 +59,7 @@ pub struct Stats {
 struct Shared {
     data: Arc<GameData>,
     slots: Mutex<(HashMap<String, Slot>, u64, usize)>, // (slots, reloj LRU, bytes)
+    #[cfg(feature = "desktop")]
     cv: Condvar,
     stats: Stats,
     cap_bytes: usize,
@@ -63,13 +67,15 @@ struct Shared {
 
 pub struct Assets {
     sh: Arc<Shared>,
+    #[cfg(feature = "desktop")]
     urgent: Sender<String>,
+    #[cfg(feature = "desktop")]
     prefetch: Sender<String>,
 }
 
 pub const IMAGE_EXTS: &[&str] = &[".gal", ".png", ".jpg", ".bmp"];
-pub const SOUND_EXTS: &[&str] = &[".ogg", ".wav"];
-pub const ALL_EXTS: &[&str] = &[".gal", ".png", ".jpg", ".bmp", ".ogg", ".wav", ".lsb"];
+pub const SOUND_EXTS: &[&str] = &[".ogg", ".wav", ".mp3"];
+pub const ALL_EXTS: &[&str] = &[".gal", ".png", ".jpg", ".bmp", ".ogg", ".wav", ".mp3", ".lsb"];
 
 fn ext(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
@@ -102,6 +108,9 @@ pub fn decode(data: &GameData, name: &str) -> Asset {
             .map(|p| Asset::Sound(Arc::new(p)))
             .unwrap_or_else(fail),
         "ogg" => decode_ogg(&raw)
+            .map(|p| Asset::Sound(Arc::new(p)))
+            .unwrap_or_else(fail),
+        "mp3" => decode_mp3(&raw)
             .map(|p| Asset::Sound(Arc::new(p)))
             .unwrap_or_else(fail),
         "lsb" => match Lsb::parse(name, &raw) {
@@ -159,7 +168,86 @@ fn decode_ogg(d: &[u8]) -> Result<Pcm, String> {
     })
 }
 
+fn decode_mp3(d: &[u8]) -> Result<Pcm, String> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let mss = MediaSourceStream::new(Box::new(Cursor::new(d.to_vec())), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| "mp3 contains no audio tracks".to_string())?;
+    let track_id = track.id;
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| e.to_string())?;
+
+    let mut rate = track.codec_params.sample_rate.unwrap_or(0);
+    let mut channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(0);
+    let mut samples = Vec::new();
+    let mut sample_buf: Option<SampleBuffer<i16>> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(Error::ResetRequired) => break,
+            Err(e) => return Err(e.to_string()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                if rate == 0 {
+                    rate = spec.rate;
+                }
+                if channels == 0 {
+                    channels = spec.channels.count() as u16;
+                }
+                let buf = sample_buf.get_or_insert_with(|| {
+                    SampleBuffer::<i16>::new(decoded.capacity() as u64, spec)
+                });
+                buf.copy_interleaved_ref(decoded);
+                samples.extend_from_slice(buf.samples());
+            }
+            Err(Error::DecodeError(_)) => continue,
+            Err(Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    if rate == 0 || channels == 0 || samples.is_empty() {
+        return Err("mp3 produced no PCM samples".into());
+    }
+    Ok(Pcm {
+        rate,
+        channels,
+        samples,
+    })
+}
+
 impl Assets {
+    #[cfg(feature = "desktop")]
     pub fn new(data: Arc<GameData>, threads: usize, cache_mb: usize) -> Self {
         let sh = Arc::new(Shared {
             data,
@@ -185,6 +273,17 @@ impl Assets {
         }
     }
 
+    #[cfg(not(feature = "desktop"))]
+    pub fn new(data: Arc<GameData>, _threads: usize, cache_mb: usize) -> Self {
+        let sh = Arc::new(Shared {
+            data,
+            slots: Mutex::new((HashMap::new(), 0, 0)),
+            stats: Stats::default(),
+            cap_bytes: cache_mb * 1024 * 1024,
+        });
+        Self { sh }
+    }
+
     pub fn data(&self) -> &Arc<GameData> {
         &self.sh.data
     }
@@ -193,6 +292,7 @@ impl Assets {
         &self.sh.stats
     }
 
+    #[cfg(feature = "desktop")]
     fn enqueue(&self, name: &str, urgent: bool) {
         let mut g = self.sh.slots.lock().unwrap();
         if g.0.contains_key(name) {
@@ -209,30 +309,43 @@ impl Assets {
 
     /// Pide decodificar en segundo plano (no bloquea). `name` debe ser canónico.
     pub fn prefetch(&self, name: &str) {
+        #[cfg(feature = "desktop")]
         self.enqueue(name, false);
+        #[cfg(not(feature = "desktop"))]
+        let _ = name;
     }
 
     /// Igual que prefetch pero con prioridad.
     pub fn request(&self, name: &str) {
+        #[cfg(feature = "desktop")]
         self.enqueue(name, true);
+        #[cfg(not(feature = "desktop"))]
+        let _ = name;
     }
 
-    /// Devuelve el recurso si ya está listo (no bloquea).
+    /// Devuelve el recurso si ya está listo (no bloquea en desktop; en Web/single-thread decodifica bajo demanda).
     pub fn try_get(&self, name: &str) -> Option<Asset> {
-        let mut g = self.sh.slots.lock().unwrap();
-        g.1 += 1;
-        let clock = g.1;
-        match g.0.get_mut(name) {
-            Some(Slot::Ready(a, t)) => {
-                *t = clock;
-                Some(a.clone())
+        #[cfg(feature = "desktop")]
+        {
+            let mut g = self.sh.slots.lock().unwrap();
+            g.1 += 1;
+            let clock = g.1;
+            match g.0.get_mut(name) {
+                Some(Slot::Ready(a, t)) => {
+                    *t = clock;
+                    Some(a.clone())
+                }
+                Some(Slot::Pending) => None,
+                None => {
+                    drop(g);
+                    self.request(name);
+                    None
+                }
             }
-            Some(Slot::Pending) => None,
-            None => {
-                drop(g);
-                self.request(name);
-                None
-            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            Some(self.get(name))
         }
     }
 
@@ -248,8 +361,17 @@ impl Assets {
                     self.sh.stats.prefetch_hits.fetch_add(1, Ordering::Relaxed);
                     return a.clone();
                 }
+                #[cfg(feature = "desktop")]
                 Some(Slot::Pending) => {
                     g = self.sh.cv.wait(g).unwrap();
+                }
+                #[cfg(not(feature = "desktop"))]
+                Some(Slot::Pending) => {
+                    drop(g);
+                    self.sh.stats.sync_loads.fetch_add(1, Ordering::Relaxed);
+                    let a = timed_decode(&self.sh, name);
+                    store(&self.sh, name, a.clone());
+                    return a;
                 }
                 None => {
                     g.0.insert(name.to_string(), Slot::Pending);
@@ -335,9 +457,11 @@ fn store(sh: &Shared, name: &str, a: Asset) {
         }
     }
     drop(g);
+    #[cfg(feature = "desktop")]
     sh.cv.notify_all();
 }
 
+#[cfg(feature = "desktop")]
 fn worker(sh: Arc<Shared>, urgent: Receiver<String>, prefetch: Receiver<String>) {
     loop {
         let name = match urgent.try_recv() {

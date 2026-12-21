@@ -21,11 +21,13 @@ pub struct LivePixelFont {
     pub name: String,
     /// Altura de celda en píxeles nativos (cabecera).
     pub cell_height: u16,
-    /// **no confirmado**: interpretado como ascent GDI-like desde el bloque de métricas.
+    /// Estilo pre-rasterizado en el `.lft` (`metrics[4]`: bit 0 = bold, bit 1 = italic).
+    pub font_style: u8,
+    /// Ascent GDI (`OUTLINETEXTMETRIC.otmTextMetrics.tmAscent`).
     pub ascent: i16,
-    /// **no confirmado**: descent del mismo bloque.
+    /// Descent GDI (`OUTLINETEXTMETRIC.otmTextMetrics.tmDescent`).
     pub descent: i16,
-    /// **no confirmado**: `tmAveCharWidth`-like; usado solo para sintetizar U+0020 ausente.
+    /// `tmAveCharWidth`; usado para sintetizar U+0020 ausente.
     pub ave_char_width: u16,
     glyphs: HashMap<u16, GlyphInfo>,
     bitmaps: Vec<u8>,
@@ -52,14 +54,22 @@ pub struct RasterGlyph {
     pub cov: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PixelFontKey {
+    name: String,
+    cell_height: u16,
+    /// Bold/italic bitmask (`0..=3`); underline/strikeout are drawn dynamically, not baked.
+    style: u8,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct PixelFontCatalog {
-    by_name: HashMap<String, Arc<LivePixelFont>>,
+    by_key: HashMap<PixelFontKey, Arc<LivePixelFont>>,
 }
 
 impl PixelFontCatalog {
     pub fn load_from_game_data(data: &GameData) -> Self {
-        let mut by_name = HashMap::new();
+        let mut by_key = HashMap::new();
         for name in data.names() {
             if !name.to_ascii_lowercase().ends_with(".lft") {
                 continue;
@@ -70,38 +80,70 @@ impl PixelFontCatalog {
             };
             match LivePixelFont::parse(&bytes) {
                 Ok(font) => {
-                    let key = normalize_face_name(&font.name);
+                    let key = PixelFontKey {
+                        name: normalize_face_name(&font.name),
+                        cell_height: font.cell_height,
+                        style: font.font_style & 0x03,
+                    };
                     log::info!(
-                        "LivePixelFont {} loaded as {:?} ({} glyphs, cell {}px)",
+                        "LivePixelFont {} loaded as {:?} ({} glyphs, cell {}px, style {})",
                         name,
                         font.name,
                         font.glyph_count(),
-                        font.cell_height
+                        font.cell_height,
+                        font.font_style
                     );
-                    by_name.insert(key, Arc::new(font));
+                    by_key.insert(key, Arc::new(font));
                 }
                 Err(error) => log::warn!("cannot parse LivePixelFont {name}: {error}"),
             }
         }
-        Self { by_name }
+        Self { by_key }
     }
 
+    /// Exact LiveMaker `TPixelFontManager` lookup (`Format("%s_%d_%d_%d", name, height, bold, italic)`).
+    /// Native LiveMaker never stretches a `.lft` bitmap to a mismatched pixel height or bold/italic style.
+    pub fn get_exact(
+        &self,
+        family: &str,
+        cell_height: u16,
+        font_style: u8,
+    ) -> Option<Arc<LivePixelFont>> {
+        self.by_key
+            .get(&PixelFontKey {
+                name: normalize_face_name(family),
+                cell_height,
+                style: font_style & 0x03,
+            })
+            .cloned()
+    }
+
+    /// Returns any `.lft` matching `family` regardless of cell height/style (legacy/inspection helper).
     pub fn get(&self, family: &str) -> Option<Arc<LivePixelFont>> {
-        self.by_name.get(&normalize_face_name(family)).cloned()
+        let target = normalize_face_name(family);
+        self.by_key
+            .iter()
+            .filter(|(k, _)| k.name == target)
+            .min_by_key(|(k, _)| (k.style, k.cell_height))
+            .map(|(_, font)| font.clone())
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
+        self.by_key.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.by_name.len()
+        self.by_key.len()
     }
 
     #[cfg(test)]
     pub fn insert_parsed(&mut self, font: LivePixelFont) {
-        let key = normalize_face_name(&font.name);
-        self.by_name.insert(key, Arc::new(font));
+        let key = PixelFontKey {
+            name: normalize_face_name(&font.name),
+            cell_height: font.cell_height,
+            style: font.font_style & 0x03,
+        };
+        self.by_key.insert(key, Arc::new(font));
     }
 }
 
@@ -125,6 +167,7 @@ impl LivePixelFont {
         let metrics_off = MAGIC.len() + 12 + NAME_LEN;
         let metrics = &data[metrics_off..metrics_off + METRICS_LEN];
         let cell_height = read_u32(metrics, 0)? as u16;
+        let font_style = (read_u32(metrics, 4)? as u8) & 0x03;
         let glyph_count_hdr = read_u32(metrics, 12)? as usize;
         let ascent = read_i32(metrics, 24)? as i16;
         let descent = read_i32(metrics, 28)? as i16;
@@ -191,6 +234,7 @@ impl LivePixelFont {
         Ok(Self {
             name,
             cell_height: cell_height.max(1),
+            font_style,
             ascent,
             descent,
             ave_char_width,
@@ -203,7 +247,13 @@ impl LivePixelFont {
         self.glyphs.len()
     }
 
-    pub fn raster(&self, ch: char, px: f32) -> RasterGlyph {
+    pub fn has_glyph(&self, ch: char) -> bool {
+        cp932_glyph_key(ch).is_some_and(|key| self.glyphs.contains_key(&key))
+    }
+
+    /// Rasterizes `ch` if present in the bitmap font (or whitespace). Returns `None` when
+    /// the glyph is absent so callers can fall back per-glyph to a CJK outline font.
+    pub fn try_raster(&self, ch: char, px: f32) -> Option<RasterGlyph> {
         let scale = if self.cell_height > 0 && px.is_finite() && px > 0.0 {
             px / f32::from(self.cell_height)
         } else {
@@ -212,38 +262,42 @@ impl LivePixelFont {
         if let Some(key) = cp932_glyph_key(ch)
             && let Some(info) = self.glyphs.get(&key)
         {
-            return self.raster_info(*info, scale);
+            return Some(self.raster_info(*info, scale));
         }
         // Inventado en livenyan: U+0020 ausente (H20) → avance promedio de cabecera.
         if ch == ' ' {
-            return RasterGlyph {
+            return Some(RasterGlyph {
                 advance: f32::from(self.ave_char_width) * scale,
                 ox: 0,
                 oy: 0,
                 w: 0,
                 h: 0,
                 cov: Vec::new(),
-            };
+            });
         }
         // Inventado en livenyan: ideographic space / fullwidth space → celda completa.
         if ch == '\u{3000}' || ch == '\u{00A0}' {
-            return RasterGlyph {
+            return Some(RasterGlyph {
                 advance: f32::from(self.cell_height) * scale,
                 ox: 0,
                 oy: 0,
                 w: 0,
                 h: 0,
                 cov: Vec::new(),
-            };
+            });
         }
-        RasterGlyph {
+        None
+    }
+
+    pub fn raster(&self, ch: char, px: f32) -> RasterGlyph {
+        self.try_raster(ch, px).unwrap_or(RasterGlyph {
             advance: 0.0,
             ox: 0,
             oy: 0,
             w: 0,
             h: 0,
             cov: Vec::new(),
-        }
+        })
     }
 
     fn raster_info(&self, info: GlyphInfo, scale: f32) -> RasterGlyph {
@@ -256,9 +310,20 @@ impl LivePixelFont {
         // oy: top del bitmap relativo a baseline (bearing_y hacia arriba → oy negativo).
         let oy = (-f32::from(info.bearing_y) * scale).round() as i32;
 
+        // LivePixelFont stores glyph scanlines bottom-up (Windows GDI DIB); output is top-down.
+        if src_w == 0 || src_h == 0 {
+            return RasterGlyph {
+                advance,
+                ox,
+                oy,
+                w: 0,
+                h: 0,
+                cov: Vec::new(),
+            };
+        }
         if (scale - 1.0).abs() < f32::EPSILON {
             let mut cov = Vec::with_capacity(src_w * src_h);
-            for y in 0..src_h {
+            for y in (0..src_h).rev() {
                 cov.extend_from_slice(&src[y * stride..y * stride + src_w]);
             }
             return RasterGlyph {
@@ -275,10 +340,11 @@ impl LivePixelFont {
         let dst_h = ((src_h as f32) * scale).round().max(1.0) as usize;
         let mut cov = vec![0u8; dst_w * dst_h];
         for y in 0..dst_h {
-            let sy = ((y as f32) / scale).floor() as usize;
-            if sy >= src_h {
+            let sy_top = ((y as f32) / scale).floor() as usize;
+            if sy_top >= src_h {
                 continue;
             }
+            let sy = src_h - 1 - sy_top;
             for x in 0..dst_w {
                 let sx = ((x as f32) / scale).floor() as usize;
                 if sx >= src_w {
@@ -362,11 +428,21 @@ fn read_i32(data: &[u8], off: usize) -> Result<i32, String> {
 /// Construye un `.lft` mínimo sintético (solo para tests; no es asset de juego).
 #[cfg(test)]
 pub fn build_synthetic_lft(name_cp932: &[u8], glyphs: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    build_synthetic_lft_styled(name_cp932, 8, 0, glyphs)
+}
+
+#[cfg(test)]
+pub fn build_synthetic_lft_styled(
+    name_cp932: &[u8],
+    cell_height: u32,
+    font_style: u32,
+    glyphs: &[(u16, u16, &[u8])],
+) -> Vec<u8> {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
     use std::io::Write;
 
-    let cell = 8u32;
+    let cell = cell_height.max(1);
     let mut directory = Vec::new();
     let mut bitmaps = Vec::new();
     for &(code, advance, cov) in glyphs {
@@ -395,6 +471,7 @@ pub fn build_synthetic_lft(name_cp932: &[u8], glyphs: &[(u16, u16, &[u8])]) -> V
 
     let mut metrics = vec![0u8; METRICS_LEN];
     metrics[0..4].copy_from_slice(&cell.to_le_bytes());
+    metrics[4..8].copy_from_slice(&font_style.to_le_bytes());
     metrics[12..16].copy_from_slice(&(glyphs.len() as u32).to_le_bytes());
     metrics[20..24].copy_from_slice(&cell.to_le_bytes());
     metrics[24..28].copy_from_slice(&6i32.to_le_bytes()); // ascent
@@ -420,7 +497,7 @@ mod tests {
     #[test]
     fn parses_synthetic_and_rasters_glyph() {
         let cov = [
-            0u8, 255, 255, 0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 255, 0,
+            255u8, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255,
         ];
         let bytes = build_synthetic_lft(b"TestFace", &[(b'A' as u16, 5, &cov)]);
         let font = LivePixelFont::parse(&bytes).expect("parse");
@@ -431,7 +508,15 @@ mod tests {
         assert_eq!(g.w, 4);
         assert_eq!(g.h, 4);
         assert_eq!(g.advance, 5.0);
-        assert_eq!(g.cov, cov);
+        assert_eq!(
+            g.cov,
+            cov.chunks(4).rev().flatten().copied().collect::<Vec<_>>()
+        );
+        let scaled = font.raster('A', 16.0);
+        assert_eq!(scaled.w, 8);
+        assert_eq!(scaled.h, 8);
+        assert_eq!(&scaled.cov[..8], &[0, 0, 0, 0, 0, 0, 255, 255]);
+        assert_eq!(&scaled.cov[56..], &[255, 255, 0, 0, 0, 0, 0, 0]);
         let space = font.raster(' ', 8.0);
         assert_eq!(space.advance, 4.0);
         assert!(space.cov.is_empty());
@@ -442,12 +527,54 @@ mod tests {
         let cov = [255u8; 16];
         let (name_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("テストフォントM");
         let bytes = build_synthetic_lft(name_bytes.as_ref(), &[(0x41, 4, &cov)]);
-        let font = Arc::new(LivePixelFont::parse(&bytes).unwrap());
+        let font = LivePixelFont::parse(&bytes).unwrap();
         let mut cat = PixelFontCatalog::default();
-        cat.by_name
-            .insert(normalize_face_name(&font.name), font.clone());
+        cat.insert_parsed(font);
         assert!(cat.get("テストフォントM").is_some());
         assert!(cat.get(" テストフォントm ").is_some());
         assert!(cat.get("other").is_none());
+        assert!(cat.get_exact("テストフォントM", 8, 0).is_some());
+        assert!(cat.get_exact(" テストフォントm ", 8, 0).is_some());
+        assert!(cat.get_exact("テストフォントM", 28, 0).is_none());
+        assert!(cat.get_exact("テストフォントM", 8, 1).is_none());
+    }
+
+    #[test]
+    fn catalog_stores_multiple_heights_and_styles_for_same_family() {
+        let cov = [255u8; 16];
+        let (name_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("07やさしさゴシック");
+        let f20 = LivePixelFont::parse(&build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            20,
+            0,
+            &[(0x41, 10, &cov)],
+        ))
+        .unwrap();
+        let f28 = LivePixelFont::parse(&build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            28,
+            0,
+            &[(0x41, 14, &cov)],
+        ))
+        .unwrap();
+        let f20_bold = LivePixelFont::parse(&build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            20,
+            1,
+            &[(0x41, 11, &cov)],
+        ))
+        .unwrap();
+        let mut cat = PixelFontCatalog::default();
+        cat.insert_parsed(f20);
+        cat.insert_parsed(f28);
+        cat.insert_parsed(f20_bold);
+        assert_eq!(cat.len(), 3);
+        assert_eq!(cat.get_exact("07やさしさゴシック", 20, 0).unwrap().cell_height, 20);
+        assert_eq!(cat.get_exact("07やさしさゴシック", 28, 0).unwrap().cell_height, 28);
+        assert_eq!(cat.get_exact("07やさしさゴシック", 20, 1).unwrap().font_style, 1);
+        // Underline (bit 2) and strikeout (bit 3) do not affect `.lft` lookup.
+        assert_eq!(cat.get_exact("07やさしさゴシック", 20, 4 | 8).unwrap().cell_height, 20);
+        assert!(cat.get_exact("07やさしさゴシック", 26, 0).is_none());
+        assert!(cat.get_exact("07やさしさゴシック", 28, 1).is_none());
     }
 }

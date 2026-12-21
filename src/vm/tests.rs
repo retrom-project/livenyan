@@ -102,20 +102,12 @@ fn set_check_and_get_check_track_menu_item_state() {
         Some(Value::Bool(true)),
         "SaveScreen queues capture when no CPU frame yet"
     );
-    assert!(vm.pending_savescreen.is_some());
+    assert!(!vm.pending_savescreen.is_empty());
     let _ = vm.take_pending_savescreen();
     let tmp = std::env::temp_dir().join("livenyan_copyfile_vfs");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     vm.save_dir = tmp.clone();
-    // 2x2 rojo opaco → escribe en el acto
-    vm.set_screen_rgba(
-        2,
-        2,
-        vec![
-            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
-        ],
-    );
     assert_eq!(
         vm.call_engine(
             Func::SAVESCREEN,
@@ -124,6 +116,16 @@ fn set_check_and_get_check_track_menu_item_state() {
         ),
         Some(Value::Bool(true))
     );
+    let reqs = vm.take_pending_savescreen();
+    assert_eq!(reqs.len(), 1);
+    assert!(vm.complete_savescreen(
+        &reqs[0],
+        2,
+        2,
+        vec![
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ],
+    ));
     assert!(vm.mem_files.contains_key("__savescr.gal"));
     assert_eq!(
         vm.call_engine(
@@ -284,26 +286,22 @@ fn empty_stay_parks_the_old_plate_and_keeps_this_frame() {
     vm.scene.create("box", Kind::Message, HashMap::new());
     vm.scene.set_cohort(2);
     vm.scene.create("gallery", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(2);
-    vm.step_flip(&flip_command(1, 0, true, 0, &[]));
+    vm.step_flip(&flip_command(1, 0, false, 0, &[]));
     assert!(vm.scene.get("title").is_some());
     assert!(!vm.scene.names().iter().any(|name| name == "title"));
     assert!(vm.scene.names().iter().any(|name| name == "gallery"));
     assert!(vm.scene.names().iter().any(|name| name == "box"));
 
-    vm.scene.set_cohort(3);
     vm.scene.create("thumb", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(4);
+    vm.scene.mark_presented(&["gallery".into(), "thumb".into()]);
     vm.step_flip(&flip_command(1, 0, true, 0, &[]));
     assert!(vm.scene.names().iter().any(|name| name == "title"));
     assert!(vm.scene.get("gallery").is_none());
     assert!(vm.scene.get("thumb").is_none());
     assert!(vm.scene.get("box").is_some());
 
-    vm.scene.set_cohort(5);
     vm.scene.create("gallery", Kind::Image, HashMap::new());
-    vm.scene.set_cohort(5);
-    vm.step_flip(&flip_command(1, 0, true, 0, &[]));
+    vm.step_flip(&flip_command(1, 0, false, 0, &[]));
     assert!(vm.scene.get("thumb").is_none());
     assert!(vm.scene.names().iter().any(|name| name == "gallery"));
     assert!(!vm.scene.names().iter().any(|name| name == "title"));
@@ -331,17 +329,20 @@ fn enter_fade_lasts_the_whole_flip_time() {
 #[test]
 fn named_flip_only_fades_or_deletes_its_targets() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("actor", Kind::Image, HashMap::new());
     let mut child = HashMap::new();
     child.insert(Prop::PARENT, Value::Str("actor".into()));
     vm.scene.create("face", Kind::Image, child);
     vm.scene.create("bg", Kind::Image, HashMap::new());
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(0, 0, true, 0, &["actor"]));
     assert!(vm.scene.get("actor").is_none());
     assert!(vm.scene.get("face").is_none());
     assert!(vm.scene.names().iter().any(|name| name == "bg"));
 
     vm.scene.create("actor", Kind::Image, HashMap::new());
+    vm.scene.mark_presented(&["actor".into()]);
     vm.step_flip(&flip_command(0, 0, false, 0, &["actor"]));
     assert!(vm.scene.get("actor").is_some());
     assert!(!vm.scene.names().iter().any(|name| name == "actor"));
@@ -353,7 +354,9 @@ fn named_flip_only_fades_or_deletes_its_targets() {
 #[test]
 fn setprop_visible_true_unmarks_flip_back_surface() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("土台", Kind::Image, HashMap::new());
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(0, 0, false, 0, &["土台"]));
     assert!(!vm.scene.names().iter().any(|name| name == "土台"));
     let cmd = Command {
@@ -386,10 +389,12 @@ fn setprop_visible_true_unmarks_flip_back_surface() {
 #[test]
 fn setprop_visible_unmarks_back_descendants() {
     let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
     vm.scene.create("土台", Kind::Box, HashMap::new());
     let mut child = HashMap::new();
     child.insert(Prop::PARENT, Value::Str("土台".into()));
     vm.scene.create("メッセージボックス", Kind::Message, child);
+    vm.scene.set_cohort(2);
     vm.step_flip(&flip_command(
         0,
         0,
@@ -634,6 +639,7 @@ fn pc_reset_all_clear_drops_call_stack() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     });
     assert_eq!(vm.frames.len(), 2);
     let mut detail = String::new();
@@ -861,6 +867,7 @@ fn nested_calls_resolve_nearest_caller_local_variable() {
         sender: None,
         event_prop: None,
         auto_scrap_sender: false,
+        stale_pause_notify: false,
     });
 
     assert_eq!(vm.lookup("SE音量"), Some(&Value::Int(80)));
@@ -1463,7 +1470,7 @@ fn applies_catalog_translation_to_static_textins() {
                 .map(|item| match item {
                     TextItem::Char(character) => character.as_str(),
                     TextItem::Newline => "\n",
-                    TextItem::Image { .. } => "",
+                    TextItem::Image { .. } | TextItem::Style(_) => "",
                 })
                 .collect();
             break;
@@ -1520,7 +1527,7 @@ fn translates_selected_menu_values_when_inserted_into_text() {
         .map(|item| match item {
             TextItem::Char(character) => character.as_str(),
             TextItem::Newline => "\n",
-            TextItem::Image { .. } => "",
+            TextItem::Image { .. } | TextItem::Style(_) => "",
         })
         .collect::<String>();
     assert_eq!(observed, "●Mostrar cortes");
@@ -1709,6 +1716,7 @@ fn only_idle_handlers_return_without_yielding_the_frame() {
             sender: None,
             event_prop: Some(prop),
             auto_scrap_sender: false,
+            stale_pause_notify: false,
         });
         vm.do_return(Value::Empty);
         assert_eq!(vm.yielded, expect_yield, "{}", crate::lsb::prop_name(prop));
@@ -2107,4 +2115,2448 @@ fn options_menu_click_opens_the_speed_slider() {
         "onselect={onselect:?} scrap={scrap} left={left} top={top} opened={opened:?} queued={queued:?} bg={bg} ignore={ignore} state={:?}",
         vm.state
     );
+}
+
+#[test]
+fn right_click_on_modal_menu_vfs_background_dispatches_during_modal_state() {
+    let mut vm = fixture_vm();
+    assert_eq!(
+        vm.call_engine(
+            Func::SAVESCREEN,
+            &[Value::Str("mem:__workscr.gal".into())],
+            &[]
+        ),
+        Some(Value::Bool(true))
+    );
+    let req = vm.take_pending_savescreen().pop().unwrap();
+    assert!(vm.complete_savescreen(&req, 2, 2, vec![255u8; 16]));
+
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::SOURCE, Value::Str("mem:__workscr.gal".into())),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("メニュー背景".into())),
+            (Prop::LEFT, Value::Int(200)),
+            (Prop::TOP, Value::Int(150)),
+            (Prop::WIDTH, Value::Int(300)),
+            (Prop::HEIGHT, Value::Int(200)),
+            (Prop::RCLICKSCRAP, Value::Bool(false)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["A".into()],
+        values: vec!["A".into()],
+        var: "選択値".into(),
+    });
+
+    // Right-click outside the menu box (on メニュー背景 whose WIDTH/HEIGHT are 0 and size comes from SaveScreen layout).
+    vm.set_mouse_button(true, true);
+    vm.click_at(50.0, 50.0, true);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "メニュー背景" && ev.prop == Prop::ONRBTNDOWN),
+        "right-click on VFS SaveScreen background must queue ONRBTNDOWN"
+    );
+    vm.dispatch_events();
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.sender.as_deref()),
+        Some("メニュー背景"),
+        "ONRBTNDOWN on modal menu parent must dispatch while State::Menu is active"
+    );
+}
+
+#[test]
+fn suspended_modal_menu_allows_save_memo_edit_assign_temp_and_ok_button() {
+    let mut vm = fixture_vm();
+    vm.assign("__セーブメモ", Value::Str("メモ初期値".into()));
+    assert_eq!(
+        vm.call_engine(Func::ASSIGNTEMP, &[Value::Str("__セーブメモ".into())], &[]),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Str("メモ初期値".into())));
+
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["1. --".into()],
+        values: vec!["1. --".into()],
+        var: "選択値".into(),
+    });
+    assert!(
+        !vm.modal_menu_interactive(),
+        "IGNOREMOUSE=1 modal menu must not steal input from child dialogs"
+    );
+
+    vm.scene.create(
+        "セーブメモエディット0",
+        Kind::Edit,
+        HashMap::from([(Prop::TEXT, Value::Str("メモ初期値".into()))]),
+    );
+    vm.active_component = "セーブメモエディット0".into();
+    assert_eq!(vm.active_edit_name(), Some("セーブメモエディット0"));
+
+    vm.scene.create(
+        "セーブメモOK",
+        Kind::Button,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(200)),
+            (Prop::TOP, Value::Int(200)),
+            (Prop::WIDTH, Value::Int(80)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(220.0, 215.0, false);
+    vm.dispatch_events();
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.sender.as_deref()),
+        Some("セーブメモOK"),
+        "child dialog OK button must dispatch while parent menu is IGNOREMOUSE=1"
+    );
+}
+
+#[test]
+fn savescreen_snapshots_only_objects_visible_before_menu_creation() {
+    let mut vm = fixture_vm();
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.create(
+        "メッセージボックス土台",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str(ROOT.into()))]),
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::SAVESCREEN,
+            &[Value::Str("mem:__workscr.gal".into())],
+            &[]
+        ),
+        Some(Value::Bool(true))
+    );
+    vm.scene.create("システムメニュー", Kind::Menu, HashMap::new());
+    let req = vm.take_pending_savescreen().pop().unwrap();
+    assert!(req.visible_names.contains("背景"));
+    assert!(!req.visible_names.contains("メッセージボックス土台"));
+    assert!(!req.visible_names.contains("システムメニュー"));
+}
+
+#[test]
+fn createcg_uses_arg6_priority_for_draw_order() {
+    let mut vm = fixture_vm();
+    // Logo created BEFORE background, but with priority 1300 > 0 (like Diana title).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "ロゴ".into(),
+            "$FFFFFF".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "1300".into(),
+            "".into(),
+            "0".into(),
+        ],
+    );
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "メインメニュー".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "0".into(),
+            "".into(),
+            "0".into(),
+        ],
+    );
+    let order: Vec<&str> = vm.scene.draw_order().into_iter().map(|o| o.name.as_str()).collect();
+    let logo_pos = order.iter().position(|n| *n == "ロゴ").unwrap();
+    let bg_pos = order.iter().position(|n| *n == "メインメニュー").unwrap();
+    assert_eq!(vm.scene.get("ロゴ").unwrap().int(Prop::PRIORITY, -1), 1300);
+    assert_eq!(vm.scene.get("メインメニュー").unwrap().int(Prop::PRIORITY, -1), 0);
+    assert!(logo_pos > bg_pos, "higher priority CREATECG must draw on top");
+}
+
+#[test]
+fn tpword_condition_filters_history_only_glyphs_from_main_box() {
+    use crate::lsb::tpword::{Glyph, TpWord};
+    let mut vm = fixture_vm();
+    vm.history_max = 10;
+    vm.scene.create("メッセージボックス", Kind::Message, HashMap::new());
+    let tw = TpWord {
+        version: 105,
+        decorators: vec![],
+        conditions: vec!["".into(), "履歴用メッセージボックス".into()],
+        links: vec![],
+        body: vec![
+            Glyph::Char {
+                ch: "▶".into(),
+                decorator: 0,
+                link: -1,
+                speed: 0,
+                condition: 1,
+            },
+            Glyph::Char {
+                ch: "あ".into(),
+                decorator: 0,
+                link: -1,
+                speed: 0,
+                condition: 0,
+            },
+        ],
+    };
+    vm.run_text("メッセージボックス", &tw, false, true, false);
+    vm.update(1000.0, 5000);
+    let main_text = vm.scene.get("メッセージボックス").unwrap().str(Prop::TEXT);
+    assert_eq!(main_text, "あ", "history-only glyph must not appear in main box");
+    let hist_text: String = vm
+        .history
+        .back()
+        .unwrap()
+        .text
+        .iter()
+        .filter_map(|it| match it {
+            TextItem::Char(c) => Some(c.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hist_text, "▶あ", "history-only glyph must be preserved in backlog");
+}
+
+#[test]
+fn vm_snapshot_roundtrip_restores_stack_scene_arrays_and_keeps_live_status() {
+    let mut vm = fixture_vm();
+    vm.globals.insert("章番号".into(), Value::Int(3));
+    vm.global_scopes.insert("章番号".into(), 0);
+    vm.globals.insert(
+        "持ち物".into(),
+        Value::Array(vec![Value::Str("鍵".into()), Value::Int(42)]),
+    );
+    vm.global_scopes.insert("持ち物".into(), 0);
+    vm.globals.insert("ステータス最終セーブ番号".into(), Value::Int(0));
+    vm.global_scopes.insert("ステータス最終セーブ番号".into(), 3);
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([(Prop::TEXT, Value::Str("セーブ時点の台詞".into()))]),
+    );
+    vm.scene.get_mut("メッセージボックス").unwrap().text = vec![
+        TextItem::Char("セ".into()),
+        TextItem::Char("ー".into()),
+        TextItem::Char("ブ".into()),
+    ];
+    let snap = vm.encode_snapshot();
+
+    let mut vm2 = fixture_vm();
+    vm2.globals.insert("ステータス最終セーブ番号".into(), Value::Int(7));
+    vm2.global_scopes.insert("ステータス最終セーブ番号".into(), 3);
+    vm2.restore_snapshot(&snap).expect("restore snapshot");
+
+    assert_eq!(vm2.globals.get("章番号"), Some(&Value::Int(3)));
+    assert_eq!(
+        vm2.globals.get("持ち物"),
+        Some(&Value::Array(vec![Value::Str("鍵".into()), Value::Int(42)]))
+    );
+    assert_eq!(
+        vm2.globals.get("ステータス最終セーブ番号"),
+        Some(&Value::Int(7)),
+        "scope-3 status globals must keep their live values across GameLoad"
+    );
+    let mb = vm2.scene.get("メッセージボックス").expect("restored message box");
+    assert_eq!(mb.str(Prop::TEXT), "セーブ時点の台詞");
+    assert_eq!(mb.text.len(), 3);
+}
+
+#[test]
+fn load_cabinet_and_named_flip_restores_gameplay_and_deletes_tmpscreen() {
+    let mut vm = fixture_vm();
+    // Create gameplay background in cohort 1 and move it into a cabinet via SaveCabinet.
+    vm.scene.set_cohort(1);
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.mark_back("背景");
+    use crate::lsb::Field;
+    let save_cab = Command {
+        kind: CmdType::SaveCabinet as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![
+            (
+                "components".into(),
+                Field::Props(vec![(
+                    Prop::NAME,
+                    literal(Param::Str("キャビネット".into())),
+                )]),
+            ),
+            ("Act".into(), Field::Expr(int_expr(1))),
+            ("Targets".into(), Field::Exprs(vec![])),
+        ],
+    };
+    vm.step_cabinet(CmdType::SaveCabinet, &save_cab);
+    assert!(vm.scene.get("背景").is_none());
+
+    // Simulate GameLoad post-load callback (ロード後コール):
+    // LoadCabinet unpacks 背景 to back, ImgNew creates __tmpscreen in the SAME cohort,
+    // then Flip(Act=0, Targets=["__tmpscreen"], Delete=true) fades out & deletes __tmpscreen
+    // while bringing 背景 back to the front surface!
+    vm.scene.set_cohort(4);
+    let load_cab = Command {
+        kind: CmdType::LoadCabinet as u8,
+        ..save_cab
+    };
+    vm.step_cabinet(CmdType::LoadCabinet, &load_cab);
+    assert!(vm.scene.on_back("背景"));
+    vm.scene.create("__tmpscreen", Kind::Image, HashMap::new());
+
+    let flip = flip_command(0, 0, true, 1, &["__tmpscreen"]);
+    vm.step_flip(&flip);
+
+    assert!(
+        vm.scene.get("__tmpscreen").is_none(),
+        "__tmpscreen target must be deleted by Flip(Act=0, Delete=1)"
+    );
+    assert!(
+        vm.scene.get("背景").is_some() && !vm.scene.on_back("背景"),
+        "LoadCabinet-restored gameplay object must be visible on the front surface"
+    );
+}
+
+#[test]
+fn root_exit_stays_alive_when_interactive_buttons_remain() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "了承ボタン",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(120)),
+            (Prop::HEIGHT, Value::Int(40)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    // Returning from the sole root frame should NOT end the VM while an interactive button exists.
+    assert_eq!(vm.frames.len(), 1);
+    vm.do_return(Value::Bool(true));
+    assert!(vm.frames.is_empty());
+    assert!(!vm.ended(), "VM must stay in idle event loop while buttons exist");
+    vm.update(100.0, 100);
+    assert!(!vm.ended());
+}
+
+#[test]
+fn root_exit_stays_alive_and_fires_onidle_for_non_message_objects() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "時計",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.scene.create(
+        "過去へ馳せる夢",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(40)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONMOUSEIN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.do_return(Value::Bool(true));
+    assert!(vm.frames.is_empty());
+    assert!(
+        !vm.ended(),
+        "VM must stay alive when visible ONIDLE / ONMOUSEIN handlers exist"
+    );
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "時計" && ev.prop == Prop::ONIDLE),
+        "non-Message visible objects must enqueue ONIDLE events"
+    );
+}
+
+#[test]
+fn scope3_var_new_preserves_restored_status_value() {
+    let mut vm = fixture_vm();
+    vm.globals
+        .insert("初回起動チェック".into(), Value::Bool(true));
+    vm.global_scopes.insert("初回起動チェック".into(), 3);
+
+    // Simulating boot script VarNew("初回起動チェック", scope=3, InitVal=false)
+    let cmd = crate::lsb::Command {
+        kind: CmdType::VarNew as u8,
+        indent: 0,
+        mute: false,
+        not_update: true,
+        line_no: 1,
+        fields: vec![
+            ("Name".into(), crate::lsb::Field::Str("初回起動チェック".into())),
+            ("Type".into(), crate::lsb::Field::Byte(3)),
+            ("Scope".into(), crate::lsb::Field::Byte(3)),
+            (
+                "InitVal".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Flag(false)],
+                    }],
+                }),
+            ),
+        ],
+    };
+    let mut detail = String::new();
+    vm.step_var_new(&cmd, &mut detail);
+    assert_eq!(
+        vm.globals.get("初回起動チェック"),
+        Some(&Value::Bool(true)),
+        "scope-3 status global loaded before boot must not be reset by VarNew"
+    );
+}
+
+#[test]
+fn caption_click_hitbox_hits_caption_without_clicking_through_ignored_message_box() {
+    let mut vm = fixture_vm();
+    // Underlying dialogue box with IGNOREMOUSE=1 waiting for click
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(10)),
+            (Prop::TOP, Value::Int(10)),
+            (Prop::WIDTH, Value::Int(580)),
+            (Prop::HEIGHT, Value::Int(480)),
+            (Prop::PRIORITY, Value::Int(1100)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    let tp = crate::lsb::TpWord {
+        body: vec![
+            Glyph::Char {
+                ch: "A".into(),
+                decorator: -1,
+                link: -1,
+                speed: 0,
+                condition: -1,
+            },
+            Glyph::Event {
+                event: "\u{1}PAUSE\r\n".into(),
+            },
+            Glyph::Char {
+                ch: "B".into(),
+                decorator: -1,
+                link: -1,
+                speed: 0,
+                condition: -1,
+            },
+        ],
+        ..crate::lsb::TpWord::default()
+    };
+    vm.run_text("メッセージボックス", &tp, false, false, false);
+    vm.update_plays();
+    assert!(
+        vm.play_of("メッセージボックス")
+            .is_some_and(|p| p.waiting_click)
+    );
+    // Clickable System Menu Caption (WIDTH/HEIGHT omitted -> 0, computed from text metrics)
+    vm.scene.create(
+        "テキストログ",
+        Kind::Caption,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(50)),
+            (Prop::TOP, Value::Int(60)),
+            (Prop::FONTHEIGHT, Value::Int(30)),
+            (Prop::TEXT, Value::Str("テキストログ".into())),
+            (Prop::PRIORITY, Value::Int(2000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONLBTNUP, Value::Str("open_backlog.lsb".into())),
+        ]),
+    );
+    vm.sync_caption_metrics("テキストログ");
+    assert!(vm.get_prop("テキストログ", Prop::WIDTH).as_int() > 80);
+
+    vm.click_at(80.0, 72.0, false);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "テキストログ" && ev.prop == Prop::ONLBTNUP),
+        "clicking Caption must fire ONLBTNUP"
+    );
+    assert!(
+        vm.play_of("メッセージボックス")
+            .is_some_and(|p| p.waiting_click),
+        "click on Caption must NOT click through to IGNOREMOUSE=1 Message box"
+    );
+}
+
+#[test]
+fn history_count_and_call_hist_scroll_to_bottom() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "履歴用メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::WIDTH, Value::Int(500)),
+            (Prop::HEIGHT, Value::Int(100)),
+            (Prop::FONTHEIGHT, Value::Int(25)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    for i in 0..10 {
+        vm.append_history(
+            "p".into(),
+            vec![TextItem::Char(format!("Line {i}"))],
+        );
+    }
+    let total_px = vm.get_var("@HistoryCount").as_int();
+    assert!(
+        total_px >= 200,
+        "@HistoryCount must report total history pixel height (got {total_px})"
+    );
+    let scroll_pos = (total_px - 100).max(0);
+    let cmd = crate::lsb::Command {
+        kind: CmdType::CallHist as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![
+            (
+                "Target".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Str("履歴用メッセージボックス".into())],
+                    }],
+                }),
+            ),
+            (
+                "Index".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Int(scroll_pos as i32)],
+                    }],
+                }),
+            ),
+            (
+                "Count".into(),
+                crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                    entries: vec![crate::lsb::OpeData {
+                        op: crate::lsb::op::TO,
+                        name: "____arg".into(),
+                        func: None,
+                        operands: vec![crate::lsb::Param::Int(100)],
+                    }],
+                }),
+            ),
+        ],
+    };
+    vm.step_call_hist(&cmd);
+    let hist_obj = vm.scene.get("履歴用メッセージボックス").unwrap();
+    assert_eq!(hist_obj.scroll_y, scroll_pos as i32);
+    assert!(!hist_obj.text.is_empty());
+}
+
+#[test]
+fn while_loop_completes_data_iteration_within_single_tick() {
+    let mut vm = fixture_vm();
+    let script = Arc::new(crate::lsb::Lsb {
+        name: "while_data.lsb".into(),
+        version: 117,
+        flags: 0,
+        command_params: vec![],
+        commands: vec![
+            crate::lsb::Command {
+                kind: CmdType::WhileInit as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 1,
+                fields: vec![(
+                    "Calc".into(),
+                    crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                        entries: vec![crate::lsb::OpeData {
+                            op: crate::lsb::op::TO,
+                            name: "i".into(),
+                            func: None,
+                            operands: vec![crate::lsb::Param::Int(0)],
+                        }],
+                    }),
+                )],
+            },
+            crate::lsb::Command {
+                kind: CmdType::While as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 2,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::SMALL,
+                                name: "____arg".into(),
+                                func: None,
+                                operands: vec![
+                                    crate::lsb::Param::Var("i".into()),
+                                    crate::lsb::Param::Int(400),
+                                ],
+                            }],
+                        }),
+                    ),
+                    ("End".into(), crate::lsb::Field::U32(3)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::WhileLoop as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 3,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![
+                                        crate::lsb::Param::Var("i".into()),
+                                        crate::lsb::Param::Int(1),
+                                    ],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "i".into(),
+                                    func: None,
+                                    operands: vec![crate::lsb::Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    ),
+                    ("Start".into(), crate::lsb::Field::U32(1)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::Calc as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 4,
+                fields: vec![(
+                    "Calc".into(),
+                    crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                        entries: vec![crate::lsb::OpeData {
+                            op: crate::lsb::op::TO,
+                            name: "done".into(),
+                            func: None,
+                            operands: vec![crate::lsb::Param::Flag(true)],
+                        }],
+                    }),
+                )],
+            },
+        ],
+    });
+    vm.frames = vec![Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: None,
+        sender: None,
+        event_prop: None,
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    }];
+    vm.state = State::Running;
+    vm.update(16.0, 20_000);
+    assert_eq!(vm.get_var("i"), Value::Int(400));
+    assert_eq!(vm.get_var("done"), Value::Bool(true));
+}
+
+#[test]
+fn while_loop_yields_bounded_busy_poll_without_exhausting_budget() {
+    let mut vm = fixture_vm();
+    let script = Arc::new(crate::lsb::Lsb {
+        name: "while_poll.lsb".into(),
+        version: 117,
+        flags: 0,
+        command_params: vec![],
+        commands: vec![
+            crate::lsb::Command {
+                kind: CmdType::While as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 1,
+                fields: vec![
+                    (
+                        "Calc".into(),
+                        crate::lsb::Field::Expr(crate::lsb::LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::EQUAL,
+                                name: "____arg".into(),
+                                func: None,
+                                operands: vec![
+                                    crate::lsb::Param::Var("stop".into()),
+                                    crate::lsb::Param::Flag(false),
+                                ],
+                            }],
+                        }),
+                    ),
+                    ("End".into(), crate::lsb::Field::U32(2)),
+                ],
+            },
+            crate::lsb::Command {
+                kind: CmdType::WhileLoop as u8,
+                indent: 0,
+                mute: false,
+                not_update: false,
+                line_no: 2,
+                fields: vec![
+                    ("Calc".into(), crate::lsb::Field::Expr(Default::default())),
+                    ("Start".into(), crate::lsb::Field::U32(0)),
+                ],
+            },
+        ],
+    });
+    vm.set_var("stop", Value::Bool(false));
+    vm.frames = vec![Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: None,
+        sender: None,
+        event_prop: None,
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    }];
+    vm.state = State::Running;
+    let steps = vm.update(16.0, 20_000);
+    assert!(steps < 20_000, "busy poll should yield before frame budget");
+    assert!(vm.budget_location.is_none());
+    vm.set_var("stop", Value::Bool(true));
+    vm.update(32.0, 20_000);
+    assert!(vm.frames.is_empty());
+}
+
+#[test]
+fn status_flush_defers_during_wait_until_transition_and_flushes_when_idle() {
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("メタシナリオ完了".into(), 3);
+    vm.globals
+        .insert("メタシナリオ完了".into(), Value::Bool(true));
+    vm.status_dirty = true;
+    vm.state = State::WaitUntil {
+        until: 1000.0,
+        skippable: false,
+    };
+    assert!(
+        !vm.is_idle_for_status_flush(),
+        "timed WaitUntil transition must not trigger background status flush"
+    );
+    vm.state = State::WaitText {
+        target: "メッセージボックス".into(),
+    };
+    assert!(
+        vm.is_idle_for_status_flush(),
+        "WaitText interactive wait is safe for background status flush"
+    );
+    vm.frames.clear();
+    vm.state = State::Running;
+    assert!(
+        vm.is_idle_for_status_flush(),
+        "empty call stack at root is safe for background status flush"
+    );
+}
+
+#[test]
+fn full_clear_flip_deletes_message_ui_subtrees_even_same_cohort_and_with_sound() {
+    let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
+    // Simulate a custom System Menu created in the current cohort (never marked
+    // presented because it contains a child MesNew) plus a click Sound created
+    // right before the reset Flip, plus a stale plate whose object is no longer on_back.
+    vm.scene.create("stale_bg", Kind::Image, HashMap::new());
+    vm.plates.push(["stale_bg".to_string()].into_iter().collect());
+    vm.scene.create("menu_bg", Kind::Movie, HashMap::new());
+    vm.scene.create(
+        "menu_tip",
+        Kind::Message,
+        HashMap::from([(Prop::PARENT, Value::Str("menu_bg".into()))]),
+    );
+    vm.scene.create("shield", Kind::Box, HashMap::new());
+    vm.scene.mark_presented(&["stale_bg".into(), "shield".into()]);
+    vm.scene
+        .create("click_se", Kind::Other(CmdType::Sound as u8), HashMap::new());
+
+    vm.step_flip(&flip_command(1, 0, true, 1, &[]));
+    assert!(
+        vm.scene.get("menu_bg").is_none(),
+        "same-cohort menu owning a tooltip MesNew must be deleted by full-clear Flip"
+    );
+    assert!(vm.scene.get("menu_tip").is_none());
+    assert!(vm.scene.get("shield").is_none());
+    assert!(vm.scene.get("stale_bg").is_none());
+}
+
+#[test]
+fn assign_temp_aliases_reads_writes_and_indexed_arrays_without_polluting_globals() {
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("st1".into(), 3);
+    vm.globals.insert("st1".into(), Value::Int(1));
+    vm.global_scopes.insert("rk189".into(), 3);
+    vm.globals.insert("rk189".into(), Value::Int(0));
+    vm.globals.insert(
+        "arr".into(),
+        Value::Array(vec![Value::Int(10), Value::Int(20)]),
+    );
+
+    // AssignTemp("st1"); @Temp = 4 writes directly to st1 without creating globals["@Temp"].
+    let bind_st1 = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("st1".into())],
+        }],
+    };
+    let _ = eval(&bind_st1, &mut vm);
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Int(1)));
+    vm.status_dirty = false;
+    vm.assign("@Temp", Value::Int(4));
+    assert_eq!(vm.globals.get("st1"), Some(&Value::Int(4)));
+    assert!(vm.status_dirty, "writing scope-3 alias via @Temp must mark status_dirty");
+    assert!(
+        !vm.globals.contains_key("@Temp"),
+        "@Temp must never be stored as a literal global variable"
+    );
+
+    // Rebinding to rk189 reads rk189 (0), not stale 4.
+    let bind_rk = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("rk189".into())],
+        }],
+    };
+    let _ = eval(&bind_rk, &mut vm);
+    assert_eq!(vm.system_var("@Temp"), Some(Value::Int(0)));
+
+    // Indexed array read/write through @Temp[1] = 99 updates arr[1].
+    let bind_arr = LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::FUNC,
+            name: String::new(),
+            func: Some(Func::ASSIGNTEMP),
+            operands: vec![Param::Str("arr".into())],
+        }],
+    };
+    let _ = eval(&bind_arr, &mut vm);
+    let set_idx = LiveParser {
+        entries: vec![
+            crate::lsb::OpeData {
+                op: crate::lsb::op::DIMTO,
+                name: "____slot".into(),
+                func: None,
+                operands: vec![Param::Var("@Temp".into()), Param::Int(1)],
+            },
+            crate::lsb::OpeData {
+                op: crate::lsb::op::TO,
+                name: "____slot".into(),
+                func: None,
+                operands: vec![Param::Int(99)],
+            },
+        ],
+    };
+    let _ = eval(&set_idx, &mut vm);
+    assert_eq!(
+        vm.globals.get("arr"),
+        Some(&Value::Array(vec![Value::Int(10), Value::Int(99)]))
+    );
+}
+
+#[test]
+fn text_ins_replaces_previous_text_and_empty_text_ins_clears() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "tip",
+        Kind::Message,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    let make_plan = |s: &str| {
+        if s.is_empty() {
+            vec![]
+        } else {
+            vec![crate::scene::Pending::Text {
+                items: s
+                    .chars()
+                    .map(|ch| crate::scene::TextItem::Char(ch.to_string()))
+                    .collect(),
+                already_read: false,
+            }]
+        }
+    };
+    vm.start_play("tip", make_plan("First tooltip"));
+    vm.now = 10_000.0;
+    vm.update_plays();
+    assert_eq!(vm.scene.get("tip").unwrap().str(Prop::TEXT), "First tooltip");
+
+    vm.start_play("tip", make_plan("Second tooltip"));
+    vm.now = 20_000.0;
+    vm.update_plays();
+    assert_eq!(
+        vm.scene.get("tip").unwrap().str(Prop::TEXT),
+        "Second tooltip",
+        "TextIns without prior TextClr on same target must replace rather than append"
+    );
+
+    vm.start_play("tip", make_plan(""));
+    assert_eq!(
+        vm.scene.get("tip").unwrap().str(Prop::TEXT),
+        "",
+        "Empty TextIns must clear existing text"
+    );
+    assert!(
+        !vm.scene
+            .get("tip")
+            .unwrap()
+            .get(Prop::PLAYING)
+            .is_some_and(Value::truthy)
+    );
+}
+
+#[test]
+fn mouse_wheel_sets_virtual_key_clicks_dispatches_onwheel_and_clamps_scrollbar() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "panel",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::IGNOREMOUSE, Value::Int(2)), // IM_CLICK: still receives wheel/hover
+            (Prop::ONWHEELUP, Value::Str("wheel_up.lsc".into())),
+            (Prop::ONWHEELDOWN, Value::Str("wheel_down.lsc".into())),
+        ]),
+    );
+    vm.scene.create(
+        "sb",
+        Kind::Slider,
+        HashMap::from([
+            (Prop::MIN, Value::Int(0)),
+            (Prop::MAX, Value::Int(100)),
+            (Prop::VALUE, Value::Int(50)),
+        ]),
+    );
+
+    vm.set_mouse_wheel(true, false);
+    assert!(vm.key_clicks.contains(&257), "wheel up must set @KeyClick[257]");
+    assert!(vm.key_repeats.contains(&257));
+    vm.wheel_at(50.0, 50.0, true, false);
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].obj, "panel");
+    assert_eq!(vm.queue[0].prop, Prop::ONWHEELUP);
+
+    vm.queue.clear();
+    vm.set_mouse_wheel(false, true);
+    assert!(vm.key_clicks.contains(&256), "wheel down must set @KeyClick[256]");
+    vm.wheel_at(50.0, 50.0, false, true);
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].prop, Prop::ONWHEELDOWN);
+
+    vm.apply_set_prop("sb", Prop::VALUE, Value::Int(-25));
+    assert_eq!(vm.scene.get("sb").unwrap().int(Prop::VALUE, -1), 0);
+    vm.apply_set_prop("sb", Prop::VALUE, Value::Int(250));
+    assert_eq!(vm.scene.get("sb").unwrap().int(Prop::VALUE, -1), 100);
+}
+
+#[test]
+fn memo_new_creates_editable_kind_edit_without_placeholder_warning() {
+    let mut vm = fixture_vm();
+    assert_eq!(Kind::from_cmd(CmdType::MemoNew as u8), Kind::Edit);
+    let str_expr = |s: &str| LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::TO,
+            name: String::new(),
+            func: None,
+            operands: vec![Param::Str(s.into())],
+        }],
+    };
+    let int_expr = |n: i32| LiveParser {
+        entries: vec![crate::lsb::OpeData {
+            op: crate::lsb::op::TO,
+            name: String::new(),
+            func: None,
+            operands: vec![Param::Int(n)],
+        }],
+    };
+    vm.scene.create(
+        "shield_parent",
+        Kind::Box,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::PRIORITY, Value::Int(200_000)),
+            (Prop::WIDTH, Value::Int(960)),
+            (Prop::HEIGHT, Value::Int(540)),
+        ]),
+    );
+    let cmd = Command {
+        kind: CmdType::MemoNew as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components",
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, str_expr("memo1")),
+                (Prop::PARENT, str_expr("shield_parent")),
+                (Prop::WIDTH, int_expr(300)),
+                (Prop::HEIGHT, int_expr(200)),
+                (Prop::PRIORITY, int_expr(2000)),
+                (Prop::VISIBLE, int_expr(1)),
+                (Prop::TEXT, str_expr("hello\nworld")),
+            ]),
+        )],
+    };
+    vm.step_obj_new(CmdType::MemoNew, &cmd);
+    let obj = vm.scene.get("memo1").expect("memo1 created");
+    assert_eq!(obj.kind, Kind::Edit);
+    assert_eq!(obj.str(Prop::TEXT), "hello\nworld");
+    assert!(
+        !vm.unimpl.keys().any(|k| k.contains("MemoNew")),
+        "MemoNew must not log an unimplemented placeholder warning"
+    );
+
+    // Even when an underlying Message box has a higher raw local PRIORITY (5000 > 2000),
+    // memo1 is drawn above it via shield_parent (PRIORITY=200000) and must consume clicks.
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::PRIORITY, Value::Int(5000)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(400)),
+            (Prop::ONNOTIFY, Value::Str("notify.lsc".into())),
+        ]),
+    );
+    vm.scene.get_mut("msg").unwrap().play = Some(crate::scene::Playback {
+        waiting_click: true,
+        ..Default::default()
+    });
+    vm.set_mouse_button(false, true);
+    vm.click_at(50.0, 50.0, false);
+    assert_eq!(vm.active_edit_name(), Some("memo1"));
+    assert!(
+        vm.scene
+            .get("msg")
+            .unwrap()
+            .play
+            .as_ref()
+            .unwrap()
+            .waiting_click,
+        "clicking MemoNew must not fall through to advance underlying dialogue"
+    );
+}
+
+#[test]
+fn timer_with_autoscrap_false_repeats_without_explicit_repeat_prop() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "watch_timer",
+        Kind::Other(CmdType::Timer as u8),
+        HashMap::from([
+            (Prop::DELAY, Value::Int(0)),
+            (Prop::PAUSED, Value::Bool(false)),
+            (Prop::AUTOSCRAP, Value::Bool(false)),
+            (Prop::ONNOTIFY, Value::Str("watch.lsc".into())),
+        ]),
+    );
+    vm.now = 10.0;
+    vm.timers.insert(
+        "watch_timer".into(),
+        TimerState {
+            due_at: 10.0,
+            paused_at: None,
+        },
+    );
+
+    vm.update_timers();
+    assert_eq!(vm.queue.len(), 1);
+    assert_eq!(vm.queue[0].prop, Prop::ONNOTIFY);
+    assert!(
+        vm.timers.contains_key("watch_timer"),
+        "Timer with AUTOSCRAP=0 must remain scheduled for subsequent ticks"
+    );
+
+    vm.queue.clear();
+    vm.now = 26.0;
+    vm.update_timers();
+    assert_eq!(vm.queue.len(), 1);
+    assert!(vm.timers.contains_key("watch_timer"));
+}
+
+#[test]
+fn click_before_queued_pause_notify_cancels_stale_pause_and_avoids_deadlock() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONPLAYING, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into()), TextItem::Char("C".into())],
+                already_read: false,
+            },
+            Pending::Click,
+        ],
+    );
+
+    // Advance past chunk 1 -> hits Pending::Pause, setting waiting_click=true and queueing ONNOTIFY("PAUSE").
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("msg").is_some_and(|p| p.waiting_click));
+    assert!(vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(vm.queue.iter().any(|ev| {
+        ev.obj == "msg"
+            && ev.prop == Prop::ONNOTIFY
+            && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+    }));
+
+    // User clicks BEFORE the queued ONNOTIFY("PAUSE") has been dispatched.
+    vm.click();
+    assert!(vm.play_of("msg").is_some_and(|p| !p.waiting_click));
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(
+        !vm.queue.iter().any(|ev| {
+            ev.obj == "msg"
+                && ev.prop == Prop::ONNOTIFY
+                && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+        }),
+        "dismissing a pause via click must purge any stale queued ONNOTIFY(PAUSE)"
+    );
+
+    // Advancing playback proceeds smoothly through chunk 2 to Pending::Click without deadlocking.
+    vm.now = 500.0;
+    vm.update_plays();
+    let msg = vm.scene.get("msg").unwrap();
+    assert_eq!(msg.str(Prop::TEXT), "ABC");
+    assert!(msg.play.as_ref().is_some_and(|p| p.waiting_click));
+    assert!(!msg.get(Prop::TEXTPAUSED).is_some_and(Value::truthy));
+}
+
+#[test]
+fn onplaying_and_repeating_timer_events_deduplicate_in_queue() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONPLAYING, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![Pending::Text {
+            items: vec![
+                TextItem::Char("A".into()),
+                TextItem::Char("B".into()),
+                TextItem::Char("C".into()),
+            ],
+            already_read: false,
+        }],
+    );
+
+    vm.now = 50.0;
+    vm.update_plays();
+    vm.now = 100.0;
+    vm.update_plays();
+    vm.now = 150.0;
+    vm.update_plays();
+    let onplaying_count = vm
+        .queue
+        .iter()
+        .filter(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYING)
+        .count();
+    assert_eq!(
+        onplaying_count, 1,
+        "ONPLAYING must not flood the event queue across consecutive frames"
+    );
+
+    vm.scene.create(
+        "t0",
+        Kind::Other(CmdType::Timer as u8),
+        HashMap::from([
+            (Prop::DELAY, Value::Int(0)),
+            (Prop::AUTOSCRAP, Value::Bool(false)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.timers.insert(
+        "t0".into(),
+        TimerState {
+            due_at: 10.0,
+            paused_at: None,
+        },
+    );
+    vm.now = 10.0;
+    vm.update_timers();
+    vm.now = 26.0;
+    vm.update_timers();
+    vm.now = 42.0;
+    vm.update_timers();
+    let timer_count = vm
+        .queue
+        .iter()
+        .filter(|ev| ev.obj == "t0" && ev.prop == Prop::ONNOTIFY)
+        .count();
+    assert_eq!(
+        timer_count, 1,
+        "repeating Timer must not pile up duplicate queued events before previous one dispatches"
+    );
+}
+
+#[test]
+fn setprop_text_on_open_modal_menu_refreshes_choices_saved_state_and_auto_width() {
+    let mut vm = fixture_vm();
+    vm.set_menu_font_override(crate::text::find_font(None, 0));
+
+    // Create an auto-sized modal save menu (like LiveNovel セーブメニュー).
+    let mut props = HashMap::from([
+        (Prop::NAME, Value::Str("save_menu".into())),
+        (Prop::TEXT, Value::Str("01. ----\r\n02. ----".into())),
+        (Prop::FONTHEIGHT, Value::Int(20)),
+        (Prop::MARGINX, Value::Int(8)),
+        (Prop::ROWCOUNT, Value::Int(10)),
+        (Prop::VISIBLE, Value::Bool(true)),
+        (Prop::ONSELECT, Value::Str("ゲームメイン.lsb".into())),
+    ]);
+    let initial_choices = vec!["01. ----".to_string(), "02. ----".to_string()];
+    vm.set_menu_intrinsic_width(&mut props, &initial_choices, 2);
+    vm.scene.create("save_menu", Kind::Menu, props);
+    if let Some(o) = vm.scene.get_mut("save_menu") {
+        o.menu_auto_width = true;
+        o.menu_auto_height = true;
+    }
+    vm.push_modal_menu(State::Menu {
+        name: "save_menu".into(),
+        choices: initial_choices.clone(),
+        values: initial_choices,
+        var: "選択値".into(),
+    });
+    let width_before = vm.get_prop("save_menu", Prop::WIDTH).as_int();
+
+    // Simulate entering ONSELECT handler (moves State::Menu into frame.saved_state).
+    vm.choose(0);
+    vm.dispatch_events();
+    assert!(matches!(vm.state, State::Running));
+    assert!(matches!(
+        vm.frames.last().and_then(|f| f.saved_state.as_ref()),
+        Some(State::Menu { name, .. }) if name == "save_menu"
+    ));
+
+    // Handler updates PR_TEXT in place after GameSave without closing the menu.
+    assert!(vm.apply_set_prop(
+        "save_menu",
+        Prop::TEXT,
+        Value::Str("01. 2026/12/21 19:45 第一章 教室\r\n02. ----".into()),
+    ));
+
+    let width_after = vm.get_prop("save_menu", Prop::WIDTH).as_int();
+    assert!(
+        width_after > width_before,
+        "auto-width menu must grow to fit updated save slot caption ({width_before} -> {width_after})"
+    );
+    let (_, live_choices) = vm.modal_menu().expect("modal menu still open");
+    assert_eq!(
+        live_choices,
+        vec!["01. 2026/12/21 19:45 第一章 教室", "02. ----"]
+    );
+
+    // Exiting the ONSELECT handler restores saved_state — it must preserve the updated choices!
+    vm.do_return(Value::Empty);
+    assert!(matches!(
+        &vm.state,
+        State::Menu { name, choices, values, .. }
+            if name == "save_menu"
+                && choices == &vec!["01. 2026/12/21 19:45 第一章 教室".to_string(), "02. ----".to_string()]
+                && values == &vec!["01. 2026/12/21 19:45 第一章 教室".to_string(), "02. ----".to_string()]
+    ));
+}
+
+#[test]
+fn sound_autoscraps_after_pcm_duration_and_unblocks_wait_exists() {
+    let mut vm = fixture_vm();
+    vm.now = 100.0;
+
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("キャンセル".into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(1000)),
+                (Prop::REPEAT, int_expr(0)),
+                (Prop::AUTOSCRAP, int_expr(1)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+
+    assert!(vm.scene.get("キャンセル").is_some());
+    assert_eq!(
+        vm.get_prop("キャンセル", Prop::PLAYING),
+        Value::Bool(true)
+    );
+    assert!(
+        vm.events
+            .iter()
+            .any(|e| matches!(e, Event::PlaySound { channel, repeat: false, .. } if channel == "キャンセル"))
+    );
+
+    // Wait a tiny amount — sound should still exist before PCM duration completes.
+    vm.now = 101.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("キャンセル").is_some(),
+        "AUTOSCRAP sound must remain alive while playing"
+    );
+
+    // Advance well past se.wav clip duration — sound must auto-scrap so Exists() becomes false.
+    vm.now = 10_000.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("キャンセル").is_none(),
+        "one-shot AUTOSCRAP=1 sound must auto-scrap after finishing"
+    );
+    assert_eq!(
+        vm.call_engine(Func::EXISTS, &[Value::Str("キャンセル".into())], &[]),
+        Some(Value::Bool(false))
+    );
+}
+
+#[test]
+fn sound_autoscraps_immediately_when_asset_missing() {
+    let mut vm = fixture_vm();
+    vm.now = 50.0;
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("missing_se".into()))),
+                (Prop::SOURCE, literal(Param::Str("nonexistent.ogg".into()))),
+                (Prop::REPEAT, int_expr(0)),
+                (Prop::AUTOSCRAP, int_expr(1)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+    assert!(vm.scene.get("missing_se").is_some());
+
+    vm.now = 51.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("missing_se").is_none(),
+        "missing AUTOSCRAP=1 sound must not stall Wait(Exists(...) == 1)"
+    );
+}
+
+#[test]
+fn movie_stop_fades_and_scraps_sound_channels_and_respects_replacement() {
+    let mut vm = fixture_vm();
+    vm.now = 1000.0;
+
+    let make_bgm = |name: &str| Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str(name.into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(1000)),
+                (Prop::REPEAT, int_expr(1)),
+                (Prop::AUTOSCRAP, int_expr(0)),
+            ]),
+        )],
+    };
+    let make_stop = |target: &str, time_ms: i32, wait: i32| Command {
+        kind: CmdType::MovieStop as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 2,
+        fields: vec![
+            (
+                "Target".into(),
+                crate::lsb::Field::Expr(literal(Param::Str(target.into()))),
+            ),
+            ("Time".into(), crate::lsb::Field::Expr(int_expr(time_ms))),
+            ("Wait".into(), crate::lsb::Field::Expr(int_expr(wait))),
+            ("StopEvent".into(), crate::lsb::Field::Expr(int_expr(0))),
+        ],
+    };
+
+    // 1) Time=0 immediately stops and scraps the Sound object.
+    vm.step_sound(&make_bgm("bgm_instant"));
+    vm.events.clear();
+    vm.step_movie_stop(&make_stop("bgm_instant", 0, 0));
+    assert!(vm.scene.get("bgm_instant").is_none());
+    assert!(
+        vm.events
+            .iter()
+            .any(|e| matches!(e, Event::StopSound { channel } if channel == "bgm_instant"))
+    );
+
+    // 2) Time=500, Wait=0 emits FadeSound, keeps object alive during fade, then scraps at deadline.
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.events.clear();
+    vm.step_movie_stop(&make_stop("ワードBGM", 500, 0));
+    assert!(matches!(vm.state, State::Running));
+    assert!(vm.scene.get("ワードBGM").is_some());
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::FadeSound {
+            channel,
+            duration_ms: 500
+        } if channel == "ワードBGM"
+    )));
+
+    vm.now = 1499.0;
+    vm.update_sounds();
+    assert!(vm.scene.get("ワードBGM").is_some());
+
+    vm.now = 1500.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("ワードBGM").is_none(),
+        "MovieStop fade must scrap the sound object once fade completes"
+    );
+
+    // 3) Replacing a fading Sound channel with a new Sound must cancel the old stop deadline.
+    vm.now = 2000.0;
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.step_movie_stop(&make_stop("ワードBGM", 2000, 0));
+    vm.step_sound(&make_bgm("ワードBGM"));
+    vm.now = 5000.0;
+    vm.update_sounds();
+    assert!(
+        vm.scene.get("ワードBGM").is_some(),
+        "new Sound created on the same channel must not be scrapped by an earlier MovieStop"
+    );
+
+    // 4) Time=500, Wait=1 enters State::WaitUntil for 500ms.
+    vm.now = 6000.0;
+    vm.step_movie_stop(&make_stop("ワードBGM", 500, 1));
+    assert!(matches!(
+        vm.state,
+        State::WaitUntil {
+            until,
+            skippable: false
+        } if (until - 6500.0).abs() < 1e-6
+    ));
+}
+
+#[test]
+fn sound_volume_motion_and_snapshot_restore_sync_set_sound_volume() {
+    let mut vm = fixture_vm();
+    vm.now = 0.0;
+    let cmd = Command {
+        kind: CmdType::Sound as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components".into(),
+            crate::lsb::Field::Props(vec![
+                (Prop::NAME, literal(Param::Str("BGM".into()))),
+                (Prop::SOURCE, literal(Param::Str("se.wav".into()))),
+                (Prop::VOLUME, int_expr(0)),
+                (Prop::REPEAT, int_expr(1)),
+                (Prop::AUTOSCRAP, int_expr(0)),
+            ]),
+        )],
+    };
+    vm.step_sound(&cmd);
+
+    // Snapshot & restore (simulating GameSave(50) -> GameLoad(50) when BGM was faded to 0).
+    let snap = vm.encode_snapshot();
+    vm.events.clear();
+    vm.restore_snapshot(&snap).expect("restore snapshot");
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::PlaySound {
+            channel,
+            volume,
+            repeat: true,
+            ..
+        } if channel == "BGM" && volume.abs() < 1e-6
+    )));
+
+    // PropMotion fades BGM volume back up to 1000 over 500ms — update_sounds must emit SetSoundVolume.
+    vm.events.clear();
+    vm.scene.add_motion(crate::scene::Motion {
+        name: Some("BGMフェード".into()),
+        obj: "BGM".into(),
+        prop: Prop::VOLUME,
+        from: 0.0,
+        to: 1000.0,
+        start: 0.0,
+        dur: 500.0,
+        soft: false,
+        move_type: 0,
+        is_prop_motion: true,
+        paused: false,
+        paused_at: None,
+    });
+    vm.now = 250.0;
+    vm.scene.update(250.0);
+    vm.update_sounds();
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 0.5).abs() < 0.02
+    )));
+
+    vm.events.clear();
+    vm.now = 500.0;
+    vm.scene.update(500.0);
+    vm.update_sounds();
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 1.0).abs() < 0.02
+    )));
+}
+
+#[test]
+fn listcompo_filters_by_layer_type_parent_and_recursive() {
+    use crate::scene::LayerType;
+
+    let mut vm = fixture_vm();
+    vm.scene.create("root_box", Kind::Box, HashMap::new());
+    vm.scene.create(
+        "nested_box",
+        Kind::Box,
+        HashMap::from([(Prop::PARENT, Value::Str("root_box".into()))]),
+    );
+    vm.scene.create(
+        "nested_img",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str("nested_box".into()))]),
+    );
+    vm.scene.create(
+        "cinema_fx",
+        Kind::Image,
+        HashMap::from([(Prop::SOURCE, Value::Str("fx.lcm".into()))]),
+    );
+    if let Some(o) = vm.scene.get_mut("cinema_fx") {
+        o.is_cinema_component = true;
+        o.layer_type = LayerType::Cinema as u8;
+    }
+    vm.scene
+        .create("bgm", Kind::Other(CmdType::Sound as u8), HashMap::new());
+    vm.scene.create("clip", Kind::Movie, HashMap::new());
+    vm.scene.create("title", Kind::Caption, HashMap::new());
+    vm.scene.create("back_img", Kind::Image, HashMap::new());
+    vm.scene.mark_back("back_img");
+
+    // LT_BOX (2) across front surface
+    let n_box = vm.call_engine(
+        Func::LISTCOMPO,
+        &[Value::Empty, Value::Int(LayerType::Box as i64)],
+        &[Param::Var("out".into())],
+    );
+    assert_eq!(n_box, Some(Value::Int(2)));
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![
+            Value::Str("root_box".into()),
+            Value::Str("nested_box".into()),
+        ]))
+    );
+
+    // LT_CINEMA (4) distinguishes Cinema from regular Images (8)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Cinema as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("cinema_fx".into())]))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Images as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("nested_img".into())]))
+    );
+
+    // LT_SOUND (17), LT_VIDEO (16), LT_LABEL (9)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Sound as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("bgm".into())]))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Video as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Label as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+
+    // Parent + recursive: root_box -> nested_box -> nested_img (type LT_IMAGES=8)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("root_box".into()),
+                Value::Bool(false),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(0))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("root_box".into()),
+                Value::Bool(true),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("nested_img".into())]))
+    );
+
+    // Front root ("") vs BACKSURFACE
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Box as i64),
+                Value::Str(String::new()),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("BACKSURFACE".into()),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("back_img".into())]))
+    );
+
+    // Prop::COMPOTYPE returns exact LayerType ordinals
+    assert_eq!(
+        vm.get_prop("cinema_fx", Prop::COMPOTYPE),
+        Value::Int(LayerType::Cinema as i64)
+    );
+    assert_eq!(
+        vm.get_prop("bgm", Prop::COMPOTYPE),
+        Value::Int(LayerType::Sound as i64)
+    );
+    assert_eq!(
+        vm.get_prop("nested_img", Prop::COMPOTYPE),
+        Value::Int(LayerType::Images as i64)
+    );
+}
+
+#[test]
+fn listcompo_propmotion_tracks_active_motions_only_and_drops_to_zero() {
+    use crate::scene::{LayerType, Motion};
+
+    let mut vm = fixture_vm();
+    // Background scene objects that must NOT keep ListCompo(ダミー, 26) > 0.
+    vm.scene.create("ワード背景", Kind::Image, HashMap::new());
+    vm.scene.create("事件矩形", Kind::Box, HashMap::new());
+    vm.scene.create("シールド", Kind::Box, HashMap::new());
+
+    // Synthetic CREATECG fade (is_prop_motion = false) must not count as LT_PROPMOTION.
+    vm.scene.add_motion(Motion {
+        name: None,
+        obj: "ワード背景".into(),
+        prop: Prop::ALPHA,
+        from: 0.0,
+        to: 255.0,
+        start: 0.0,
+        dur: 500.0,
+        soft: false,
+        move_type: 0,
+        is_prop_motion: false,
+        paused: false,
+        paused_at: None,
+    });
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(0))
+    );
+
+    // Active PropMotion is listed by LT_PROPMOTION (26) and reports COMPOTYPE == 26.
+    vm.scene.add_motion(Motion {
+        name: Some("出来事移動".into()),
+        obj: "事件矩形".into(),
+        prop: Prop::LEFT,
+        from: 960.0,
+        to: 0.0,
+        start: 0.0,
+        dur: 300.0,
+        soft: false,
+        move_type: 2,
+        is_prop_motion: true,
+        paused: false,
+        paused_at: None,
+    });
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("ダミー"),
+        Some(&Value::Array(vec![Value::Str("出来事移動".into())]))
+    );
+    assert_eq!(
+        vm.get_prop("出来事移動", Prop::COMPOTYPE),
+        Value::Int(LayerType::PropMotion as i64)
+    );
+
+    // Once the motion completes, ListCompo(ダミー, 26) drops to 0 so `While (ListCompo(ダミー, 26) > 0)` exits.
+    vm.scene.update(300.0);
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(0))
+    );
+    assert_eq!(vm.lookup("ダミー"), Some(&Value::Array(vec![])));
+}
+
+#[test]
+fn snapshot_roundtrip_preserves_layer_type_and_cinema_flag() {
+    use crate::scene::LayerType;
+
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "fx",
+        Kind::Image,
+        HashMap::from([(Prop::SOURCE, Value::Str("fx.lcm".into()))]),
+    );
+    if let Some(o) = vm.scene.get_mut("fx") {
+        o.is_cinema_component = true;
+        o.layer_type = LayerType::Cinema as u8;
+    }
+    vm.scene.create("memo", Kind::Edit, HashMap::new());
+    if let Some(o) = vm.scene.get_mut("memo") {
+        o.layer_type = LayerType::Memo as u8;
+    }
+
+    let snap = vm.encode_snapshot();
+    vm.scene.clear();
+    vm.restore_snapshot(&snap).expect("restore v2 snapshot");
+
+    let fx = vm.scene.get("fx").expect("fx restored");
+    assert_eq!(fx.layer_type, LayerType::Cinema as u8);
+    assert!(fx.is_cinema_component);
+    let memo = vm.scene.get("memo").expect("memo restored");
+    assert_eq!(memo.layer_type, LayerType::Memo as u8);
+}
+
+#[test]
+fn stale_inflight_pause_notify_frame_cannot_re_pause_after_click() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::TEXTPAUSED, Value::Bool(false)),
+        ]),
+    );
+    let script = vm.frames[0].script.clone();
+    // Simulate ONNOTIFY("PAUSE") already popped from queue onto self.frames.
+    vm.frames.push(Frame {
+        script,
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![Value::Str("PAUSE".into())],
+        saved_state: Some(State::Running),
+        sender: Some("msg".into()),
+        event_prop: Some(Prop::ONNOTIFY),
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    });
+    vm.ensure_play("msg").unwrap().waiting_click = true;
+    vm.scene.set("msg", Prop::TEXTPAUSED, Value::Bool(true));
+
+    // Rapid click lands while ONNOTIFY("PAUSE") frame is still on self.frames.
+    vm.click();
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert!(vm.frames.last().unwrap().stale_pause_notify);
+
+    // Next tick: stale frame executes SetProp("msg", TEXTPAUSED, 1) -> must be ignored!
+    vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(true));
+    assert!(
+        !vm.get_prop("msg", Prop::TEXTPAUSED).truthy(),
+        "stale ONNOTIFY(PAUSE) frame must not strand TEXTPAUSED=true"
+    );
+
+    // Also verify click recovers if a message box is somehow stranded in TEXTPAUSED && !waiting_click.
+    vm.frames.pop();
+    vm.scene.set("msg", Prop::TEXTPAUSED, Value::Bool(true));
+    vm.play_mut("msg").unwrap().plan.push_back(Pending::Click);
+    vm.click();
+    assert!(!vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+}
+
+#[test]
+fn cinema_sound_and_img_expose_index_count_and_respect_paused_and_seek() {
+    let mut vm = fixture_vm();
+    // 1) Cinema: PAUSED=1 holds INDEX at 0; unpausing advances INDEX to COUNT-1; SetProp(INDEX) seeks.
+    vm.scene.create(
+        "intro",
+        Kind::Image,
+        HashMap::from([
+            (Prop::PAUSED, Value::Bool(true)),
+            (Prop::REPEAT, Value::Bool(false)),
+        ]),
+    );
+    if let Some(o) = vm.scene.get_mut("intro") {
+        o.is_cinema_component = true;
+    }
+    let movie = crate::lcm::Movie {
+        width: 16,
+        height: 16,
+        duration_frames: 60,
+        clips: vec![],
+    };
+    vm.start_lcm_movie("intro", movie);
+    assert_eq!(vm.get_prop("intro", Prop::COUNT), Value::Int(60));
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(0));
+    assert!(!vm.get_prop("intro", Prop::PLAYING).truthy());
+
+    // Advance 500ms while paused -> INDEX must stay 0.
+    vm.now = 500.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(0));
+
+    // Unpause -> advance 500ms (30 frames at 60fps) -> INDEX ~= 30.
+    vm.apply_set_prop("intro", Prop::PAUSED, Value::Bool(false));
+    vm.update_cinemas();
+    vm.now = 1000.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(30));
+
+    // Seek via SetProp(INDEX, 10).
+    vm.apply_set_prop("intro", Prop::INDEX, Value::Int(10));
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(10));
+
+    // Advance past end -> INDEX reaches COUNT - 1 = 59 and PLAYING becomes false.
+    vm.now = 3000.0;
+    vm.update_cinemas();
+    assert_eq!(vm.get_prop("intro", Prop::INDEX), Value::Int(59));
+    assert!(!vm.get_prop("intro", Prop::PLAYING).truthy());
+
+    // 2) ImgNew: SetProp(INDEX) updates o.frame and Prop::INDEX.
+    vm.scene.create(
+        "pages",
+        Kind::Image,
+        HashMap::from([(Prop::COUNT, Value::Int(5)), (Prop::INDEX, Value::Int(0))]),
+    );
+    vm.apply_set_prop("pages", Prop::INDEX, Value::Int(3));
+    assert_eq!(vm.scene.get("pages").unwrap().frame, 3);
+    assert_eq!(vm.get_prop("pages", Prop::INDEX), Value::Int(3));
+}
+
+#[test]
+fn system_vars_are_case_insensitive_for_at_prefix() {
+    let mut vm = fixture_vm();
+    vm.now = 1234.0;
+    vm.set_mouse_button(false, true);
+    assert_eq!(vm.system_var("@LClicK"), Some(Value::Bool(true)));
+    assert_eq!(vm.system_var("@Tickcount"), Some(Value::Int(1234)));
+    assert_eq!(vm.system_var("@sender"), Some(Value::Str(String::new())));
+    vm.assign("@selstr", Value::Str("hello".into()));
+    assert_eq!(vm.lookup("@SELSTR"), Some(&Value::Str("hello".into())));
+}
+
+#[test]
+fn dbfindnext_reaches_eof_so_record_count_loop_terminates() {
+    let mut db = crate::db::Db::default();
+    db.call(Func::DBCREATETABLE, &[Value::Str("t".into())], &|_| None);
+    db.load_tsv("t", "ID\tName\n1\ta\n2\tb\n");
+    assert_eq!(db.call(Func::DBRECORDCOUNT, &[], &|_| None), Some(Value::Int(2)));
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(0)));
+    assert_eq!(db.call(Func::DBFINDNEXT, &[], &|_| None), Some(Value::Bool(true)));
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(1)));
+    assert_eq!(db.call(Func::DBFINDNEXT, &[], &|_| None), Some(Value::Bool(false)));
+    // At EOF recno == record_count so `While (DBRecordCount() > DBGetRecNo())` exits.
+    assert_eq!(db.call(Func::DBGETRECNO, &[], &|_| None), Some(Value::Int(2)));
+}
+
+#[test]
+fn gal_1bpp_and_lcm_negative_opacity_parse_cleanly() {
+    // Minimal Gale106 1-bpp 8x2 frame:
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"Gale106");
+    let mut hdr = vec![0u8; 0x28];
+    hdr[4..8].copy_from_slice(&8i32.to_le_bytes()); // w
+    hdr[8..12].copy_from_slice(&2i32.to_le_bytes()); // h
+    hdr[12..16].copy_from_slice(&1i32.to_le_bytes()); // bpp=1
+    hdr[16..20].copy_from_slice(&1i32.to_le_bytes()); // 1 frame
+    hdr[0x16] = 1; // raw compression (uncompressed)
+    buf.extend_from_slice(&(hdr.len() as i32).to_le_bytes());
+    buf.extend_from_slice(&hdr);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // frame name len
+    buf.extend_from_slice(&[0xFF; 13]); // frame hdr (no colorkey)
+    buf.extend_from_slice(&1i32.to_le_bytes()); // 1 layer
+    buf.extend_from_slice(&8i32.to_le_bytes()); // w
+    buf.extend_from_slice(&2i32.to_le_bytes()); // h
+    buf.extend_from_slice(&1i32.to_le_bytes()); // bpp=1
+    // 2-entry BGRA palette: index 0 = black, index 1 = white
+    buf.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // left
+    buf.extend_from_slice(&0i32.to_le_bytes()); // top
+    buf.push(1); // visible
+    buf.extend_from_slice(&(-1i32).to_le_bytes()); // trans
+    buf.extend_from_slice(&255i32.to_le_bytes()); // alpha
+    buf.push(0); // alpha_on
+    buf.extend_from_slice(&0i32.to_le_bytes()); // layer name len
+    // 2 rows, 1 byte per row: 0b1010_0000 and 0b0101_0000
+    buf.extend_from_slice(&2i32.to_le_bytes());
+    buf.extend_from_slice(&[0b1010_0000, 0b0101_0000]);
+    buf.extend_from_slice(&0i32.to_le_bytes()); // no alpha mask
+    let decoded = crate::gal::decode(&buf).expect("1-bpp GAL decodes");
+    assert_eq!((decoded.w, decoded.h), (8, 2));
+    assert_eq!(&decoded.rgba[0..4], &[255, 255, 255, 255]);
+    assert_eq!(&decoded.rgba[4..8], &[0, 0, 0, 255]);
+}
+
+#[test]
+fn mouse_selindex_pi_historymaxcount_and_soundon_system_vars_work() {
+    let mut vm = fixture_vm();
+    vm.mouse_move(320.4, 180.6);
+    assert_eq!(vm.system_var("@MouseX"), Some(Value::Int(320)));
+    assert_eq!(vm.system_var("@MouseY"), Some(Value::Int(181)));
+    let Some(Value::Float(pi)) = vm.system_var("@Pi") else {
+        panic!("@Pi");
+    };
+    assert!((pi - std::f64::consts::PI).abs() < 1e-12);
+
+    vm.assign("@HistoryMaxCount", Value::Int(50));
+    assert_eq!(vm.system_var("@HistoryMaxCount"), Some(Value::Int(50)));
+    assert_eq!(vm.history_max, 50);
+
+    // @SoundON mute/unmute updates active playing Sound channel volumes.
+    vm.scene.create(
+        "BGM",
+        Kind::Other(CmdType::Sound as u8),
+        HashMap::from([(Prop::VOLUME, Value::Int(1000)), (Prop::REPEAT, Value::Bool(true))]),
+    );
+    vm.start_sound_clock("BGM", None, 1.0, true, false);
+    vm.events.clear();
+    vm.assign("@SoundON", Value::Bool(false));
+    assert_eq!(vm.system_var("@SoundON"), Some(Value::Bool(false)));
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && *volume == 0.0
+    )));
+    vm.events.clear();
+    vm.assign("@SoundON", Value::Bool(true));
+    assert!(vm.events.iter().any(|e| matches!(
+        e,
+        Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 1.0).abs() < 1e-6
+    )));
+
+    // @SelIndex tracks chosen modal menu index.
+    vm.scene.create("m", Kind::Menu, HashMap::new());
+    vm.state = State::Menu {
+        name: "m".into(),
+        choices: vec!["A".into(), "B".into()],
+        values: vec!["va".into(), "vb".into()],
+        var: "picked".into(),
+    };
+    vm.choose(1);
+    assert_eq!(vm.system_var("@SelIndex"), Some(Value::Int(1)));
+}
+
+#[test]
+fn sysevents_delegate_to_onnotify_and_listcompo_reads_cabinets() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([(Prop::ONNOTIFY, Value::Str("ev.lsb".into()))]),
+    );
+    vm.system_text_event("msg", "NAMELABEL", &["春花".into()]);
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "msg"
+            && e.prop == Prop::ONNOTIFY
+            && e.params.first().map(Value::as_str).as_deref() == Some("NAMELABEL")
+    }));
+    assert!(!vm.warned.contains("unimpl:sysevent NAMELABEL"));
+
+    // ListCompo(s, 0, "<cabinet_name>") returns saved objects inside vm.cabinets.
+    vm.scene.create("bg_saved", Kind::Image, HashMap::new());
+    vm.scene.mark_back("bg_saved");
+    let obj = vm.scene.take("bg_saved").unwrap();
+    vm.cabinets.insert("裏待機キャビネット".into(), vec![obj]);
+    let n = vm.call_engine(
+        Func::LISTCOMPO,
+        &[
+            Value::Empty,
+            Value::Int(0),
+            Value::Str("裏待機キャビネット".into()),
+        ],
+        &[Param::Var("s".into())],
+    );
+    assert_eq!(n, Some(Value::Int(1)));
+    assert_eq!(
+        vm.lookup("s"),
+        Some(&Value::Array(vec![Value::Str("bg_saved".into())]))
+    );
+}
+
+#[test]
+fn engine_builtins_history_coords_db_pushvar_cinema_and_extract() {
+    let mut vm = fixture_vm();
+
+    // 1. SetHistoryMaxCount(format, count) uses arg 1 and trims history.
+    for i in 0..5 {
+        vm.history.push_back(HistoryEntry {
+            page: "p".into(),
+            text: vec![TextItem::Char(i.to_string())],
+        });
+    }
+    assert_eq!(
+        vm.call_engine(
+            Func::SETHISTORYMAXCOUNT,
+            &[Value::Str("標準".into()), Value::Int(2)],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(vm.history_max, 2);
+    assert_eq!(vm.history.len(), 2);
+
+    // 2. ToScreenX/Y & ToClientX/Y transform via abs_pos(obj).
+    vm.scene.create(
+        "panel",
+        Kind::Box,
+        HashMap::from([(Prop::LEFT, Value::Int(100)), (Prop::TOP, Value::Int(50))]),
+    );
+    vm.scene.create(
+        "child",
+        Kind::Box,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("panel".into())),
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(30)),
+        ]),
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOSCREENX, &[Value::Str("child".into()), Value::Int(5)], &[]),
+        Some(Value::Int(125))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOSCREENY, &[Value::Str("child".into()), Value::Int(7)], &[]),
+        Some(Value::Int(87))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOCLIENTX, &[Value::Str("child".into()), Value::Int(125)], &[]),
+        Some(Value::Int(5))
+    );
+    assert_eq!(
+        vm.call_engine(Func::TOCLIENTY, &[Value::Str("child".into()), Value::Int(87)], &[]),
+        Some(Value::Int(7))
+    );
+
+    // 3. DBCreateTable(name, is_status) + DBGetTable(i, out_name, out_is_status) -> bool.
+    vm.call_engine(
+        Func::DBCREATETABLE,
+        &[Value::Str("a_normal".into()), Value::Bool(false)],
+        &[],
+    );
+    vm.call_engine(
+        Func::DBCREATETABLE,
+        &[Value::Str("b_status".into()), Value::Bool(true)],
+        &[],
+    );
+    let r0 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(0), Value::Empty, Value::Empty],
+        &[Param::Int(0), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r0, Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("nm"), Some(&Value::Str("a_normal".into())));
+    assert_eq!(vm.lookup("st"), Some(&Value::Bool(false)));
+    let r1 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(1), Value::Empty, Value::Empty],
+        &[Param::Int(1), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r1, Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("nm"), Some(&Value::Str("b_status".into())));
+    assert_eq!(vm.lookup("st"), Some(&Value::Bool(true)));
+    let r2 = vm.call_engine(
+        Func::DBGETTABLE,
+        &[Value::Int(2), Value::Empty, Value::Empty],
+        &[Param::Int(2), Param::Var("nm".into()), Param::Var("st".into())],
+    );
+    assert_eq!(r2, Some(Value::Bool(false)));
+
+    // 4. PushVar / PopVar + LNYM3 snapshot roundtrip.
+    vm.assign("選択値", Value::Str("orig".into()));
+    vm.assign("選択番号", Value::Int(3));
+    assert_eq!(
+        vm.call_engine(
+            Func::PUSHVAR,
+            &[Value::Str("選択値".into()), Value::Str("選択番号".into())],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    vm.assign("選択値", Value::Str("nested".into()));
+    vm.assign("選択番号", Value::Int(9));
+    let snap = vm.encode_snapshot();
+    vm.restore_snapshot(&snap).expect("restore LNYM3 snapshot");
+    assert_eq!(vm.lookup("選択値"), Some(&Value::Str("nested".into())));
+    assert_eq!(vm.call_engine(Func::POPVAR, &[], &[]), Some(Value::Bool(true)));
+    assert_eq!(vm.lookup("選択値"), Some(&Value::Str("orig".into())));
+    assert_eq!(vm.lookup("選択番号"), Some(&Value::Int(3)));
+
+    // 5. SetCinemaProp / GetCinemaProp.
+    let movie = crate::lcm::Movie {
+        width: 100,
+        height: 100,
+        duration_frames: 10,
+        clips: vec![crate::lcm::Track {
+            name: "chara".into(),
+            previous: None,
+            start: 0,
+            duration: 10,
+            order: 0,
+            pivot: [0, 0],
+            position_start: [0, 0],
+            position_end: [0, 0],
+            position_curve: [0, 0],
+            scale_x: [1.0, 1.0],
+            scale_y: [1.0, 1.0],
+            scale_curve: [0, 0],
+            opacity_start: 255,
+            opacity_end: 255,
+            period: 0,
+            flags: [false, false, false],
+            content: crate::lcm::TrackContent::Image("old.gal".into()),
+        }],
+    };
+    vm.scene.create("cin", Kind::Image, HashMap::new());
+    vm.start_lcm_movie("cin", movie);
+    assert_eq!(
+        vm.call_engine(
+            Func::SETCINEMAPROP,
+            &[
+                Value::Str("cin".into()),
+                Value::Str("chara".into()),
+                Value::Str("COP_SOURCE".into()),
+                Value::Str("new.gal".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::GETCINEMAPROP,
+            &[
+                Value::Str("cin".into()),
+                Value::Str("chara".into()),
+                Value::Str("COP_SOURCE".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Str("new.gal".into()))
+    );
+
+    // 6. ExtractFile(mem:..., 0, "SS") writes into save_dir/SS/<file>.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "livenyan_extract_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    vm.save_dir = tmp_dir.clone();
+    vm.mem_files.insert("shot1.gal".into(), b"GALDATA".to_vec());
+    assert_eq!(
+        vm.call_engine(
+            Func::EXTRACTFILE,
+            &[
+                Value::Str("mem:shot1.gal".into()),
+                Value::Int(0),
+                Value::Str("SS".into()),
+            ],
+            &[],
+        ),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        std::fs::read(tmp_dir.join("SS").join("shot1.gal")).unwrap(),
+        b"GALDATA"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn prop_motion_preserves_floats_honors_paused_and_plusxy_angle_clip_mapimg() {
+    use crate::scene::Motion;
+
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "parent",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(50)),
+            (Prop::PLUSX, Value::Int(10)),
+            (Prop::PLUSY, Value::Int(-5)),
+        ]),
+    );
+    vm.scene.create(
+        "sprite",
+        Kind::Image,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("parent".into())),
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(30)),
+            (Prop::PLUSX, Value::Int(3)),
+            (Prop::PLUSY, Value::Int(7)),
+            (Prop::WIDTH, Value::Int(100)),
+            (Prop::HEIGHT, Value::Int(80)),
+            (Prop::FLOATZOOMX, Value::Float(1.0)),
+            (Prop::HOVERSOURCE, Value::Str("hover.gal".into())),
+            (Prop::CLIPLEFT, Value::Int(10)),
+            (Prop::CLIPTOP, Value::Int(5)),
+            (Prop::CLIPWIDTH, Value::Int(40)),
+            (Prop::CLIPHEIGHT, Value::Int(30)),
+        ]),
+    );
+
+    // 1. PLUSX / PLUSY apply on both parent and child in abs_pos.
+    let (ax, ay) = vm.scene.abs_pos(vm.scene.get("sprite").unwrap());
+    assert_eq!((ax, ay), (133.0, 82.0));
+
+    // 2. CLIP* produces expected source crop rectangle.
+    assert_eq!(
+        vm.scene.get("sprite").unwrap().clip_rect(100, 80),
+        Some((10.0, 5.0, 40.0, 30.0))
+    );
+
+    // 3. ANGLE (256=360deg) <-> FLOATANGLE (2pi=360deg) sync & angle_rad().
+    vm.apply_set_prop("sprite", Prop::ANGLE, Value::Int(64)); // 90 deg = pi/2
+    assert!(
+        (vm.scene.get("sprite").unwrap().angle_rad() - std::f64::consts::FRAC_PI_2).abs() < 1e-6
+    );
+    vm.apply_set_prop("sprite", Prop::FLOATANGLE, Value::Float(std::f64::consts::PI));
+    assert_eq!(vm.get_prop("sprite", Prop::ANGLE), Value::Int(128));
+
+    // 4. PropMotion preserves float values and honors Paused=1 until unpaused via SetProp.
+    vm.now = 100.0;
+    vm.scene.add_motion(Motion {
+        name: Some("zoom_m".into()),
+        obj: "sprite".into(),
+        prop: Prop::FLOATZOOMX,
+        from: 1.0,
+        to: 2.0,
+        start: 100.0,
+        dur: 200.0,
+        soft: false,
+        move_type: 0,
+        is_prop_motion: true,
+        paused: true,
+        paused_at: Some(100.0),
+    });
+    assert_eq!(vm.get_prop("zoom_m", Prop::PAUSED), Value::Bool(true));
+    // While paused, advancing time must NOT move FLOATZOOMX.
+    vm.now = 500.0;
+    vm.scene.update(vm.now);
+    assert_eq!(vm.get_prop("sprite", Prop::FLOATZOOMX), Value::Float(1.0));
+    // Unpause at t=500 -> midpoint at t=600 must be exact Value::Float(1.5)!
+    assert!(vm.apply_set_prop("zoom_m", Prop::PAUSED, Value::Bool(false)));
+    assert_eq!(vm.get_prop("zoom_m", Prop::PAUSED), Value::Bool(false));
+    vm.now = 600.0;
+    vm.scene.update(vm.now);
+    match vm.get_prop("sprite", Prop::FLOATZOOMX) {
+        Value::Float(z) => assert!((z - 1.5).abs() < 1e-6, "expected 1.5, got {z}"),
+        other => panic!("expected Value::Float(1.5), got {other:?}"),
+    }
+
+    // 5. Image with HOVERSOURCE & MapImgNew .imp fires ONMAPIN / ONMAPOUT on mouse_move.
+    vm.apply_set_prop("sprite", Prop::ONMAPIN, Value::Str("ev.lsb".into()));
+    vm.apply_set_prop("sprite", Prop::ONMAPOUT, Value::Str("ev.lsb".into()));
+    vm.image_maps.insert(
+        "sprite".into(),
+        crate::imp::ImageMap {
+            areas: vec![crate::imp::MapArea {
+                name: "zoneA".into(),
+                shape: crate::imp::MapShape::Rect {
+                    left: 0,
+                    top: 0,
+                    right: 50,
+                    bottom: 40,
+                },
+            }],
+        },
+    );
+    // Pointer inside sprite (abs_pos 133, 82) & inside zoneA (0..50, 0..40) -> hovered + ONMAPIN.
+    vm.queue.clear();
+    vm.mouse_move(145.0, 95.0);
+    assert!(vm.is_hovered("sprite"));
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "sprite"
+            && e.prop == Prop::ONMAPIN
+            && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
+    }));
+    // Move outside zoneA (still inside sprite rect 133..233, 82..162) -> ONMAPOUT + unhovered.
+    vm.queue.clear();
+    vm.mouse_move(220.0, 150.0);
+    assert!(!vm.is_hovered("sprite"));
+    assert!(vm.queue.iter().any(|e| {
+        e.obj == "sprite"
+            && e.prop == Prop::ONMAPOUT
+            && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
+    }));
 }

@@ -1,7 +1,7 @@
 use super::{HistoryEntry, Pending, State, Vm};
 use crate::assets::IMAGE_EXTS;
 use crate::lsb::tpword::{Glyph, brk};
-use crate::scene::{Kind, TextItem};
+use crate::scene::{Kind, TextItem, TextStyle};
 use std::collections::HashMap;
 
 /// Nombre del evento de sistema LiveNovel en un `Notify` (`\x01NAME\r\n...`).
@@ -19,11 +19,11 @@ fn system_text_event_name(event: &str) -> Option<&str> {
 fn plan_has_trailing_click_wait(plan: &[Pending]) -> bool {
     for pending in plan.iter().rev() {
         match pending {
-            Pending::Clear => continue,
+            Pending::Clear | Pending::History { .. } => continue,
             Pending::Notify(event) if system_text_event_name(event) == Some("TEXTCLEAR") => {
                 continue;
             }
-            Pending::Click => return true,
+            Pending::Click | Pending::Pause => return true,
             Pending::Notify(event) if system_text_event_name(event) == Some("PAUSE") => {
                 return true;
             }
@@ -44,6 +44,25 @@ impl Vm {
                 self.history.pop_front();
             }
         }
+    }
+
+    pub(crate) fn record_history_chunk(
+        &mut self,
+        page: String,
+        items: Vec<TextItem>,
+        new_entry: bool,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if !new_entry
+            && let Some(last) = self.history.back_mut()
+            && last.page == page
+        {
+            last.text.extend(items);
+            return;
+        }
+        self.append_history(page, items);
     }
 
     pub(crate) fn run_text(
@@ -94,9 +113,65 @@ impl Vm {
         if let Some(object) = self.scene.get_mut(target) {
             object.ended_unnotified = false;
         }
+        let condition_str = |cond: i32| -> &str {
+            if cond < 0 {
+                ""
+            } else {
+                tw.conditions
+                    .get(cond as usize)
+                    .map(String::as_str)
+                    .unwrap_or("")
+            }
+        };
+        let matches_live = |cond: i32| -> bool {
+            let s = condition_str(cond);
+            s.is_empty() || s == target
+        };
+        let matches_history = |cond: i32| -> bool {
+            let s = condition_str(cond);
+            s.is_empty() || s == target || s.contains("履歴")
+        };
         let mut plan: Vec<Pending> = vec![];
         let mut cur: Vec<TextItem> = vec![];
-        let flush = |plan: &mut Vec<Pending>, cur: &mut Vec<TextItem>| {
+        let mut hist_buf: Vec<TextItem> = vec![];
+        let mut hist_new_entry = true;
+        let mut last_live_style = TextStyle::default();
+        let mut last_hist_style = TextStyle::default();
+        let page = self
+            .frames
+            .last()
+            .map(|frame| frame.script.name.clone())
+            .unwrap_or_default();
+        let decorator_style = |decor_idx: i32| -> TextStyle {
+            let Some(d) = (decor_idx >= 0)
+                .then(|| tw.decorators.get(decor_idx as usize))
+                .flatten()
+            else {
+                return TextStyle::default();
+            };
+            let color = (d.raw[0] < 0x0100_0000).then_some(d.raw[0]);
+            let font_style = (d.raw[2] > 0 && d.raw[2] < 16).then_some(d.raw[2] as u8);
+            TextStyle { color, font_style }
+        };
+        let flush = |plan: &mut Vec<Pending>,
+                     cur: &mut Vec<TextItem>,
+                     hist_buf: &mut Vec<TextItem>,
+                     hist_new_entry: &mut bool| {
+            if keep_history && !hist_buf.is_empty() {
+                let has_content = hist_buf
+                    .iter()
+                    .any(|it| !matches!(it, TextItem::Style(_)));
+                if has_content {
+                    plan.push(Pending::History {
+                        page: page.clone(),
+                        items: std::mem::take(hist_buf),
+                        new_entry: *hist_new_entry,
+                    });
+                    *hist_new_entry = false;
+                } else {
+                    hist_buf.clear();
+                }
+            }
             if !cur.is_empty() {
                 plan.push(Pending::Text {
                     items: std::mem::take(cur),
@@ -104,10 +179,36 @@ impl Vm {
                 });
             }
         };
-        let has_chars = tw.body.iter().any(|g| matches!(g, Glyph::Char { .. }));
+        let has_chars = tw.body.iter().any(|g| {
+            matches!(
+                g,
+                Glyph::Char { condition, .. } if matches_live(*condition)
+            )
+        });
         for g in &tw.body {
             match g {
-                Glyph::Char { ch, .. } => cur.push(TextItem::Char(ch.clone())),
+                Glyph::Char {
+                    ch,
+                    decorator,
+                    condition,
+                    ..
+                } => {
+                    let style = decorator_style(*decorator);
+                    if matches_live(*condition) {
+                        if style != last_live_style {
+                            cur.push(TextItem::Style(style));
+                            last_live_style = style;
+                        }
+                        cur.push(TextItem::Char(ch.clone()));
+                    }
+                    if keep_history && matches_history(*condition) {
+                        if style != last_hist_style {
+                            hist_buf.push(TextItem::Style(style));
+                            last_hist_style = style;
+                        }
+                        hist_buf.push(TextItem::Char(ch.clone()));
+                    }
+                }
                 Glyph::Var { name, .. } => {
                     let v = self.lookup(name).cloned().unwrap_or_default().as_str();
                     let displayed = self
@@ -115,17 +216,35 @@ impl Vm {
                         .get(&crate::text_export::menu_item_id(&v))
                         .map(String::as_str)
                         .unwrap_or(&v);
-                    cur.extend(displayed.chars().map(|c| TextItem::Char(c.to_string())));
+                    for c in displayed.chars() {
+                        if c == '\r' {
+                            continue;
+                        }
+                        let item = if c == '\n' {
+                            TextItem::Newline
+                        } else {
+                            TextItem::Char(c.to_string())
+                        };
+                        cur.push(item.clone());
+                        if keep_history {
+                            hist_buf.push(item);
+                        }
+                    }
                 }
                 Glyph::Return { kind } => match *kind {
-                    brk::LINE => cur.push(TextItem::Newline),
+                    brk::LINE => {
+                        cur.push(TextItem::Newline);
+                        if keep_history {
+                            hist_buf.push(TextItem::Newline);
+                        }
+                    }
                     // <PS> sin letras (solo tags CG/audio): no es pausa de lectura.
                     brk::PAUSE if !has_chars => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                     }
                     brk::PAUSE => {
-                        flush(&mut plan, &mut cur);
-                        plan.push(Pending::Click);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
+                        plan.push(Pending::Pause);
                     }
                     // <PG> con diálogo: clic + 改ページ (script.html). Si ya hubo
                     // `<PS>`/`{PAUSE}` en el mismo TextIns, solo Clear (coalesce).
@@ -140,34 +259,59 @@ impl Vm {
                     // el último `<PG>` tras STOPSND dejaba el cuadro
                     // vacío esperando un clic fantasma).
                     brk::PAGE if !has_chars => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
                     }
                     brk::PAGE => {
-                        let had_visible = !cur.is_empty();
-                        flush(&mut plan, &mut cur);
+                        let had_visible = cur
+                            .iter()
+                            .any(|it| !matches!(it, TextItem::Style(_)));
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         if had_visible && !plan_has_trailing_click_wait(&plan) {
                             plan.push(Pending::Click);
                         }
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
+                        last_hist_style = TextStyle::default();
+                        hist_new_entry = true;
                     }
                     // <CLR> / other breaks: clear without an implied click-wait.
                     _ => {
-                        flush(&mut plan, &mut cur);
+                        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
                         plan.push(Pending::Clear);
+                        last_live_style = TextStyle::default();
                     }
                 },
                 Glyph::Event { event } => {
-                    flush(&mut plan, &mut cur);
+                    flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
+                    if system_text_event_name(event) == Some("TEXTCLEAR") {
+                        last_live_style = TextStyle::default();
+                    }
                     plan.push(Pending::Notify(event.clone()));
                 }
-                Glyph::Img { src, align } => {
+                Glyph::Img {
+                    src,
+                    align,
+                    condition,
+                } => {
+                    let live = matches_live(*condition);
+                    let hist = keep_history && matches_history(*condition);
+                    if !live && !hist {
+                        continue;
+                    }
                     if let Some(source) = self.assets.data().resolve(src, IMAGE_EXTS) {
                         self.assets.request(&source);
-                        cur.push(TextItem::Image {
+                        let item = TextItem::Image {
                             source,
                             align: *align,
-                        });
+                        };
+                        if live {
+                            cur.push(item.clone());
+                        }
+                        if hist {
+                            hist_buf.push(item);
+                        }
                     } else {
                         self.warn(
                             &format!("inline-image:{src}"),
@@ -178,7 +322,7 @@ impl Vm {
                 _ => {}
             }
         }
-        flush(&mut plan, &mut cur);
+        flush(&mut plan, &mut cur, &mut hist_buf, &mut hist_new_entry);
         if log::log_enabled!(log::Level::Debug) {
             let tags: Vec<String> = tw
                 .body
@@ -198,23 +342,6 @@ impl Vm {
                 })
                 .collect();
             log::debug!("TextIns {target}: {} glyphs, tags {tags:?}", tw.body.len());
-        }
-        if keep_history {
-            let entry = plan
-                .iter()
-                .filter_map(|pending| match pending {
-                    Pending::Text { items, .. } => Some(items.as_slice()),
-                    Pending::Clear | Pending::Click | Pending::Notify(_) => None,
-                })
-                .flatten()
-                .cloned()
-                .collect();
-            let page = self
-                .frames
-                .last()
-                .map(|frame| frame.script.name.clone())
-                .unwrap_or_default();
-            self.append_history(page, entry);
         }
         self.start_play(target, plan);
         if wait
@@ -1038,5 +1165,355 @@ mod tests {
             vm.history.front().map(|entry| entry.text.as_slice()),
             Some([TextItem::Char("C".into())].as_slice())
         );
+    }
+
+    #[test]
+    fn page_break_fires_onplayend_and_advances_via_index_or_textclr() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create(
+            "msg",
+            Kind::Message,
+            HashMap::from([(Prop::ONPLAYEND, Value::Str("page_end.lsb".into()))]),
+        );
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return {
+                    kind: crate::lsb::tpword::brk::PAGE,
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return {
+                    kind: crate::lsb::tpword::brk::PAGE,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+
+        vm.run_text("msg", &text, false, false, false);
+        assert_eq!(vm.get_prop("msg", Prop::INDEX), Value::Int(0));
+        assert_eq!(vm.get_prop("msg", Prop::COUNT), Value::Int(2));
+
+        vm.update_plays();
+        assert!(vm.play_of("msg").unwrap().waiting_click);
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        assert!(
+            vm.queue
+                .iter()
+                .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYEND),
+            "page break must fire ONPLAYEND so novel system scripts create メッセージカーソル"
+        );
+        vm.queue.clear();
+
+        // Script advances to page 1 by setting PR_INDEX = 1.
+        assert_eq!(
+            vm.call_engine(
+                Func::SETPROP,
+                &[
+                    Value::Str("msg".into()),
+                    Value::Int(i64::from(Prop::INDEX) - 1),
+                    Value::Int(1),
+                ],
+                &[]
+            ),
+            Some(Value::Bool(true))
+        );
+        assert!(!vm.play_of("msg").unwrap().waiting_click);
+
+        vm.update_plays();
+        assert!(vm.play_of("msg").unwrap().waiting_click);
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("B".into()));
+        assert!(
+            vm.queue
+                .iter()
+                .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONPLAYEND)
+        );
+    }
+
+    #[test]
+    fn cp932_hash_escapes_expand_variables_without_corrupting_layer_tags() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.assign("ロゴボイス", Value::Str("voice01.ogg".into()));
+        assert_eq!(
+            vm.expand_system_event_arg("?#131#141#131#083#131#123#131#067#131#088"),
+            "voice01.ogg"
+        );
+        assert_eq!(vm.expand_system_event_arg("#1"), "#1");
+        assert_eq!(vm.expand_system_event_arg("#12"), "#12");
+    }
+
+    #[test]
+    fn tpword_decorators_preserve_inline_colors_in_dialogue_and_backlog() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        let text = crate::lsb::TpWord {
+            decorators: vec![
+                crate::lsb::tpword::Decorator {
+                    raw: [0xFFFF_FFFF, 0xFFFF_FFFF, 0, 0xFFFF_FFFF],
+                    ruby: String::new(),
+                },
+                crate::lsb::tpword::Decorator {
+                    raw: [0x00FF_AAAA, 0xFFFF_FFFF, 1, 0xFFFF_FFFF],
+                    ruby: String::new(),
+                },
+            ],
+            body: vec![
+                Glyph::Char {
+                    ch: "春".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Return { kind: super::brk::PAGE },
+                Glyph::Char {
+                    ch: "花".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+
+        vm.run_text("msg", &text, false, true, false);
+        vm.update_plays();
+        let msg = vm.scene.get("msg").unwrap();
+        assert!(
+            msg.text.iter().any(|it| matches!(
+                it,
+                TextItem::Style(st) if st.color == Some(0x00FF_AAAA) && st.font_style == Some(1)
+            )),
+            "dialogue must preserve inline TpWord decorator color/style: {:?}",
+            msg.text
+        );
+        let hist = &vm.history.back().unwrap().text;
+        assert!(
+            hist.iter()
+                .any(|it| matches!(it, TextItem::Style(st) if st.color == Some(0x00FF_AAAA))),
+            "backlog must preserve inline decorator colors: {hist:?}"
+        );
+        // Unread second page ("花") must NOT be dumped into backlog before the page break advances
+        assert_eq!(
+            vm.history.len(),
+            1,
+            "future unread page after brk::PAGE must not appear in backlog yet"
+        );
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.history.len(), 2);
+        let combined = vm.build_history_items(false);
+        assert!(
+            combined.iter().any(|it| matches!(it, TextItem::Newline)),
+            "backlog must separate brk::PAGE turns with a newline: {combined:?}"
+        );
+    }
+
+    #[test]
+    fn textpaused_holds_playback_until_cleared() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}PAUSE\r\n".into(),
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+        vm.run_text("msg", &text, false, false, false);
+        // Simulate MESON holding TEXTPAUSED=1 before playback starts
+        vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(true));
+        vm.update_plays();
+        assert_eq!(
+            vm.get_prop("msg", Prop::TEXT),
+            Value::Str(String::new()),
+            "TEXTPAUSED=1 must hold text playback until cleared"
+        );
+        // MESON finishes and clears TEXTPAUSED=0 -> chunk 1 plays and stops at PAUSE
+        vm.apply_set_prop("msg", Prop::TEXTPAUSED, Value::Bool(false));
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        assert!(vm.play_of("msg").unwrap().waiting_click);
+    }
+
+    #[test]
+    fn wait_sysevent_pauses_and_respects_click_mode_and_quakestop() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 50,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create("msg", Kind::Message, HashMap::new());
+        vm.now = 100.0;
+        let text = crate::lsb::TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "A".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}WAIT\r\n2000\r\nNORMAL\r\nNORMAL".into(),
+                },
+                Glyph::Char {
+                    ch: "B".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Event {
+                    event: "\u{1}WAIT\r\n2000\r\nCLICK\r\nSKIP".into(),
+                },
+                Glyph::Char {
+                    ch: "C".into(),
+                    decorator: -1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..crate::lsb::TpWord::default()
+        };
+        vm.run_text("msg", &text, false, false, false);
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        // NORMAL wait must NOT be skipped by click
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("A".into()));
+        // Advancing past 2000ms reaches B and enters CLICK wait
+        vm.now = 2200.0;
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("AB".into()));
+        // CLICK wait IS skipped by click
+        vm.click();
+        vm.update_plays();
+        assert_eq!(vm.get_prop("msg", Prop::TEXT), Value::Str("ABC".into()));
+
+        // QUAKESTOP clears active quake
+        vm.system_text_event(
+            "msg",
+            "QUAKE",
+            &["bg".into(), "Q".into(), "0".into(), "10".into(), "10".into(), "5000".into(), "50".into()],
+        );
+        assert!(vm.quake.is_some());
+        vm.system_text_event("msg", "QUAKESTOP", &["0".into()]);
+        assert!(vm.quake.is_none());
     }
 }

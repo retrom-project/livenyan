@@ -330,8 +330,12 @@ impl Vm {
             };
             return false;
         }
+        let stay = calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none());
+        if stay && !self.eval_bool(c.expr("StopEvent"), false) && !self.queue.is_empty() {
+            self.dispatch_events_from_do_event();
+        }
         self.yielded = true;
-        calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none())
+        stay
     }
 
     pub(crate) fn step_var_new(&mut self, c: &Command, detail: &mut String) {
@@ -347,9 +351,14 @@ impl Vm {
             if let Some(f) = self.frames.last_mut() {
                 f.locals.insert(name, v);
             }
+        } else if scope == 3 && self.globals.contains_key(&name) {
+            self.global_scopes.insert(name, 3);
         } else {
             self.global_scopes.insert(name.clone(), scope);
             self.globals.insert(name, v);
+            if scope == 3 {
+                self.status_dirty = true;
+            }
         }
     }
 
@@ -381,6 +390,11 @@ impl Vm {
         if all_clear {
             // Stack clear ON: borra todo el stack y todas las auto-destroy.
             self.frames.clear();
+            self.modal_menus.clear();
+            self.queue.clear();
+            self.state = State::Running;
+            self.temp_var = None;
+            self.var_stack.clear();
             if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
                 self.state = State::Ended;
             }
@@ -416,6 +430,13 @@ impl Vm {
         });
         self.global_scopes.retain(|_, scope| *scope == 3);
         self.frames.clear();
+        self.modal_menus.clear();
+        self.queue.clear();
+        self.state = State::Running;
+        self.temp_var = None;
+        self.var_stack.clear();
+        self.image_maps.clear();
+        self.image_map_hover.clear();
         if !self.goto_script(&p.page, p.label, true, String::new(), vec![]) {
             self.state = State::Ended;
         }
@@ -445,10 +466,16 @@ impl Vm {
     }
 
     pub(crate) fn step_while_loop(&mut self, script: &Lsb, c: &Command) -> usize {
+        const MAX_WHILE_BACK_EDGES_PER_TICK: u32 = 1024;
         self.eval(c.expr("Calc"));
         let next = Self::loop_target(script, c.u32("Start").unwrap_or(0), CmdType::While);
-        // LiveMaker es cooperativo: cada vuelta cede el frame (eventos, texto, timers)
-        self.yielded = true;
+        // LiveMaker runs structured While data loops synchronously within a frame
+        // (using Wait/DoEvent for frame pacing); cap back-edges per tick so a
+        // busy-polling While loop still yields cleanly to timers/input/rendering.
+        self.while_back_edges = self.while_back_edges.saturating_add(1);
+        if self.while_back_edges >= MAX_WHILE_BACK_EDGES_PER_TICK {
+            self.yielded = true;
+        }
         next
     }
 

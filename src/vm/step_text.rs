@@ -1,32 +1,8 @@
-use super::{HistoryEntry, State, Vm};
+use super::{State, Vm};
 use crate::lsb::Command;
 use crate::lsb::expr::{Value, eval};
 use crate::lsb::names::Prop;
 use crate::scene::TextItem;
-
-fn message_lineage(scene: &crate::scene::Scene) -> std::collections::HashSet<String> {
-    let mut keep = std::collections::HashSet::new();
-    for object in scene.live() {
-        if object.kind != crate::scene::Kind::Message {
-            continue;
-        }
-        let mut current = object.name.clone();
-        for _ in 0..64 {
-            if !keep.insert(current.clone()) {
-                break;
-            }
-            let Some(parent) = scene
-                .get(&current)
-                .map(|object| object.str(Prop::PARENT))
-                .filter(|parent| !parent.is_empty())
-            else {
-                break;
-            };
-            current = parent;
-        }
-    }
-    keep
-}
 
 fn flip_specified(scene: &crate::scene::Scene, name: &str, targets: &[String]) -> bool {
     let mut current = name.to_string();
@@ -90,16 +66,30 @@ impl Vm {
             .map(|frame| frame.script.name.clone())
             .unwrap_or_default();
         let already_read = self.note_text_read(&read_script, pc);
+        self.cancel_pending_pause_notify(&target);
         self.run_text(&target, &tw, wait, keep_history, already_read);
     }
 
-    /// TextClr: vacía el texto mostrado del objeto.
+    /// TextClr: vacía el texto mostrado del objeto y suelta espera de página si aplica.
     pub(crate) fn step_text_clr(&mut self, c: &Command) {
         let t = self.eval(c.expr("Target")).as_str();
+        let mut cleared_wait = false;
         if let Some(o) = self.scene.get_mut(&t) {
             o.text.clear();
             o.shown = 0;
+            o.scroll_y = 0;
             o.text_rev += 1;
+            o.props.insert(Prop::TEXT, Value::Str(String::new()));
+            if let Some(play) = o.play.as_mut()
+                && play.waiting_click
+            {
+                play.waiting_click = false;
+                cleared_wait = true;
+                o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+            }
+        }
+        if cleared_wait {
+            self.cancel_pending_pause_notify(&t);
         }
     }
 
@@ -141,28 +131,19 @@ impl Vm {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let stay = (act == 1) != reverse;
-        let plan = if targets.is_empty() {
-            self.plan_empty_flip(stay, del)
-        } else {
-            let fade: Vec<String> = self
-                .scene
-                .names()
-                .into_iter()
-                .filter(|name| flip_specified(&self.scene, name, &targets))
-                .collect();
-            super::FlipPlan {
-                park: Vec::new(),
-                restore: Vec::new(),
-                scrap: if del { targets.clone() } else { Vec::new() },
-                fade,
-                fade_in: Vec::new(),
-                fade_out: (act == 0) != reverse,
-                remember_base: false,
-                base_born: None,
-            }
-        };
+        let stay = act == 1;
+        let plan = self.plan_flip(stay, del, &targets);
         let label = super::wipe::wipe_label(wipe);
+        log::info!(
+            "Flip {label}: cohort={} stay={stay} targets={} delete={del} park={} restore={} scrap={} fade={} incoming={}",
+            self.scene.cohort(),
+            targets.len(),
+            plan.park.len(),
+            plan.restore.len(),
+            plan.scrap.len(),
+            plan.fade.len(),
+            plan.fade_in.len()
+        );
         if wipe != 0 {
             match wipe {
                 super::wipe::WP_WHITE => {
@@ -185,16 +166,11 @@ impl Vm {
             super::wipe::WP_WHITE | super::wipe::WP_BLACK | super::wipe::WP_FLASH
         );
         if t > 0.0 && !self.skip && wipe != 0 && !color_overlay {
-            let (out, inn) = if plan.fade_out {
-                (plan.fade.clone(), plan.fade_in.clone())
-            } else {
-                (Vec::new(), plan.fade.clone())
-            };
             self.wipe_fade = Some(super::wipe::WipeFade {
                 started_at: self.now,
                 dur_ms: t,
-                out: out.into_iter().collect(),
-                inn: inn.into_iter().collect(),
+                out: plan.fade.iter().cloned().collect(),
+                inn: plan.fade_in.iter().cloned().collect(),
             });
         } else {
             self.wipe_fade = None;
@@ -209,6 +185,7 @@ impl Vm {
         } else {
             self.flip_plan = None;
             self.apply_flip_plan(plan);
+            self.advance_screen_cohort();
         }
         format!(
             "wipe={label} {t}ms act={act} reverse={reverse} targets={} delete={del}",
@@ -216,129 +193,162 @@ impl Vm {
         )
     }
 
-    fn plan_empty_flip(&mut self, stay: bool, delete: bool) -> super::FlipPlan {
-        if !stay {
-            let restore: Vec<String> = self.plates.pop().unwrap_or_default().into_iter().collect();
-            return super::FlipPlan {
-                fade: restore.clone(),
-                fade_in: Vec::new(),
-                fade_out: false,
-                restore,
-                park: Vec::new(),
-                scrap: Vec::new(),
-                remember_base: false,
-                base_born: None,
-            };
-        }
-        let shown = self.plate_names();
+    fn plan_flip(&mut self, stay: bool, delete: bool, targets: &[String]) -> super::FlipPlan {
         let frame = self.scene.cohort();
-        let fresh: Vec<String> = shown
-            .iter()
-            .filter(|name| self.scene.born(name) == frame)
-            .cloned()
-            .collect();
-        let stale: Vec<String> = shown
-            .iter()
-            .filter(|name| self.scene.born(name) != frame)
-            .cloned()
-            .collect();
-        // Delete tira lo creado desde la primera placa (miniaturas incluidas,
-        // aunque hayan quedado archivadas). La placa base vuelve si no hay
-        // pantalla nueva en este frame.
-        if delete && let Some(origin) = self.base_born {
-            let mut scrap = Vec::new();
-            let mut restore = Vec::new();
-            for name in self.visual_names() {
-                let born = self.scene.born(&name);
-                if born >= origin && born != frame {
-                    scrap.push(name);
-                } else if fresh.is_empty() && born < origin {
-                    restore.push(name);
-                }
+        let is_visual = |kind: crate::scene::Kind| {
+            matches!(
+                kind,
+                crate::scene::Kind::Image
+                    | crate::scene::Kind::Message
+                    | crate::scene::Kind::Box
+                    | crate::scene::Kind::Tile
+                    | crate::scene::Kind::Button
+                    | crate::scene::Kind::Slider
+                    | crate::scene::Kind::Edit
+                    | crate::scene::Kind::Caption
+                    | crate::scene::Kind::Menu
+                    | crate::scene::Kind::Movie
+            )
+        };
+        let mut fresh: Vec<String> = if targets.is_empty() {
+            let keep = self.scene.message_ui_names();
+            self.scene
+                .live()
+                .filter(|object| {
+                    is_visual(object.kind)
+                        && self.scene.born(&object.name) == frame
+                        && !self.scene.was_presented(&object.name)
+                        && !keep.contains(&object.name)
+                })
+                .map(|object| object.name.clone())
+                .collect()
+        } else {
+            self.scene
+                .names()
+                .into_iter()
+                .filter(|name| {
+                    self.scene.born(name) == frame
+                        && !self.scene.was_presented(name)
+                        && (stay || !flip_specified(&self.scene, name, targets))
+                })
+                .collect()
+        };
+        // Same-cohort ancestors of freshly created objects (e.g. a menu background
+        // created before a While-loop builds its child Menu) belong to the incoming surface.
+        let mut fresh_set: std::collections::HashSet<String> = fresh.iter().cloned().collect();
+        let mut idx = 0;
+        while idx < fresh.len() {
+            let parent = self
+                .scene
+                .get(&fresh[idx])
+                .map(|o| o.str(Prop::PARENT))
+                .unwrap_or_default();
+            if !parent.is_empty()
+                && self.scene.contains(&parent)
+                && self.scene.born(&parent) == frame
+                && fresh_set.insert(parent.clone())
+            {
+                fresh.push(parent);
             }
-            let park = if fresh.is_empty() {
-                Vec::new()
-            } else {
-                stale
+            idx += 1;
+        }
+        let mut restore: Vec<String> = if fresh.is_empty() {
+            let mut popped = Vec::new();
+            while let Some(plate) = self.plates.pop() {
+                let live_back: Vec<String> = plate
                     .into_iter()
-                    .filter(|name| self.scene.born(name) < origin)
-                    .collect()
-            };
-            let mut fade = scrap.clone();
-            fade.extend(park.iter().cloned());
-            let fade_in = if fresh.is_empty() {
-                restore.clone()
-            } else {
-                fresh.clone()
-            };
-            return super::FlipPlan {
-                fade,
-                fade_in,
-                fade_out: true,
-                restore,
-                park,
-                scrap,
-                remember_base: false,
-                base_born: None,
-            };
-        }
-        if fresh.is_empty() && !self.plates.is_empty() {
-            let restore: Vec<String> = self.plates.pop().unwrap().into_iter().collect();
-            let fade = if delete { shown.clone() } else { Vec::new() };
-            return super::FlipPlan {
-                fade_in: restore.clone(),
-                fade,
-                fade_out: true,
-                restore,
-                park: Vec::new(),
-                scrap: if delete { shown } else { Vec::new() },
-                remember_base: false,
-                base_born: None,
-            };
-        }
-        let (park, drop) = match &self.base_plate {
-            Some(base) => {
-                let mut park = Vec::new();
-                let mut drop = Vec::new();
-                for name in stale {
-                    if base.contains(&name) {
-                        park.push(name);
-                    } else {
-                        drop.push(name);
-                    }
+                    .filter(|name| self.scene.on_back(name))
+                    .collect();
+                if !live_back.is_empty() {
+                    popped = live_back;
+                    break;
                 }
-                (park, drop)
             }
-            None => (stale, Vec::new()),
+            popped
+        } else {
+            Vec::new()
+        };
+        // An empty-target FL_STAY + Delete Flip with neither fresh components nor
+        // a parked plate to restore (e.g. `ノベルシステム\■リセット.lsb`) is a
+        // full-scene wipe and must also clear message-box subtrees such as custom
+        // menus containing a tooltip `MesNew`.
+        let full_clear =
+            targets.is_empty() && stay && delete && fresh.is_empty() && restore.is_empty();
+        let message_ui = if full_clear {
+            std::collections::HashSet::new()
+        } else {
+            self.scene.message_ui_names()
+        };
+        let shown = if targets.is_empty() && !full_clear {
+            self.plate_names()
+        } else {
+            self.scene.names()
+        };
+        restore.extend(
+            message_ui
+                .iter()
+                .filter(|name| {
+                    self.scene.on_back(name) && !flip_specified(&self.scene, name, targets)
+                })
+                .cloned(),
+        );
+        let park: Vec<String> = shown
+            .into_iter()
+            .filter(|name| {
+                full_clear
+                    || (!fresh_set.contains(name)
+                        && (self.scene.born(name) != frame
+                            || self.scene.was_presented(name)
+                            || (!stay
+                                && !targets.is_empty()
+                                && flip_specified(&self.scene, name, targets))))
+            })
+            .filter(|name| {
+                let selected = flip_specified(&self.scene, name, targets);
+                let keep_message_ui = message_ui.contains(name) && !selected;
+                !keep_message_ui && if stay { !selected } else { selected }
+            })
+            .collect();
+        let scrap: Vec<String> = if delete {
+            self.visual_names()
+                .into_iter()
+                .filter(|name| {
+                    let keep_message_ui =
+                        message_ui.contains(name) && !flip_specified(&self.scene, name, targets);
+                    !flip_specified(&self.scene, name, &restore)
+                        && !flip_specified(&self.scene, name, &fresh)
+                        && !keep_message_ui
+                        && (flip_specified(&self.scene, name, &park) || self.scene.on_back(name))
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
         let mut fade = park.clone();
-        if delete {
-            fade.extend(drop.iter().cloned());
-        }
-        let remember_base = self.base_plate.is_none() && !park.is_empty();
+        fade.extend(scrap.iter().cloned());
+        let fade_in = if fresh.is_empty() {
+            restore.clone()
+        } else {
+            fresh
+        };
         super::FlipPlan {
-            remember_base,
-            base_born: remember_base.then_some(frame),
             park,
-            restore: Vec::new(),
-            scrap: if delete { drop } else { Vec::new() },
-            fade_in: fresh,
+            restore,
+            scrap,
             fade,
-            fade_out: true,
+            fade_in,
         }
     }
 
     fn visual_names(&self) -> Vec<String> {
-        let keep = message_lineage(&self.scene);
         self.scene
             .live()
             .map(|object| object.name.clone())
-            .filter(|name| !keep.contains(name))
             .collect()
     }
 
     fn plate_names(&self) -> Vec<String> {
-        let keep = message_lineage(&self.scene);
+        let keep = self.scene.message_ui_names();
         self.scene
             .names()
             .into_iter()
@@ -347,10 +357,6 @@ impl Vm {
     }
 
     fn apply_flip_plan(&mut self, plan: super::FlipPlan) {
-        if plan.remember_base {
-            self.base_plate = Some(plan.park.iter().cloned().collect());
-            self.base_born = plan.base_born;
-        }
         if !plan.park.is_empty() {
             self.plates.push(plan.park.iter().cloned().collect());
             for name in &plan.park {
@@ -360,16 +366,49 @@ impl Vm {
         for name in &plan.restore {
             self.scene.unmark_back(name);
         }
-        // FL_OUT sin Delete: el objetivo queda en la superficie de atrás, no con ALPHA 0.
-        if plan.fade_out && plan.scrap.is_empty() && plan.park.is_empty() && plan.fade_in.is_empty()
-        {
-            for name in &plan.fade {
-                self.scene.mark_back(name);
-            }
+        let scrap: std::collections::HashSet<String> = plan
+            .scrap
+            .iter()
+            .filter(|name| self.scene.contains(name))
+            .cloned()
+            .collect();
+        let detach: Vec<(String, f64, f64)> = self
+            .scene
+            .live()
+            .filter(|object| {
+                !scrap.contains(&object.name) && scrap.contains(&object.str(Prop::PARENT))
+            })
+            .map(|object| {
+                let (x, y) = self.scene.abs_pos(object);
+                (object.name.clone(), x, y)
+            })
+            .collect();
+        for (name, x, y) in detach {
+            self.scene
+                .set(&name, Prop::PARENT, Value::Str(String::new()));
+            self.scene
+                .set(&name, Prop::LEFT, Value::Int(x.round() as i64));
+            self.scene
+                .set(&name, Prop::TOP, Value::Int(y.round() as i64));
         }
-        for name in &plan.scrap {
-            self.scrap_component(name);
+        let removed = self.scene.delete_names_exact(&plan.scrap);
+        self.retire_objects(removed);
+        self.scene.reset_presented();
+        self.reapply_modal_menu();
+        let live_names: std::collections::HashSet<String> = self
+            .scene
+            .live()
+            .map(|object| object.name.clone())
+            .collect();
+        for plate in &mut self.plates {
+            plate.retain(|name| live_names.contains(name));
         }
+        self.plates.retain(|plate| !plate.is_empty());
+    }
+
+    fn advance_screen_cohort(&mut self) {
+        let next = self.scene.cohort().saturating_add(1);
+        self.scene.set_cohort(next);
     }
 
     /// Tras WaitUntil de un Flip: aplica el cambio de pantalla.
@@ -377,6 +416,7 @@ impl Vm {
         self.wipe_fade = None;
         if let Some(plan) = self.flip_plan.take() {
             self.apply_flip_plan(plan);
+            self.advance_screen_cohort();
         }
     }
 
@@ -403,43 +443,22 @@ impl Vm {
         self.history_formats.insert(name, target);
     }
 
-    /// CallHist: vuelca entradas del historial en el objeto de mensaje.
+    /// CallHist: vuelca entradas del historial en el objeto de mensaje con desplazamiento vertical.
     pub(crate) fn step_call_hist(&mut self, c: &Command) {
         let target = self.eval(c.expr("Target")).as_str();
-        let index = self.eval(c.expr("Index")).as_int().max(0) as usize;
-        let count = self.eval(c.expr("Count")).as_int();
+        let index = self.eval(c.expr("Index")).as_int().max(0);
+        let _count = self.eval(c.expr("Count")).as_int();
         let cut_break = self.eval_bool(c.expr("CutBreak"), false);
         let format_name = c
             .expr("FormatName")
             .map(|expr| eval(expr, self).as_str())
             .unwrap_or_default();
-        let entries: Vec<HistoryEntry> = self
-            .history
-            .iter()
-            .skip(index)
-            .take(count.max(0) as usize)
-            .cloned()
-            .collect();
-        let mut text = Vec::new();
-        let mut previous_page: Option<String> = None;
-        for (entry_index, entry) in entries.into_iter().enumerate() {
-            if entry_index > 0 {
-                text.push(TextItem::Newline);
-                if !cut_break
-                    && previous_page
-                        .as_deref()
-                        .is_some_and(|page| page != entry.page)
-                {
-                    text.push(TextItem::Newline);
-                }
-            }
-            text.extend(entry.text);
-            previous_page = Some(entry.page);
-        }
+        let text = self.build_history_items(cut_break);
         if self.scene.get(&target).is_some() {
             if let Some(obj) = self.scene.get_mut(&target) {
                 obj.text = text;
                 obj.shown = obj.text.len();
+                obj.scroll_y = index as i32;
                 obj.text_rev += 1;
             }
         } else {
@@ -454,5 +473,144 @@ impl Vm {
                 &format!("CallHist history format {format_name:?} is not registered"),
             );
         }
+    }
+
+    pub(crate) fn build_history_items(&self, cut_break: bool) -> Vec<TextItem> {
+        let mut text = Vec::new();
+        let mut previous_page: Option<&str> = None;
+        for (entry_index, entry) in self.history.iter().enumerate() {
+            if entry_index > 0 {
+                if !matches!(text.last(), Some(TextItem::Newline)) {
+                    text.push(TextItem::Newline);
+                }
+                if !cut_break
+                    && previous_page.is_some_and(|page| page != entry.page.as_str())
+                {
+                    text.push(TextItem::Newline);
+                }
+            }
+            text.extend(entry.text.iter().cloned());
+            previous_page = Some(entry.page.as_str());
+        }
+        text
+    }
+
+    /// Computes total rendered pixel height of the formatted history buffer (for `@HistoryCount`
+    /// and `GetHistoryCount(format_name)`).
+    pub(crate) fn history_pixel_height(&mut self, format_name: Option<&str>) -> i64 {
+        if self.history.is_empty() {
+            return 0;
+        }
+        let items = self.build_history_items(false);
+        let target_name = format_name
+            .and_then(|fmt| self.history_formats.get(fmt).cloned())
+            .or_else(|| {
+                self.scene
+                    .get("履歴用メッセージボックス")
+                    .map(|_| "履歴用メッセージボックス".to_string())
+            });
+        let (width, font_h, line_space, font_style, family) = if let Some(ref name) = target_name
+            && let Some(obj) = self.scene.get(name)
+        {
+            (
+                obj.int(Prop::WIDTH, 600).max(1) as f32,
+                obj.int(Prop::FONTHEIGHT, 24).max(1) as f32,
+                obj.int(Prop::LINESPACE, 0).max(0) as f32,
+                obj.int(Prop::FONTSTYLE, 0) as u8,
+                obj.str(Prop::FONTNAME),
+            )
+        } else {
+            let box_w = self
+                .lookup("履歴用ボックス幅")
+                .map(Value::as_int)
+                .filter(|&v| v > 16)
+                .map(|v| (v - 16) as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::WIDTH, 580).max(1) as f32)
+                })
+                .unwrap_or(580.0);
+            let fh = self
+                .lookup("履歴用フォントサイズ")
+                .map(Value::as_int)
+                .filter(|&v| v > 0)
+                .map(|v| v as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::FONTHEIGHT, 24).max(1) as f32)
+                })
+                .unwrap_or(24.0);
+            let ls = self
+                .lookup("履歴用行間")
+                .map(Value::as_int)
+                .filter(|&v| v >= 0)
+                .map(|v| v as f32)
+                .or_else(|| {
+                    self.scene
+                        .get("メッセージボックス")
+                        .map(|o| o.int(Prop::LINESPACE, 0).max(0) as f32)
+                })
+                .unwrap_or(0.0);
+            let fam = self
+                .scene
+                .get("メッセージボックス")
+                .map(|o| o.str(Prop::FONTNAME))
+                .unwrap_or_default();
+            (box_w, fh, ls, 0u8, fam)
+        };
+        let mut images = std::collections::HashMap::new();
+        for item in &items {
+            if let TextItem::Image { source, .. } = item
+                && let Some(crate::assets::Asset::Image(image)) = self.assets.try_get(source)
+            {
+                images.insert(source.clone(), image);
+            }
+        }
+        if let Some(renderer) = self.message_font(&family, font_h, font_style) {
+            let px = renderer.size_for_cell_height(font_h);
+            return i64::from(renderer.measure_total_height(
+                &items,
+                width,
+                px,
+                line_space,
+                font_style,
+                &images,
+            ));
+        }
+        // Fallback line count estimation when no font renderer is loaded
+        let mut lines = 1i64;
+        let mut cur_w = 0.0f64;
+        let step = f64::from(font_h + line_space).max(1.0);
+        for item in &items {
+            match item {
+                TextItem::Newline => {
+                    lines += 1;
+                    cur_w = 0.0;
+                }
+                TextItem::Char(s) => {
+                    let prepared = crate::text::prepare_display_text(s);
+                    for c in prepared.chars() {
+                        if c == '\r' {
+                            continue;
+                        }
+                        if c == '\n' {
+                            lines += 1;
+                            cur_w = 0.0;
+                            continue;
+                        }
+                        let cw = f64::from(font_h) * super::caption_char_width(c);
+                        if cur_w + cw > f64::from(width) && cur_w > 0.0 {
+                            lines += 1;
+                            cur_w = 0.0;
+                        }
+                        cur_w += cw;
+                    }
+                }
+                _ => {}
+            }
+        }
+        (lines as f64 * step).ceil() as i64
     }
 }

@@ -41,10 +41,18 @@ fn buried_button(spots: &[HitSpot], except: &str) -> String {
     note
 }
 
-fn pointer_box(assets: &crate::assets::Assets, object: &crate::scene::Obj) -> (f64, f64) {
+fn pointer_box(vm: &Vm, object: &crate::scene::Obj) -> (f64, f64) {
     let intrinsic = match object.kind {
         Kind::Image | Kind::Button | Kind::Tile => {
-            slider::source_pixel_size(assets, &object.str(Prop::SOURCE))
+            let src = object.str(Prop::SOURCE);
+            slider::source_pixel_size(&vm.assets, &src)
+                .or_else(|| vm.savescreen_layout(&src))
+                .or_else(|| vm.vfs_image(&src).map(|img| (img.w, img.h)))
+        }
+        Kind::Caption => {
+            let w = vm.get_prop(&object.name, Prop::WIDTH).as_int().max(0) as u32;
+            let h = vm.get_prop(&object.name, Prop::HEIGHT).as_int().max(0) as u32;
+            (w > 0 && h > 0).then_some((w, h))
         }
         _ => None,
     };
@@ -85,7 +93,6 @@ impl Vm {
                 self.fire(&n, Prop::ONMAPIN, p);
             }
         }
-        let assets = Arc::clone(&self.assets);
         let hovered = self
             .scene
             .draw_order()
@@ -95,7 +102,11 @@ impl Vm {
                 let listens = matches!(object.kind, Kind::Button | Kind::Slider)
                     || object
                         .get(Prop::ONMOUSEIN)
-                        .is_some_and(|v| !v.as_str().trim().is_empty());
+                        .is_some_and(|v| !v.as_str().trim().is_empty())
+                    || object
+                        .get(Prop::HOVERSOURCE)
+                        .is_some_and(|v| !v.as_str().trim().is_empty())
+                    || self.image_maps.contains_key(&object.name);
                 if !listens
                     || object.ignores_mouse(crate::scene::MouseHit::Hover)
                     || !self.scene.effective_visible(object)
@@ -105,15 +116,28 @@ impl Vm {
                 let (left, top, width, height) = if object.kind == Kind::Slider {
                     self.slider_bounds(object)
                 } else {
-                    let (width, height) = pointer_box(&assets, object);
+                    let (width, height) = pointer_box(self, object);
                     self.scene.placed_rect(object, width, height)
                 };
-                width > 0.0
+                if !(width > 0.0
                     && height > 0.0
                     && x >= left
                     && y >= top
                     && x < left + width
-                    && y < top + height
+                    && y < top + height)
+                {
+                    return false;
+                }
+                if let Some(map) = self.image_maps.get(&object.name) {
+                    let (base_w, base_h) = pointer_box(self, object);
+                    if map.fits_in_local_bounds(base_w, base_h) {
+                        let (zx, zy) = object.zoom_xy();
+                        let lx = (x - left) / zx.max(1e-6);
+                        let ly = (y - top) / zy.max(1e-6);
+                        return map.hit_test(lx, ly).is_some();
+                    }
+                }
+                true
             })
             .map(|object| object.name.clone());
         if hovered != self.hovered_object {
@@ -125,8 +149,134 @@ impl Vm {
             }
             self.hovered_object = hovered;
         }
+        // Update `.imp` hotspot area hover (ONMAPIN / ONMAPOUT) for MapImgNew objects.
+        let map_names: Vec<String> = self.image_maps.keys().cloned().collect();
+        for name in map_names {
+            let now_area = self.image_map_hit_area(&name, x, y);
+            let prev_idx = self.image_map_hover.get(&name).copied();
+            let now_idx = now_area.as_ref().map(|(idx, _)| *idx);
+            if now_idx == prev_idx {
+                continue;
+            }
+            if let Some(old_idx) = prev_idx {
+                self.image_map_hover.remove(&name);
+                let old_name = self
+                    .image_maps
+                    .get(&name)
+                    .and_then(|m| m.areas.get(old_idx))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_default();
+                self.fire(
+                    &name,
+                    Prop::ONMAPOUT,
+                    vec![Value::Str(old_name), Value::Int(old_idx as i64)],
+                );
+            }
+            if let Some((idx, area_name)) = now_area {
+                self.image_map_hover.insert(name.clone(), idx);
+                self.fire(
+                    &name,
+                    Prop::ONMAPIN,
+                    vec![Value::Str(area_name), Value::Int(idx as i64)],
+                );
+            }
+        }
         if let Some(name) = self.slider_drag.clone() {
             self.set_slider_from_pointer(&name, x, y);
+        }
+    }
+
+    /// Returns `(area_index, area_name)` when `(x, y)` hits an `.imp` region on `name`.
+    pub(crate) fn image_map_hit_area(&self, name: &str, x: f64, y: f64) -> Option<(usize, String)> {
+        let map = self.image_maps.get(name)?;
+        let object = self.scene.get(name)?;
+        if object.ignores_mouse(crate::scene::MouseHit::Hover)
+            || !self.scene.effective_visible(object)
+        {
+            return None;
+        }
+        let (base_w, base_h) = pointer_box(self, object);
+        let (left, top, width, height) = self.scene.placed_rect(object, base_w, base_h);
+        if !(width > 0.0
+            && height > 0.0
+            && x >= left
+            && y >= top
+            && x < left + width
+            && y < top + height)
+        {
+            return None;
+        }
+        let (zx, zy) = object.zoom_xy();
+        let lx = (x - left) / zx.max(1e-6);
+        let ly = (y - top) / zy.max(1e-6);
+        if let Some((idx, area_name)) = map.hit_test(lx, ly) {
+            return Some((idx, area_name.to_string()));
+        }
+        if !map.fits_in_local_bounds(base_w, base_h) {
+            // Template/canvas-coordinate `.imp` (e.g. Shigetsu scenario map): try parent-relative
+            // coords first, then fall back to single-area hotspot when pointer is inside the rect.
+            let parent_name = object.str(Prop::PARENT);
+            if let Some(parent) = self.scene.get(&parent_name) {
+                let (px, py) = self.scene.abs_pos(parent);
+                if let Some((idx, area_name)) = map.hit_test(x - px, y - py) {
+                    return Some((idx, area_name.to_string()));
+                }
+            }
+            if map.areas.len() == 1 {
+                return Some((0, map.areas[0].name.clone()));
+            }
+        }
+        None
+    }
+
+    /// Dispatches `Prop::ONWHEELUP` / `Prop::ONWHEELDOWN` on the topmost visible
+    /// hit object under `(x, y)` (falling back to `ROOT`), honoring `IGNOREMOUSE`.
+    pub fn wheel_at(&mut self, x: f64, y: f64, up: bool, down: bool) {
+        if self.modal_menu_interactive() {
+            return;
+        }
+        let mut props = Vec::new();
+        if up {
+            props.push(Prop::ONWHEELUP);
+        }
+        if down {
+            props.push(Prop::ONWHEELDOWN);
+        }
+        for prop in props {
+            let target = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .rev()
+                .find(|object| {
+                    let has_handler = object
+                        .get(prop)
+                        .is_some_and(|v| !v.as_str().trim().is_empty());
+                    if !has_handler
+                        || object.ignores_mouse(crate::scene::MouseHit::Hover)
+                        || !self.scene.effective_visible(object)
+                    {
+                        return false;
+                    }
+                    let (left, top, width, height) = if object.kind == Kind::Slider {
+                        self.slider_bounds(object)
+                    } else {
+                        let (width, height) = pointer_box(self, object);
+                        self.scene.placed_rect(object, width, height)
+                    };
+                    width > 0.0
+                        && height > 0.0
+                        && x >= left
+                        && y >= top
+                        && x < left + width
+                        && y < top + height
+                })
+                .map(|object| object.name.clone());
+            if let Some(name) = target {
+                self.fire(&name, prop, vec![]);
+            } else {
+                self.fire(ROOT, prop, vec![]);
+            }
         }
     }
 
@@ -144,25 +294,25 @@ impl Vm {
     /// Qué haría `click()` con el texto o la espera, sin ejecutarlo.
     fn click_advance(&self) -> &'static str {
         if self.scene.live().any(|object| {
-            object
-                .play
-                .as_ref()
-                .is_some_and(|play| play.pos < play.cur.len())
+            self.message_box_accepts_click(object)
+                && object
+                    .play
+                    .as_ref()
+                    .is_some_and(|play| play.pos < play.cur.len())
         }) {
             return "reveal";
         }
-        if self
-            .scene
-            .live()
-            .any(|object| object.play.as_ref().is_some_and(|play| play.waiting_click))
-        {
+        if self.scene.live().any(|object| {
+            self.message_box_accepts_click(object)
+                && object.play.as_ref().is_some_and(|play| play.waiting_click)
+        }) {
             return "page";
         }
         if self.scene.live().any(|object| {
-            object
-                .play
-                .as_ref()
-                .is_some_and(|play| play.click_skips_wait && play.wait_for.is_some())
+            self.message_box_accepts_click(object)
+                && object.play.as_ref().is_some_and(|play| {
+                    play.click_skips_wait && (play.wait_for.is_some() || play.next > self.now)
+                })
         }) {
             return "skip-wait";
         }
@@ -179,6 +329,29 @@ impl Vm {
             return "skip-wait";
         }
         "none"
+    }
+
+    /// True when a visible message box is waiting on a page/pause cursor and its
+    /// `ONIDLE` (`アイドル時.lsb`) will natively consume `@LClick` or `@KeyClick[13]` to advance.
+    pub(crate) fn idle_handles_key_page_click(&self) -> bool {
+        if self.click_advance() != "page" {
+            return false;
+        }
+        if self.scene.get("メッセージカーソル").is_none() {
+            return false;
+        }
+        self.scene.draw_order().into_iter().any(|object| {
+            object.kind == Kind::Message
+                && self.message_box_accepts_click(object)
+                && object.play.as_ref().is_some_and(|play| play.waiting_click)
+                && object
+                    .get(Prop::ONIDLE)
+                    .is_some_and(|value| !value.as_str().trim().is_empty())
+        })
+    }
+
+    fn idle_handles_page_click(&self) -> bool {
+        self.mouse_left_click && self.idle_handles_key_page_click()
     }
 
     /// Comando del script de escena (no el bucle del cuadro de mensaje) y si el menú de elección existe.
@@ -240,7 +413,6 @@ impl Vm {
 
     fn objects_under_pointer(
         &self,
-        assets: &Assets,
         x: f64,
         y: f64,
         hit: crate::scene::MouseHit,
@@ -254,7 +426,7 @@ impl Vm {
                 if !self.scene.effective_visible(object) {
                     return None;
                 }
-                let (width, height) = pointer_box(assets, object);
+                let (width, height) = pointer_box(self, object);
                 let (left, top, width, height) = self.scene.placed_rect(object, width, height);
                 if !(width > 0.0
                     && height > 0.0
@@ -351,7 +523,6 @@ impl Vm {
 
     /// Clic (izquierdo o derecho) en coordenadas lógicas: manejadores de objeto o avance.
     pub fn click_at(&mut self, x: f64, y: f64, right: bool) {
-        let assets = Arc::clone(&self.assets);
         if right {
             let modal_menu = match &self.state {
                 State::Menu { name, .. } => Some(name.clone()),
@@ -369,7 +540,7 @@ impl Vm {
                         {
                             return false;
                         }
-                        let (width, height) = pointer_box(&assets, o);
+                        let (width, height) = pointer_box(self, o);
                         let (left, top, width, height) = self.scene.placed_rect(o, width, height);
                         x >= left && y >= top && x < left + width && y < top + height
                     })
@@ -418,7 +589,6 @@ impl Vm {
                 self.log_click(x, y, false, &name, kind, "drag", false, "");
                 return;
             }
-            self.focus_edit_at(x, y);
         }
         let props: &[u8] = if right {
             &[Prop::ONRBTNUP, Prop::ONRBTNDOWN]
@@ -430,7 +600,9 @@ impl Vm {
                 Prop::ONNOTIFY,
             ]
         };
-        let menu_hit = (!right).then(|| self.prevmenu_hit(x, y)).flatten();
+        let menu_hit = (!right)
+            .then(|| self.prevmenu_hit_for_click(x, y))
+            .flatten();
         let menu_key = menu_hit.as_ref().and_then(|(name, _)| {
             self.scene
                 .get(name)
@@ -443,10 +615,59 @@ impl Vm {
         };
         let object_hit = self
             .scene
-            .hit_handler_with(x, y, props, mouse_hit, |object| {
-                pointer_box(&assets, object)
-            })
+            .hit_handler_with(x, y, props, mouse_hit, |object| pointer_box(self, object))
             .map(|o| (o.name.clone(), (o.int(Prop::PRIORITY, 0), o.seq)));
+        if !right {
+            let order: Vec<String> = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .map(|o| o.name.clone())
+                .collect();
+            let z_index = |name: &str| order.iter().position(|n| n == name).unwrap_or(0);
+            let edit_hit = self
+                .scene
+                .draw_order()
+                .into_iter()
+                .rev()
+                .find(|o| {
+                    if o.kind != Kind::Edit
+                        || o.ignores_mouse(crate::scene::MouseHit::Left)
+                        || !self.scene.effective_visible(o)
+                    {
+                        return false;
+                    }
+                    let (left, top) = self.scene.abs_pos(o);
+                    let (width, height) =
+                        (o.int(Prop::WIDTH, 0) as f64, o.int(Prop::HEIGHT, 0) as f64);
+                    x >= left && y >= top && x < left + width && y < top + height
+                })
+                .map(|o| o.name.clone());
+            if let Some(edit_name) = edit_hit
+                && menu_hit
+                    .as_ref()
+                    .is_none_or(|(mn, _)| z_index(&edit_name) >= z_index(mn))
+                && object_hit
+                    .as_ref()
+                    .is_none_or(|(oname, _)| z_index(&edit_name) > z_index(oname) || oname == &edit_name)
+            {
+                self.focus_edit_at(x, y);
+                let has_mouse_handler = self.scene.get(&edit_name).is_some_and(|o| {
+                    [Prop::ONLBTNUP, Prop::ONLBTNDOWN]
+                        .iter()
+                        .any(|p| o.get(*p).is_some_and(|v| !v.as_str().trim().is_empty()))
+                });
+                if !has_mouse_handler {
+                    self.mouse_left_click = false;
+                    let kind = self.object_kind_name(&edit_name);
+                    self.log_click(x, y, false, &edit_name, kind, "focus-edit", false, "");
+                    return;
+                }
+            } else if !self.active_component.is_empty() {
+                let old = std::mem::take(&mut self.active_component);
+                self.fire(&old, Prop::ONFOCUSOUT, vec![]);
+            }
+        }
 
         if let Some((n, i)) = menu_hit
             && menu_key.is_some_and(|menu_key| {
@@ -455,8 +676,14 @@ impl Vm {
                     .is_none_or(|(_, object_key)| menu_key >= *object_key)
             })
         {
-            // selección: ONSELECT y, al terminar (sin animación de selección), ONPLAYEND
             let bname = self.prevmenus[&n].buttons[i].name.clone();
+            if !self.prevmenu_item_enabled(&n, i, &bname) {
+                self.mouse_left_click = false;
+                let kind = self.object_kind_name(&n);
+                self.log_click(x, y, false, &n, kind, "disabled", false, &bname);
+                return;
+            }
+            // selección: ONSELECT y, al terminar (sin animación de selección), ONPLAYEND
             let group = self.prevmenus[&n].buttons[i].group;
             log::debug!("PrevMenu {n}: selected button {i} group {group}");
             // Grupo distinto de 0: el motor alterna SELECTED antes del ONSELECT
@@ -516,7 +743,7 @@ impl Vm {
             return;
         }
         if let Some((name, _)) = object_hit {
-            let spots = self.objects_under_pointer(&assets, x, y, mouse_hit, props);
+            let spots = self.objects_under_pointer(x, y, mouse_hit, props);
             let buried = if self
                 .scene
                 .get(&name)
@@ -535,6 +762,11 @@ impl Vm {
                     .is_some_and(|o| o.kind == Kind::Message)
                 && self.wants_click()
             {
+                if self.idle_handles_page_click() {
+                    let kind = self.object_kind_name(&name);
+                    self.log_click(x, y, false, &name, kind, "idle-advance", true, &buried);
+                    return;
+                }
                 // El avance lo hace el clic del motor. Si también queda @LClick,
                 // el ONIDLE del cuadro (アイドル時) vuelve a avanzar la misma página.
                 self.mouse_left_click = false;
@@ -586,6 +818,9 @@ impl Vm {
                         false,
                         &extra.join(" "),
                     );
+                    if !right {
+                        self.mouse_left_click = false;
+                    }
                     fired = true;
                     break;
                 }
@@ -628,10 +863,15 @@ impl Vm {
             }
             return;
         }
+        if !right && self.idle_handles_page_click() {
+            let spots = self.objects_under_pointer(x, y, mouse_hit, props);
+            self.log_unhandled_click(x, y, right, &spots);
+            return;
+        }
         if !right && self.wants_click() {
             self.mouse_left_click = false;
         }
-        let spots = self.objects_under_pointer(&assets, x, y, mouse_hit, props);
+        let spots = self.objects_under_pointer(x, y, mouse_hit, props);
         self.log_unhandled_click(x, y, right, &spots);
         if !right {
             self.click();

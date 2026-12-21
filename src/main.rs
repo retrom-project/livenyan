@@ -236,6 +236,7 @@ fn real_main(cli: Cli, t0: Instant) -> Result<(), String> {
     } else {
         vm.save_dir = game.save_dir();
     }
+    vm.load_persisted_status();
     if cli.trace {
         return trace(vm, cli.steps, t0);
     }

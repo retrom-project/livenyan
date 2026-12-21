@@ -1,9 +1,13 @@
 use super::*;
 
 impl Vm {
+    pub fn is_vfs_image_source(src: &str) -> bool {
+        strip_vfs_prefix(src, "mem:").is_some() || strip_vfs_prefix(src, "save:").is_some()
+    }
+
     /// Imagen desde `mem:` / `save:` si el SOURCE no está en el archivo del juego.
     pub fn vfs_image(&self, src: &str) -> Option<std::sync::Arc<crate::gal::Image>> {
-        if strip_vfs_prefix(src, "mem:").is_none() && strip_vfs_prefix(src, "save:").is_none() {
+        if !Self::is_vfs_image_source(src) {
             return None;
         }
         if let Some(img) = self.vfs_image_cache.borrow().get(src) {
@@ -17,9 +21,9 @@ impl Vm {
         Some(img)
     }
 
-    /// ¿Hay un SaveScreen esperando readback de la escena?
-    pub fn take_pending_savescreen(&mut self) -> Option<SaveScreenRequest> {
-        self.pending_savescreen.take()
+    /// Pedidos de SaveScreen que esperan readback de la escena.
+    pub fn take_pending_savescreen(&mut self) -> Vec<SaveScreenRequest> {
+        std::mem::take(&mut self.pending_savescreen)
     }
 
     /// Completa un SaveScreen diferido con RGBA recién leído del target de escena.
@@ -33,21 +37,11 @@ impl Vm {
         if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
             return false;
         }
-        self.screen_rgba = Some((w, h, rgba));
-        self.apply_savescreen(req)
+        self.apply_savescreen(req, w, h, &rgba)
     }
 
-    /// Solo tests / inyección: deja un frame en CPU sin pasar por SDL.
-    #[cfg(test)]
-    pub fn set_screen_rgba(&mut self, w: u32, h: u32, rgba: Vec<u8>) {
-        if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
-            return;
-        }
-        self.screen_rgba = Some((w, h, rgba));
-    }
-
-    /// calc.html SaveScreen. Si ya hay captura CPU, escribe ya; si no, encola readback
-    /// una sola vez tras el render (**interpretación**: TRUE = se cumplirá este frame).
+    /// calc.html SaveScreen. Pide un readback nuevo del último target presentado.
+    /// Nunca reutiliza una captura CPU anterior.
     pub(super) fn save_screen(&mut self, a: &[Value]) -> bool {
         let path = a.first().map(Value::as_str).unwrap_or_default();
         if path.is_empty() {
@@ -55,31 +49,73 @@ impl Vm {
         }
         let rw = a.get(1).map(|v| v.as_int()).unwrap_or(0).max(0) as u32;
         let rh = a.get(2).map(|v| v.as_int()).unwrap_or(0).max(0) as u32;
-        // ④ back buffer / ⑤ delete: un solo buffer lógico (**no confirmado** / omitido).
-        let req = SaveScreenRequest {
+        if let Some(name) = strip_vfs_prefix(&path, "mem:") {
+            self.mem_files
+                .retain(|key, _| !key.eq_ignore_ascii_case(name));
+            self.vfs_image_cache.borrow_mut().retain(|cached, _| {
+                strip_vfs_prefix(cached, "mem:")
+                    .is_none_or(|cached_name| !cached_name.eq_ignore_ascii_case(name))
+            });
+        }
+        let layout = if rw > 0 && rh > 0 {
+            (rw, rh)
+        } else {
+            self.opts.screen
+        };
+        let is_root_parked = |name: &str| {
+            let mut cur = name.to_string();
+            for _ in 0..64 {
+                let Some(obj) = self.scene.get(&cur) else {
+                    break;
+                };
+                let parent = obj.str(Prop::PARENT);
+                if parent == ROOT {
+                    return true;
+                }
+                if parent.is_empty() {
+                    break;
+                }
+                cur = parent;
+            }
+            false
+        };
+        let visible_names: HashSet<String> = self
+            .scene
+            .draw_order()
+            .into_iter()
+            .filter(|o| self.scene.effective_visible(o) && !is_root_parked(&o.name))
+            .map(|o| o.name.clone())
+            .collect();
+        self.vfs_layout.insert(path.clone(), layout);
+        self.pending_savescreen.push(SaveScreenRequest {
             path,
             resample_w: rw,
             resample_h: rh,
-        };
-        if self.screen_rgba.is_some() {
-            return self.apply_savescreen(&req);
-        }
-        self.pending_savescreen = Some(req);
+            visible_names,
+        });
         true
     }
 
-    fn apply_savescreen(&mut self, req: &SaveScreenRequest) -> bool {
-        let Some((sw, sh, rgba)) = self.screen_rgba.as_ref() else {
-            return false;
-        };
+    /// Layout lógico para que una textura SaveScreen a tamaño del target siga ocupando
+    /// las coordenadas de presentación del objeto.
+    pub fn savescreen_layout(&self, src: &str) -> Option<(u32, u32)> {
+        self.vfs_layout.get(src).copied().or_else(|| {
+            self.vfs_layout
+                .iter()
+                .find(|(path, _)| path.eq_ignore_ascii_case(src))
+                .map(|(_, size)| *size)
+        })
+    }
+
+    fn apply_savescreen(&mut self, req: &SaveScreenRequest, sw: u32, sh: u32, rgba: &[u8]) -> bool {
         let (w, h, pixels) = if req.resample_w > 0 && req.resample_h > 0 {
             (
                 req.resample_w,
                 req.resample_h,
-                resample_nearest(rgba, *sw, *sh, req.resample_w, req.resample_h),
+                resample_nearest(rgba, sw, sh, req.resample_w, req.resample_h),
             )
         } else {
-            (*sw, *sh, rgba.clone())
+            (sw, sh, rgba.to_vec())
         };
         // Encode zlib es barato frente al readback; se puede mover a worker después.
         let gal = match crate::gal::encode_galex_rgba(w, h, &pixels) {
@@ -91,6 +127,12 @@ impl Vm {
         };
         let ok = write_vfs_bytes(self, &req.path, &gal);
         if ok {
+            let layout = if req.resample_w > 0 && req.resample_h > 0 {
+                (req.resample_w, req.resample_h)
+            } else {
+                self.opts.screen
+            };
+            self.vfs_layout.insert(req.path.clone(), layout);
             self.vfs_image_cache.borrow_mut().remove(&req.path);
         }
         ok

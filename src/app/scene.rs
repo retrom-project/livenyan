@@ -546,6 +546,11 @@ fn draw_edit_text(
     };
     let width = o.int(Prop::WIDTH, 0).max(1) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(1) as u32;
+    if let Some(bg) = o.get(Prop::COLOR).map(Value::as_int).filter(|c| *c >= 0) {
+        let [r, g, b, _] = tcolor(bg, 255);
+        canvas.set_draw_color(Color::RGBA(r, g, b, alpha));
+        let _ = canvas.fill_rect(FRect::new(x as f32, y as f32, width as f32, height as f32));
+    }
     let text = o.str(Prop::TEXT);
     let px = o
         .get(Prop::FONTHEIGHT)
@@ -567,7 +572,14 @@ fn draw_edit_text(
     if stale {
         let items: Vec<TextItem> = text
             .chars()
-            .map(|c| TextItem::Char(c.to_string()))
+            .filter(|c| *c != '\r')
+            .map(|c| {
+                if c == '\n' {
+                    TextItem::Newline
+                } else {
+                    TextItem::Char(c.to_string())
+                }
+            })
             .collect();
         let img = font.render(&items, raster.w, raster.h, raster.px, color, false);
         if let Some(texture) = upload(tc, img.w, img.h, &img.rgba, raster.filter) {
@@ -584,8 +596,9 @@ fn draw_edit_text(
     }
     if focused {
         let caret_x = x as f32 + o.int(Prop::CARETX, 0).clamp(0, width as i64) as f32;
+        let caret_h = (px * 1.2).min(height as f32).max(1.0);
         canvas.set_draw_color(Color::RGBA(color[0], color[1], color[2], alpha));
-        let _ = canvas.fill_rect(FRect::new(caret_x, y as f32, 1.0, height as f32));
+        let _ = canvas.fill_rect(FRect::new(caret_x, y as f32, 1.0, caret_h));
     }
     "edit"
 }
@@ -607,15 +620,6 @@ fn draw_caption_text(
         return "empty caption";
     }
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        if loaded.is_none() {
-            log::warn!(
-                "no font match for caption font family {family:?}; using configured fallback"
-            );
-        }
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let width = o.int(Prop::WIDTH, 0).max(0) as u32;
     let height = o.int(Prop::HEIGHT, 0).max(0) as u32;
     let font_height = o
@@ -623,6 +627,26 @@ fn draw_caption_text(
         .map(Value::as_f64)
         .filter(|v| *v > 0.0)
         .unwrap_or(24.0) as f32;
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        if loaded.is_none() {
+            log::warn!(
+                "no font match for caption font family {family:?}; using configured fallback"
+            );
+        }
+        gfx.menu_fonts.insert(key.clone(), loaded);
+    }
     let bounds = (
         if width > 0 {
             width
@@ -668,11 +692,9 @@ fn draw_caption_text(
             })
             .collect();
         let rendered = {
-            let selected = if !family.is_empty() {
-                gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-            } else {
-                None
-            };
+            let selected = font_key
+                .as_ref()
+                .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
             let selected = selected.or(font);
             selected.map(|renderer| {
                 let px = renderer.size_for_cell_height(font_height);
@@ -741,18 +763,29 @@ fn draw_message_text(
         return "empty text";
     }
     let family = o.str(Prop::FONTNAME);
-    if !family.is_empty() && !gfx.menu_fonts.contains_key(&family) {
-        let loaded = TextRenderer::load_family(&family, &gfx.pixel_fonts, None);
-        if loaded.is_none() {
-            log::warn!("no font match for message font {family:?}; using configured fallback");
-        }
-        gfx.menu_fonts.insert(family.clone(), loaded);
-    }
     let font_height = o
         .get(Prop::FONTHEIGHT)
         .map(|v| v.as_f64() as f32)
         .filter(|v| *v > 4.0)
         .unwrap_or(cfg.text.size);
+    let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
+    let font_key = (!family.is_empty())
+        .then(|| FontCacheKey::for_request(&family, font_height, font_style, &gfx.pixel_fonts));
+    if let Some(key) = font_key.as_ref()
+        && !gfx.menu_fonts.contains_key(key)
+    {
+        let loaded = TextRenderer::load_family_for_size(
+            &family,
+            font_height,
+            font_style,
+            &gfx.pixel_fonts,
+            None,
+        );
+        if loaded.is_none() {
+            log::warn!("no font match for message font {family:?}; using configured fallback");
+        }
+        gfx.menu_fonts.insert(key.clone(), loaded);
+    }
     let mut color = o
         .get(Prop::FONTCOLOR)
         .map(|v| tcolor(v.as_int(), 255))
@@ -807,11 +840,9 @@ fn draw_message_text(
                 _ => None,
             })
             .collect();
-        let selected = if !family.is_empty() {
-            gfx.menu_fonts.get_mut(&family).and_then(Option::as_mut)
-        } else {
-            None
-        };
+        let selected = font_key
+            .as_ref()
+            .and_then(|key| gfx.menu_fonts.get_mut(key).and_then(Option::as_mut));
         let renderer = selected.unwrap_or(font);
         // FONTHEIGHT = "フォントの高さ" (docs/livenovel/text.html); unidades exactas no confirmadas.
         let px = renderer.size_for_cell_height(font_height);
@@ -1395,9 +1426,8 @@ pub(super) fn draw_scene(
                     .as_ref()
                     .and_then(|key| gfx.images.get(key))
                     .map(|(_, w, h)| (*w, *h));
-                let bar_part = SliderPart::new(bar_size, 2, horizontal);
-                let thumb_part = SliderPart::new(thumb_size, 3, horizontal);
-                let button_part = SliderPart::new(button_size, 6, horizontal);
+                let (bar_part, thumb_part, button_part) =
+                    SliderPart::parts(bar_size, thumb_size, button_size, horizontal);
                 let size = slider_size(ow, oh, horizontal, bar_part, thumb_part, button_part);
                 let (width, height) = (size.width, size.height);
                 if width == 0 || height == 0 {

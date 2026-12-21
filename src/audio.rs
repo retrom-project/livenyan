@@ -155,6 +155,18 @@ impl Audio {
         }
     }
 
+    pub fn set_volume(&mut self, channel: &str, volume: f32) {
+        let clamped = bounded_gain(volume);
+        for p in &mut self.pending {
+            if p.channel == channel {
+                p.volume = clamped;
+            }
+        }
+        if let Some(chan) = self.chans.get_mut(channel) {
+            chan.base_gain = bounded_gain(clamped * self.master);
+        }
+    }
+
     /// Arranca reproducciones decodificadas y mantiene al menos un clip en los bucles.
     pub fn update(&mut self, assets: &Assets) {
         let mut still = vec![];

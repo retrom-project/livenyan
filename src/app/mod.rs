@@ -14,7 +14,7 @@ use crate::scene::{
     Kind, Obj, Scene, TextItem, menu_line_height, menu_visible_range, native_menu_size,
 };
 use crate::slider::{SliderPart, slider_size};
-use crate::text::{TextRenderer, tcolor};
+use crate::text::{FontCacheKey, TextRenderer, tcolor};
 use crate::vm::{Event as VmEvent, Vm};
 use sdl3::event::{Event, WindowEvent};
 use sdl3::keyboard::Mod;
@@ -52,7 +52,7 @@ struct Gfx {
     texts: HashMap<String, (u64, usize, Texture)>,
     debug_labels: HashMap<String, (String, Texture, u32, u32)>,
     menu_animation_starts: HashMap<String, f64>,
-    menu_fonts: HashMap<String, Option<TextRenderer>>,
+    menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     pixel_fonts: Arc<PixelFontCatalog>,
     toolbar_texts: HashMap<String, (usize, Texture)>,
     crossfade_safety: HashMap<String, bool>,
@@ -927,6 +927,11 @@ pub fn run(
                         a.fade_out(&channel, duration_ms)
                     }
                 }
+                VmEvent::SetSoundVolume { channel, volume } => {
+                    if let Some(a) = audio.as_mut() {
+                        a.set_volume(&channel, volume)
+                    }
+                }
             }
         }
         if let Some(a) = audio.as_mut() {
@@ -942,7 +947,7 @@ pub fn run(
         let mut drawn = Vec::new();
         let mut ordered_objects: Vec<Obj> = vm.scene.draw_order().into_iter().cloned().collect();
         vm.append_wipe_incoming(&mut ordered_objects);
-        let savescreen_req = vm.take_pending_savescreen();
+        let savescreen_reqs = vm.take_pending_savescreen();
         let output_pixels = canvas.window().size_in_pixels();
         let target = scene_target_size(present_scale.external_upscale(), output_pixels, (lw, lh));
         if scene_frame.query().width != target.0 || scene_frame.query().height != target.1 {
@@ -968,7 +973,7 @@ pub fn run(
         );
         if scene_images_ready(&assets, &vm, &ordered_objects) {
             let mut captured_rgba: Option<Vec<u8>> = None;
-            let need_capture = savescreen_req.is_some();
+            let need_capture = !savescreen_reqs.is_empty();
             canvas
                 .with_texture_canvas(&mut scene_frame, |scene_canvas| {
                     if let Err(error) = scene_canvas.set_logical_size(
@@ -1050,16 +1055,28 @@ pub fn run(
                     }
                 })
                 .map_err(|e| format!("cannot render scene frame: {e}"))?;
-            if let (Some(req), Some(rgba)) = (savescreen_req, captured_rgba) {
-                let path = req.path.clone();
-                if !vm.complete_savescreen(&req, lw, lh, rgba) {
-                    log::warn!("SaveScreen: failed to write {path:?}");
+            if !savescreen_reqs.is_empty()
+                && let Some(rgba) = captured_rgba
+            {
+                for req in savescreen_reqs {
+                    let path = req.path.clone();
+                    if !vm.complete_savescreen(&req, lw, lh, rgba.clone()) {
+                        log::warn!("SaveScreen: failed to write {path:?}");
+                    }
                 }
             }
+            let presented_names: Vec<String> = drawn
+                .iter()
+                .filter(|object| {
+                    object.status == "drawn" || object.status == "debug layout"
+                })
+                .map(|object| object.name.clone())
+                .collect();
+            vm.scene.mark_presented(&presented_names);
             scene_frame_ready = true;
-        } else if let Some(req) = savescreen_req {
+        } else if !savescreen_reqs.is_empty() {
             // Escena aún sin texturas: reencolar para el próximo frame listo.
-            vm.pending_savescreen = Some(req);
+            vm.pending_savescreen.extend(savescreen_reqs);
         }
         let scene_render_ms = scene_render_started.elapsed().as_secs_f64() * 1000.0;
         let toolbar_visible = snapshot.is_none()

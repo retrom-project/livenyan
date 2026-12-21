@@ -8,6 +8,90 @@ use std::ops::Range;
 /// Nombre de la capa raíz (pantalla) en LiveMaker: el carácter 0x01.
 pub const ROOT: &str = "\u{1}";
 
+/// LiveMaker `TLiveLayerType` (`LT_*`) component type ordinals used by `ListCompo`,
+/// `CreateObject`, and `Prop::COMPOTYPE` (primary source: LiveMaker3 runtime RTTI &
+/// `docs/livenovel/calc.html`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LayerType {
+    None = 0,
+    Audio = 1,
+    Box = 2,
+    Button = 3,
+    Cinema = 4,
+    Edit = 5,
+    Fire = 6,
+    Http = 7,
+    Images = 8,
+    Label = 9,
+    Map = 10,
+    Memo = 11,
+    Menu = 12,
+    Mes = 13,
+    Particle = 14,
+    Timer = 15,
+    Video = 16,
+    Sound = 17,
+    MapImg = 18,
+    Wave = 19,
+    Tile = 20,
+    Slider = 21,
+    Scrollbar = 22,
+    Gauge = 23,
+    CgLabel = 24,
+    PrevMenu = 25,
+    PropMotion = 26,
+    Cabinet = 27,
+}
+
+impl LayerType {
+    pub fn from_cmd(c: u8) -> u8 {
+        match CmdType::from(c) {
+            CmdType::BoxNew => Self::Box as u8,
+            CmdType::Button => Self::Button as u8,
+            CmdType::Cinema => Self::Cinema as u8,
+            CmdType::EditNew => Self::Edit as u8,
+            CmdType::FireNew => Self::Fire as u8,
+            CmdType::ImgNew => Self::Images as u8,
+            CmdType::Caption => Self::Label as u8,
+            CmdType::MemoNew => Self::Memo as u8,
+            CmdType::Menu => Self::Menu as u8,
+            CmdType::MesNew => Self::Mes as u8,
+            CmdType::ParticleNew => Self::Particle as u8,
+            CmdType::Timer => Self::Timer as u8,
+            CmdType::Movie => Self::Video as u8,
+            CmdType::Sound => Self::Sound as u8,
+            CmdType::MapImgNew => Self::MapImg as u8,
+            CmdType::WaveNew => Self::Wave as u8,
+            CmdType::TileNew => Self::Tile as u8,
+            CmdType::SliderNew => Self::Slider as u8,
+            CmdType::ScrollbarNew => Self::Scrollbar as u8,
+            CmdType::GaugeNew => Self::Gauge as u8,
+            CmdType::CGCaption => Self::CgLabel as u8,
+            CmdType::PrevMenuNew => Self::PrevMenu as u8,
+            CmdType::PropMotion => Self::PropMotion as u8,
+            CmdType::SaveCabinet => Self::Cabinet as u8,
+            _ => Self::None as u8,
+        }
+    }
+
+    pub fn from_kind(k: Kind) -> u8 {
+        match k {
+            Kind::Image => Self::Images as u8,
+            Kind::Message => Self::Mes as u8,
+            Kind::Box => Self::Box as u8,
+            Kind::Tile => Self::Tile as u8,
+            Kind::Button => Self::Button as u8,
+            Kind::Slider => Self::Slider as u8,
+            Kind::Edit => Self::Edit as u8,
+            Kind::Caption => Self::Label as u8,
+            Kind::Menu => Self::Menu as u8,
+            Kind::Movie => Self::Video as u8,
+            Kind::Other(c) => Self::from_cmd(c),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Image,
@@ -69,7 +153,7 @@ impl Kind {
             CmdType::BoxNew => Kind::Box,
             CmdType::TileNew => Kind::Tile,
             CmdType::Button => Kind::Button,
-            CmdType::EditNew => Kind::Edit,
+            CmdType::EditNew | CmdType::MemoNew => Kind::Edit,
             CmdType::Caption | CmdType::CGCaption => Kind::Caption,
             CmdType::SliderNew | CmdType::ScrollbarNew | CmdType::GaugeNew => Kind::Slider,
             CmdType::Menu | CmdType::PrevMenuNew => Kind::Menu,
@@ -78,11 +162,20 @@ impl Kind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TextStyle {
+    /// Delphi TColor (`0x00BBGGRR`), `None` inherits the message box `FONTCOLOR`.
+    pub color: Option<u32>,
+    /// Delphi `TFontStyles` bitmask (`1`=bold, `2`=italic, `4`=underline, `8`=strikeout).
+    pub font_style: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TextItem {
     Char(String),
     Newline,
     Image { source: String, align: u8 },
+    Style(TextStyle),
 }
 
 /// Elementos pendientes de la reproducción de texto de un objeto de mensaje.
@@ -94,9 +187,18 @@ pub enum Pending {
         items: Vec<TextItem>,
         already_read: bool,
     },
+    /// `<PG>` page break: fires `ONPLAYEND` (`終了.lsb`).
     Click,
+    /// `<PS>` inline pause: sets `TEXTPAUSED = true` and fires `ONNOTIFY("PAUSE")`.
+    Pause,
     /// Evento en línea (TWdOpeEvent) -> ONNOTIFY.
     Notify(String),
+    /// Incremental backlog history record emitted when the corresponding text chunk plays.
+    History {
+        page: String,
+        items: Vec<TextItem>,
+        new_entry: bool,
+    },
 }
 
 /// Reproducción de texto del mensaje. Vive en el objeto: al borrarlo, se va con él.
@@ -140,8 +242,10 @@ pub struct Obj {
     pub frame: usize,
     /// Archivado por Flip: el script lo ve; el dibujo y el clic no.
     archived: bool,
-    /// Frame en que se creó. Lo usa el cambio de placa.
+    /// Cohorte de pantalla en que se creó. La usa el cambio de placa.
     born: u64,
+    /// Si el objeto ya apareció en una escena presentada por el renderer.
+    presented: bool,
     /// Texto en curso. Muere con el objeto.
     pub play: Option<Playback>,
     pub anim: Option<Anim>,
@@ -149,6 +253,16 @@ pub struct Obj {
     pub placeholder: bool,
     /// El texto terminó y todavía no había ONPLAYEND.
     pub ended_unnotified: bool,
+    /// Created by `CmdType::Cinema` (LiveCinema components do not expose `PR_ALPHA`).
+    pub is_cinema_component: bool,
+    /// Exact LiveMaker `TLiveLayerType` (`LT_*`) ordinal for `ListCompo` and `Prop::COMPOTYPE`.
+    pub layer_type: u8,
+    /// True when `Menu` width was auto-measured from choices (no explicit `PR_WIDTH`).
+    pub menu_auto_width: bool,
+    /// True when `Menu` height was auto-measured from choices (no explicit `PR_HEIGHT`).
+    pub menu_auto_height: bool,
+    /// Vertical scroll offset in pixels for `CallHist` / scrollable message boxes.
+    pub scroll_y: i32,
 }
 
 impl Obj {
@@ -164,10 +278,16 @@ impl Obj {
             frame: 0,
             archived: false,
             born: 0,
+            presented: false,
             play: None,
             anim: None,
             placeholder: false,
             ended_unnotified: false,
+            is_cinema_component: false,
+            layer_type: LayerType::from_kind(kind),
+            menu_auto_width: false,
+            menu_auto_height: false,
+            scroll_y: 0,
         }
     }
 
@@ -193,19 +313,51 @@ impl Obj {
         zoom_xy_from_props(&self.props)
     }
 
-    /// `docs/livenovel/graphic.html` (マウス透過) nombra IM_NONE / IM_ALL /
-    /// IM_CLICK / IM_LCLICK / IM_RCLICK y no da los enteros. El novel system
-    /// escribe 0 (recibe), 1 (ignora todo) y 4 (ignora el clic izquierdo).
-    /// 2 = ambos clics y 8 = clic derecho: no confirmado.
-    pub fn ignores_mouse(&self, hit: MouseHit) -> bool {
-        let flags = self.int(Prop::IGNOREMOUSE, 0);
-        if flags & 1 != 0 {
-            return true;
+    /// Rotation angle in radians around `(OFFSETX, OFFSETY)`.
+    /// Primary source (`docs/livenovel/graphic.html`):
+    /// `PR_FLOATANGLE` is in radians (`2π = 360°`); `PR_ANGLE` is `256 = 360°`.
+    pub fn angle_rad(&self) -> f64 {
+        if let Some(v) = self.props.get(&Prop::FLOATANGLE) {
+            let rad = v.as_f64();
+            if rad.is_finite() {
+                return rad;
+            }
         }
-        match hit {
-            MouseHit::Hover => false,
-            MouseHit::Left => flags & 0b0110 != 0,
-            MouseHit::Right => flags & 0b1010 != 0,
+        if let Some(v) = self.props.get(&Prop::ANGLE) {
+            let a = v.as_f64();
+            if a.is_finite() {
+                return a * (std::f64::consts::TAU / 256.0);
+            }
+        }
+        0.0
+    }
+
+    /// Source clip rectangle `(left, top, width, height)` in source pixels when
+    /// `PR_CLIPWIDTH > 0` or `PR_CLIPHEIGHT > 0`; `None` means draw full image.
+    pub fn clip_rect(&self, iw: u32, ih: u32) -> Option<(f32, f32, f32, f32)> {
+        let cw = self.int(Prop::CLIPWIDTH, 0);
+        let ch = self.int(Prop::CLIPHEIGHT, 0);
+        if cw <= 0 && ch <= 0 {
+            return None;
+        }
+        let cl = self.int(Prop::CLIPLEFT, 0).max(0) as f32;
+        let ct = self.int(Prop::CLIPTOP, 0).max(0) as f32;
+        let max_w = (iw as f32 - cl).max(0.0);
+        let max_h = (ih as f32 - ct).max(0.0);
+        let w = if cw > 0 { (cw as f32).min(max_w) } else { max_w };
+        let h = if ch > 0 { (ch as f32).min(max_h) } else { max_h };
+        Some((cl, ct, w, h))
+    }
+
+    /// `docs/livenovel/graphic.html` (マウス透過) enumera IM_NONE, IM_ALL,
+    /// IM_CLICK, IM_LCLICK e IM_RCLICK como modos, no como flags combinables.
+    pub fn ignores_mouse(&self, hit: MouseHit) -> bool {
+        match self.int(Prop::IGNOREMOUSE, 0) {
+            1 => true,
+            2 => matches!(hit, MouseHit::Left | MouseHit::Right),
+            3 => hit == MouseHit::Left,
+            4 => hit == MouseHit::Right,
+            _ => false,
         }
     }
 }
@@ -265,8 +417,41 @@ mod zoom_tests {
     }
 }
 
+/// Properties whose LiveMaker value type is floating-point rather than integer.
+pub fn is_float_prop(prop: u8) -> bool {
+    matches!(
+        prop,
+        Prop::FLOATZOOMX | Prop::FLOATZOOMY | Prop::FLOATANGLE
+    )
+}
+
+fn motion_value(prop: u8, v: f64) -> Value {
+    if is_float_prop(prop) {
+        Value::Float(v)
+    } else {
+        Value::Int(v.round() as i64)
+    }
+}
+
+fn apply_motion_prop(props: &mut HashMap<u8, Value>, prop: u8, v: f64) {
+    props.insert(prop, motion_value(prop, v));
+    // Primary source (graphic.html): PR_ANGLE (256=360°) and PR_FLOATANGLE (2π=360°) stay synced.
+    if prop == Prop::FLOATANGLE {
+        props.insert(
+            Prop::ANGLE,
+            Value::Int((v * 256.0 / std::f64::consts::TAU).round() as i64),
+        );
+    } else if prop == Prop::ANGLE {
+        props.insert(
+            Prop::FLOATANGLE,
+            Value::Float(v * std::f64::consts::TAU / 256.0),
+        );
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Motion {
+    pub name: Option<String>,
     pub obj: String,
     pub prop: u8,
     pub from: f64,
@@ -275,6 +460,15 @@ pub struct Motion {
     pub dur: f64,
     /// Entrada: smoothstep. La lineal sale de negro de golpe.
     pub soft: bool,
+    /// LiveMaker `PropMotion` MoveType: 0 = linear, 1 = INC (ease-in), 2 = DEC (ease-out).
+    pub move_type: u8,
+    /// True for script `CmdType::PropMotion` components (`LT_PROPMOTION`), false for
+    /// internal synthetic fades (e.g. `CREATECG` alpha transition).
+    pub is_prop_motion: bool,
+    /// LiveMaker `PropMotion` `Paused` flag (paused motions hold until unpaused via `SetProp`).
+    pub paused: bool,
+    /// Timestamp when the motion was paused, so resuming preserves elapsed progress.
+    pub paused_at: Option<f64>,
 }
 
 #[allow(clippy::large_enum_variant)] // Gone es transitorio; boxear Live añadiría una indirección a cada acceso
@@ -359,7 +553,78 @@ pub fn prop_of(v: &Value) -> Option<u8> {
     }
 }
 
+pub(crate) struct ObjSnapshot {
+    pub obj: Obj,
+    pub archived: bool,
+    pub born: u64,
+    pub presented: bool,
+}
+
+pub(crate) struct SceneSnapshot {
+    pub live: Vec<ObjSnapshot>,
+    pub gone: Vec<(String, Kind, HashMap<u8, Value>)>,
+    pub root_props: HashMap<u8, Value>,
+    pub cohort: u64,
+    pub seq: u64,
+}
+
 impl Scene {
+    pub(crate) fn snapshot(&self) -> SceneSnapshot {
+        let mut live = Vec::new();
+        let mut gone = Vec::new();
+        for (name, slot) in &self.slots {
+            match slot {
+                Slot::Live(o) => live.push(ObjSnapshot {
+                    obj: o.clone(),
+                    archived: o.archived,
+                    born: o.born,
+                    presented: o.presented,
+                }),
+                Slot::Gone { kind, props } => gone.push((name.clone(), *kind, props.clone())),
+            }
+        }
+        SceneSnapshot {
+            live,
+            gone,
+            root_props: self.root.props.clone(),
+            cohort: self.cohort,
+            seq: self.seq,
+        }
+    }
+
+    pub(crate) fn restore(&mut self, snap: SceneSnapshot) {
+        self.slots.clear();
+        self.motions.clear();
+        self.root = Obj::blank(ROOT.to_string(), Kind::Other(0), 0, snap.root_props);
+        self.cohort = snap.cohort;
+        self.seq = snap.seq;
+        for item in snap.live {
+            let mut o = item.obj;
+            o.archived = item.archived;
+            o.born = item.born;
+            o.presented = item.presented;
+            self.slots.insert(o.name.clone(), Slot::Live(o));
+        }
+        for (name, kind, props) in snap.gone {
+            self.slots.insert(name, Slot::Gone { kind, props });
+        }
+    }
+
+    pub(crate) fn obj_meta(o: &Obj) -> (bool, u64, bool) {
+        (o.archived, o.born, o.presented)
+    }
+
+    pub(crate) fn obj_with_meta(mut o: Obj, archived: bool, born: u64, presented: bool) -> Obj {
+        o.archived = archived;
+        o.born = born;
+        o.presented = presented;
+        o
+    }
+
+    pub(crate) fn blank_obj(name: String, kind: Kind, seq: u64, props: HashMap<u8, Value>) -> Obj {
+        Obj::blank(name, kind, seq, props)
+    }
+
     fn live_ref(&self, name: &str) -> Option<&Obj> {
         match self.slots.get(name) {
             Some(Slot::Live(obj)) => Some(obj),
@@ -500,7 +765,9 @@ impl Scene {
         let mut todo = vec![name.to_string()];
         let mut out = vec![];
         while let Some(x) = todo.pop() {
-            if let Some(Slot::Live(object)) = self.slots.remove(&x) {
+            if matches!(self.slots.get(&x), Some(Slot::Live(_)))
+                && let Some(Slot::Live(object)) = self.slots.remove(&x)
+            {
                 out.push(object);
             }
             self.motions.retain(|m| m.obj != x);
@@ -510,6 +777,20 @@ impl Scene {
                 .map(|object| object.name.clone())
                 .collect();
             todo.extend(kids);
+        }
+        out
+    }
+
+    /// Borra solo los nombres indicados, sin cascada por PR_PARENT.
+    pub fn delete_names_exact(&mut self, names: &[String]) -> Vec<Obj> {
+        let mut out = vec![];
+        for name in names {
+            if matches!(self.slots.get(name), Some(Slot::Live(_)))
+                && let Some(Slot::Live(object)) = self.slots.remove(name)
+            {
+                out.push(object);
+            }
+            self.motions.retain(|motion| motion.obj != *name);
         }
         out
     }
@@ -531,11 +812,82 @@ impl Scene {
         out
     }
 
+    pub fn message_lineage(&self) -> std::collections::HashSet<String> {
+        let mut keep = std::collections::HashSet::new();
+        for object in self.live().filter(|object| object.kind == Kind::Message) {
+            let mut current = object.name.clone();
+            for _ in 0..64 {
+                if !keep.insert(current.clone()) {
+                    break;
+                }
+                let Some(parent) = self
+                    .get(&current)
+                    .map(|object| object.str(Prop::PARENT))
+                    .filter(|parent| !parent.is_empty())
+                else {
+                    break;
+                };
+                current = parent;
+            }
+        }
+        keep
+    }
+
+    pub fn message_ui_names(&self) -> std::collections::HashSet<String> {
+        let mut keep = self.message_lineage();
+        for object in self.live() {
+            let mut current = object.name.as_str();
+            for _ in 0..64 {
+                if keep.contains(current) {
+                    keep.insert(object.name.clone());
+                    break;
+                }
+                let Some(parent) = self.get(current).map(|object| object.str(Prop::PARENT)) else {
+                    break;
+                };
+                if parent.is_empty() {
+                    break;
+                }
+                current = self
+                    .live_ref(&parent)
+                    .map(|parent| parent.name.as_str())
+                    .unwrap_or("");
+            }
+        }
+        keep
+    }
+
+    pub fn mark_presented(&mut self, names: &[String]) {
+        let protected = self.message_ui_names();
+        for name in names {
+            if protected.contains(name) {
+                continue;
+            }
+            if let Some(object) = self.live_mut(name) {
+                object.presented = true;
+            }
+        }
+    }
+
+    pub fn reset_presented(&mut self) {
+        for slot in self.slots.values_mut() {
+            if let Slot::Live(object) = slot {
+                object.presented = false;
+            }
+        }
+    }
+
+    pub fn was_presented(&self, name: &str) -> bool {
+        !self.message_ui_names().contains(name)
+            && self.live_ref(name).is_some_and(|object| object.presented)
+    }
+
     /// Saca objetos de la escena (para SaveCabinet). Sale de la placa de atrás.
     pub fn take(&mut self, name: &str) -> Option<Obj> {
         match self.slots.remove(name) {
             Some(Slot::Live(mut object)) => {
                 object.archived = false;
+                object.presented = false;
                 Some(object)
             }
             Some(gone) => {
@@ -546,7 +898,8 @@ impl Scene {
         }
     }
 
-    pub fn put(&mut self, object: Obj) {
+    pub fn put(&mut self, mut object: Obj) {
+        object.presented = false;
         self.slots.insert(object.name.clone(), Slot::Live(object));
     }
 
@@ -555,6 +908,115 @@ impl Scene {
             .filter(|object| !self.on_back(&object.name))
             .map(|object| object.name.clone())
             .collect()
+    }
+
+    /// Enumerates component names for LiveMaker `ListCompo(var[, tipo[, padre[, recursivo]]])`.
+    ///
+    /// - `layer_type == 0` (`LT_NONE`): all component types.
+    /// - `layer_type == 26` (`LT_PROPMOTION`): active `PropMotion` animations.
+    /// - `parent == None | Some("ALL")`: all front-surface components regardless of parent.
+    /// - `parent == Some("")`: front-surface root components (or all front-surface if `recursive`).
+    /// - `parent == Some("BACKSURFACE")`: back-surface root components (or all back-surface if `recursive`).
+    /// - `parent == Some(name)`: children (or descendants if `recursive`) of `name`.
+    pub fn list_components(
+        &self,
+        layer_type: u8,
+        parent: Option<&str>,
+        recursive: bool,
+    ) -> Vec<String> {
+        const LT_NONE: u8 = LayerType::None as u8;
+        const LT_PROPMOTION: u8 = LayerType::PropMotion as u8;
+
+        let is_all_or_front_root = match parent {
+            None => true,
+            Some("") => true,
+            Some(p) if p.eq_ignore_ascii_case("ALL") => true,
+            Some(_) => false,
+        };
+
+        if layer_type == LT_PROPMOTION {
+            if !is_all_or_front_root {
+                return Vec::new();
+            }
+            return self
+                .motions
+                .iter()
+                .filter(|m| m.is_prop_motion)
+                .map(|m| m.name.clone().unwrap_or_default())
+                .collect();
+        }
+
+        let mut objs: Vec<&Obj> = match parent {
+            None => self.live().filter(|o| !self.on_back(&o.name)).collect(),
+            Some(p) if p.eq_ignore_ascii_case("ALL") => {
+                self.live().filter(|o| !self.on_back(&o.name)).collect()
+            }
+            Some(p) if p.eq_ignore_ascii_case("BACKSURFACE") => self
+                .live()
+                .filter(|o| {
+                    if !self.on_back(&o.name) {
+                        return false;
+                    }
+                    if recursive {
+                        return true;
+                    }
+                    let par = o.str(Prop::PARENT);
+                    par.is_empty() || !self.on_back(&par)
+                })
+                .collect(),
+            Some("") => self
+                .live()
+                .filter(|o| {
+                    if self.on_back(&o.name) {
+                        return false;
+                    }
+                    recursive || o.str(Prop::PARENT).is_empty()
+                })
+                .collect(),
+            Some(p) => {
+                let mut found = Vec::new();
+                let mut todo = vec![p.to_string()];
+                while let Some(cur) = todo.pop() {
+                    let mut kids: Vec<&Obj> = self
+                        .live()
+                        .filter(|o| o.str(Prop::PARENT) == cur)
+                        .collect();
+                    kids.sort_by_key(|o| o.seq);
+                    for kid in kids {
+                        found.push(kid);
+                        if recursive {
+                            todo.push(kid.name.clone());
+                        }
+                    }
+                }
+                found
+            }
+        };
+
+        if matches!(parent, None | Some(""))
+            || parent.is_some_and(|p| {
+                p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case("BACKSURFACE")
+            })
+        {
+            objs.sort_by_key(|o| o.seq);
+        }
+
+        let mut out: Vec<String> = objs
+            .into_iter()
+            .filter(|o| layer_type == LT_NONE || o.layer_type == layer_type)
+            .map(|o| o.name.clone())
+            .collect();
+
+        if layer_type == LT_NONE && is_all_or_front_root {
+            for m in &self.motions {
+                if m.is_prop_motion
+                    && let Some(name) = m.name.as_deref().filter(|n| !n.is_empty())
+                {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out
     }
 
     pub fn on_back(&self, name: &str) -> bool {
@@ -649,7 +1111,9 @@ impl Scene {
         let mut todo = vec![name.to_string()];
         let mut n = 0;
         while let Some(x) = todo.pop() {
-            if matches!(self.slots.remove(&x), Some(Slot::Live(_))) {
+            if matches!(self.slots.get(&x), Some(Slot::Live(_)))
+                && matches!(self.slots.remove(&x), Some(Slot::Live(_)))
+            {
                 n += 1;
             }
             self.motions.retain(|m| m.obj != x);
@@ -672,6 +1136,7 @@ impl Scene {
     ///
     /// `docs/livenovel/graphic.html`: zoom 256 = 1×; el ancla (`PR_OFFSETX/Y`)
     /// queda alineada con X/Y. `PR_POSZOOMED`: X/Y reales = X/Y × zoom.
+    /// `PR_FLIPH` / `PR_FLIPV` mirror around the anchor (`left - (width - offset_x) * zx`).
     /// `width`/`height` son el tamaño sin zoom (la prop, o el intrínseco).
     pub fn placed_rect(&self, o: &Obj, width: f64, height: f64) -> (f64, f64, f64, f64) {
         let (mut x, mut y) = self.abs_pos(o);
@@ -681,25 +1146,47 @@ impl Scene {
             y *= zy;
         }
         let (w, h) = (width * zx, height * zy);
-        (
-            x - o.int(Prop::OFFSETX, 0) as f64 * zx,
-            y - o.int(Prop::OFFSETY, 0) as f64 * zy,
-            w,
-            h,
-        )
+        let ox = o.int(Prop::OFFSETX, 0) as f64;
+        let oy = o.int(Prop::OFFSETY, 0) as f64;
+        let dx = if o.get(Prop::FLIPH).is_some_and(Value::truthy) {
+            (width - ox) * zx
+        } else {
+            ox * zx
+        };
+        let dy = if o.get(Prop::FLIPV).is_some_and(Value::truthy) {
+            (height - oy) * zy
+        } else {
+            oy * zy
+        };
+        (x - dx, y - dy, w, h)
     }
 
-    /// Posición absoluta sumando las de los padres.
+    /// Posición absoluta sumando las de los padres (respetando OFFSETX/Y, PLUSX/Y y FLIPH/V).
     pub fn abs_pos(&self, o: &Obj) -> (f64, f64) {
-        let mut x = o.int(Prop::LEFT, 0) as f64;
-        let mut y = o.int(Prop::TOP, 0) as f64;
+        let mut x = (o.int(Prop::LEFT, 0) + o.int(Prop::PLUSX, 0)) as f64;
+        let mut y = (o.int(Prop::TOP, 0) + o.int(Prop::PLUSY, 0)) as f64;
         let mut p = o.str(Prop::PARENT);
         let mut guard = 0;
         while !p.is_empty() && guard < 32 {
             match self.live_ref(&p) {
                 Some(po) => {
-                    x += po.int(Prop::LEFT, 0) as f64;
-                    y += po.int(Prop::TOP, 0) as f64;
+                    let (pzx, pzy) = po.zoom_xy();
+                    let pox = po.int(Prop::OFFSETX, 0) as f64;
+                    let poy = po.int(Prop::OFFSETY, 0) as f64;
+                    let pdx = if po.get(Prop::FLIPH).is_some_and(Value::truthy) {
+                        let pw = po.int(Prop::WIDTH, po.int(Prop::ORIGWIDTH, 0)) as f64;
+                        (pw - pox) * pzx
+                    } else {
+                        pox * pzx
+                    };
+                    let pdy = if po.get(Prop::FLIPV).is_some_and(Value::truthy) {
+                        let ph = po.int(Prop::HEIGHT, po.int(Prop::ORIGHEIGHT, 0)) as f64;
+                        (ph - poy) * pzy
+                    } else {
+                        poy * pzy
+                    };
+                    x += (po.int(Prop::LEFT, 0) + po.int(Prop::PLUSX, 0)) as f64 - pdx;
+                    y += (po.int(Prop::TOP, 0) + po.int(Prop::PLUSY, 0)) as f64 - pdy;
                     p = po.str(Prop::PARENT);
                 }
                 None => break,
@@ -732,6 +1219,15 @@ impl Scene {
     /// Orden de dibujo jerárquico: cada objeto se dibuja después de su padre y sus hijos
     /// justo encima de él; entre hermanos manda PRIORITY y luego el orden de creación.
     pub fn draw_order(&self) -> Vec<&Obj> {
+        self.draw_order_inner(false)
+    }
+
+    /// Orden de dibujo jerárquico incluyendo los objetos archivados en la superficie trasera.
+    pub fn draw_order_with_back(&self) -> Vec<&Obj> {
+        self.draw_order_inner(true)
+    }
+
+    fn draw_order_inner(&self, include_back: bool) -> Vec<&Obj> {
         let mut kids: HashMap<&str, Vec<&Obj>> = HashMap::new();
         let mut roots = vec![];
         let live: Vec<&Obj> = self.live().collect();
@@ -760,7 +1256,7 @@ impl Scene {
             if out.len() > live.len() {
                 break; // ciclo de padres
             }
-            if self.on_back(&o.name) {
+            if !include_back && self.on_back(&o.name) {
                 continue;
             }
             out.push(o);
@@ -772,29 +1268,101 @@ impl Scene {
     }
 
     pub fn add_motion(&mut self, m: Motion) {
-        self.motions
-            .retain(|x| !(x.obj == m.obj && x.prop == m.prop));
+        self.motions.retain(|x| {
+            let same_target = x.obj == m.obj && x.prop == m.prop;
+            let same_name = m
+                .name
+                .as_deref()
+                .is_some_and(|n| !n.is_empty() && x.name.as_deref() == Some(n));
+            !same_target && !same_name
+        });
+        if m.dur <= 0.0 && !m.paused {
+            if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
+                apply_motion_prop(&mut o.props, m.prop, m.to);
+            }
+            return;
+        }
         self.motions.push(m);
     }
 
-    /// Avanza las animaciones de propiedades (interpolación lineal).
+    pub fn has_motion(&self, name: &str) -> bool {
+        !name.is_empty()
+            && self
+                .motions
+                .iter()
+                .any(|m| m.name.as_deref() == Some(name))
+    }
+
+    pub fn motion_paused(&self, name: &str) -> Option<bool> {
+        if name.is_empty() {
+            return None;
+        }
+        self.motions
+            .iter()
+            .find(|m| m.name.as_deref() == Some(name))
+            .map(|m| m.paused)
+    }
+
+    pub fn set_motion_paused(&mut self, name: &str, paused: bool, now: f64) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let Some(m) = self
+            .motions
+            .iter_mut()
+            .find(|m| m.name.as_deref() == Some(name))
+        else {
+            return false;
+        };
+        if paused && !m.paused {
+            m.paused = true;
+            m.paused_at = Some(now);
+        } else if !paused && m.paused {
+            if let Some(at) = m.paused_at.take() {
+                m.start += (now - at).max(0.0);
+            } else {
+                m.start = now;
+            }
+            m.paused = false;
+        }
+        true
+    }
+
+    pub fn cancel_motion(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let before = self.motions.len();
+        self.motions.retain(|m| m.name.as_deref() != Some(name));
+        self.motions.len() != before
+    }
+
+    /// Avanza las animaciones de propiedades (lineal / INC / DEC).
     pub fn update(&mut self, now: f64) {
         let mut done = vec![];
         for (i, m) in self.motions.iter().enumerate() {
-            if now < m.start {
+            if m.paused || now < m.start {
                 continue;
             }
-            let t = if m.dur <= 0.0 {
+            let raw_t = if m.dur <= 0.0 {
                 1.0
             } else {
                 ((now - m.start) / m.dur).clamp(0.0, 1.0)
             };
-            let t = if m.soft { t * t * (3.0 - 2.0 * t) } else { t };
+            let t = if m.soft {
+                raw_t * raw_t * (3.0 - 2.0 * raw_t)
+            } else {
+                match m.move_type {
+                    1 => raw_t * raw_t,
+                    2 => 1.0 - (1.0 - raw_t) * (1.0 - raw_t),
+                    _ => raw_t,
+                }
+            };
             let v = m.from + (m.to - m.from) * t;
             if let Some(Slot::Live(o)) = self.slots.get_mut(&m.obj) {
-                o.props.insert(m.prop, Value::Int(v.round() as i64));
+                apply_motion_prop(&mut o.props, m.prop, v);
             }
-            if t >= 1.0 {
+            if raw_t >= 1.0 {
                 done.push(i);
             }
         }
@@ -881,6 +1449,34 @@ mod tests {
     }
 
     #[test]
+    fn deleting_already_gone_object_preserves_retained_props() {
+        let mut scene = Scene::default();
+        scene.create(
+            "メッセージボックス",
+            Kind::Message,
+            HashMap::from([(Prop::ONPLAYEND, Value::Str("終了.lsc".into()))]),
+        );
+        let gone = scene.delete_names("メッセージボックス");
+        assert_eq!(gone.len(), 1);
+        for o in gone {
+            scene.retain_deleted(o);
+        }
+        assert!(scene.retained("メッセージボックス").is_some());
+
+        // Redundant deletes on an already-deleted object must NOT erase its retained Slot::Gone.
+        assert!(scene.delete_names("メッセージボックス").is_empty());
+        assert!(scene.delete_names_exact(&["メッセージボックス".to_string()]).is_empty());
+        assert_eq!(scene.delete("メッセージボックス"), 0);
+        let (_, props) = scene
+            .retained("メッセージボックス")
+            .expect("retained props must survive duplicate delete calls");
+        assert_eq!(
+            props.get(&Prop::ONPLAYEND),
+            Some(&Value::Str("終了.lsc".into()))
+        );
+    }
+
+    #[test]
     fn deleting_empty_name_does_not_remove_root_objects() {
         let mut scene = Scene::default();
         scene.create("root", Kind::Box, HashMap::new());
@@ -932,11 +1528,79 @@ mod tests {
             frame: 0,
             archived: false,
             born: 0,
+            presented: false,
             play: None,
             anim: None,
             placeholder: false,
             ended_unnotified: false,
+            is_cinema_component: false,
+            layer_type: LayerType::Images as u8,
+            menu_auto_width: false,
+            menu_auto_height: false,
+            scroll_y: 0,
         }
+    }
+
+    #[test]
+    fn fliph_mirrors_visual_origin_and_propagates_to_children() {
+        let mut scene = Scene::default();
+        scene.create(
+            "hdr2",
+            Kind::Image,
+            HashMap::from([
+                (Prop::LEFT, Value::Int(960)),
+                (Prop::TOP, Value::Int(44)),
+                (Prop::WIDTH, Value::Int(405)),
+                (Prop::HEIGHT, Value::Int(43)),
+                (Prop::FLIPH, Value::Bool(true)),
+            ]),
+        );
+        scene.create(
+            "hdr2_text",
+            Kind::Caption,
+            HashMap::from([
+                (Prop::PARENT, Value::Str("hdr2".into())),
+                (Prop::LEFT, Value::Int(180)),
+                (Prop::TOP, Value::Int(7)),
+            ]),
+        );
+        let hdr2 = scene.get("hdr2").unwrap();
+        let (x, y, w, h) = scene.placed_rect(hdr2, 405.0, 43.0);
+        assert!((x - 555.0).abs() < 1e-9 && (y - 44.0).abs() < 1e-9);
+        assert!((w - 405.0).abs() < 1e-9 && (h - 43.0).abs() < 1e-9);
+        let child = scene.get("hdr2_text").unwrap();
+        let (cx, cy) = scene.abs_pos(child);
+        assert!((cx - 735.0).abs() < 1e-9 && (cy - 51.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn named_motion_tracks_existence_and_cancellation() {
+        let mut scene = Scene::default();
+        scene.create(
+            "box",
+            Kind::Box,
+            HashMap::from([(Prop::ALPHA, Value::Int(0))]),
+        );
+        scene.add_motion(Motion {
+            name: Some("fade".into()),
+            obj: "box".into(),
+            prop: Prop::ALPHA,
+            from: 0.0,
+            to: 200.0,
+            start: 0.0,
+            dur: 100.0,
+            soft: false,
+            move_type: 2,
+            is_prop_motion: true,
+            paused: false,
+            paused_at: None,
+        });
+        assert!(scene.has_motion("fade"));
+        scene.update(50.0);
+        assert!(scene.has_motion("fade"));
+        assert_eq!(scene.get("box").unwrap().int(Prop::ALPHA, 0), 150);
+        assert!(scene.cancel_motion("fade"));
+        assert!(!scene.has_motion("fade"));
     }
 
     #[test]
@@ -970,7 +1634,39 @@ mod tests {
     }
 
     #[test]
-    fn left_click_passes_through_ignore_mouse_4_to_the_object_below() {
+    fn ignore_mouse_modes_select_expected_events() {
+        let mut scene = Scene::default();
+        scene.create(
+            "object",
+            Kind::Image,
+            HashMap::from([(Prop::IGNOREMOUSE, Value::Int(0))]),
+        );
+        for hit in [MouseHit::Hover, MouseHit::Left, MouseHit::Right] {
+            assert!(!scene.get("object").unwrap().ignores_mouse(hit));
+        }
+
+        for (mode, expected) in [
+            (1, [true, true, true]),
+            (2, [false, true, true]),
+            (3, [false, true, false]),
+            (4, [false, false, true]),
+        ] {
+            scene.set("object", Prop::IGNOREMOUSE, Value::Int(mode));
+            for (hit, ignores) in [MouseHit::Hover, MouseHit::Left, MouseHit::Right]
+                .into_iter()
+                .zip(expected)
+            {
+                assert_eq!(
+                    scene.get("object").unwrap().ignores_mouse(hit),
+                    ignores,
+                    "mode {mode}, hit {hit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ignore_mouse_4_receives_left_click_and_passes_through_right_click() {
         let mut scene = Scene::default();
         let mut cover = HashMap::new();
         cover.insert(Prop::LEFT, Value::Int(0));
@@ -1002,13 +1698,13 @@ mod tests {
                     MouseHit::Left
                 )
                 .map(|o| o.name.as_str()),
-            Some("thumb")
+            Some("box")
         );
         assert_eq!(
             scene
                 .hit_handler(20.0, 20.0, &[Prop::ONRBTNDOWN], MouseHit::Right)
                 .map(|o| o.name.as_str()),
-            Some("box")
+            Some("thumb")
         );
     }
 }

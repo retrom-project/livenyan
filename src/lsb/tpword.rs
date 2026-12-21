@@ -38,6 +38,7 @@ pub enum Glyph {
     Img {
         src: String,
         align: u8,
+        condition: i32,
     },
     Unknown(u8),
 }
@@ -374,7 +375,11 @@ fn parse_glyph(r: &mut Reader, v: u32) -> Result<Glyph> {
                 }
                 r.string()?;
             }
-            Glyph::Img { src, align }
+            Glyph::Img {
+                src,
+                align,
+                condition,
+            }
         }
         _ => unreachable!(),
     })

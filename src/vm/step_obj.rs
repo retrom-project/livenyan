@@ -22,17 +22,21 @@ impl Vm {
             .get(&Prop::SOURCE)
             .map(|v| v.as_str())
             .unwrap_or_default();
-        let movie = if kind == CmdType::Cinema {
+        let src_lower = src.to_ascii_lowercase();
+        let is_motion_src = src_lower.ends_with(".lcm") || src_lower.ends_with(".lmt");
+        let movie = if kind == CmdType::Cinema || is_motion_src {
             match self.load_lcm_movie(&src) {
                 Ok(Some(movie)) => Some(movie),
                 Ok(None) => {
-                    log::warn!(
-                        "Cinema {name:?}: no LiveCinema .lcm for source {src:?} (missing or not .lcm)"
-                    );
+                    if kind == CmdType::Cinema {
+                        log::warn!(
+                            "Cinema {name:?}: no LiveCinema/LiveMotion for source {src:?}"
+                        );
+                    }
                     None
                 }
                 Err(e) => {
-                    log::warn!("Cinema {name:?}: cannot load movie: {e}");
+                    log::warn!("{} {name:?}: cannot load movie {src:?}: {e}", c.name());
                     None
                 }
             }
@@ -54,7 +58,7 @@ impl Vm {
                             .unwrap_or_default(),
                     ]);
                 }
-                CmdType::Button => {
+                CmdType::Button | CmdType::ImgNew | CmdType::MapImgNew => {
                     sources.extend([
                         props
                             .get(&Prop::HOVERSOURCE)
@@ -160,7 +164,7 @@ impl Vm {
         }
         if matches!(
             kind,
-            CmdType::ParticleNew | CmdType::FireNew | CmdType::MemoNew | CmdType::WaveNew
+            CmdType::ParticleNew | CmdType::FireNew | CmdType::WaveNew
         ) {
             self.warn(
                 &format!("unimpl:cmd {} (placeholder)", c.name()),
@@ -180,7 +184,79 @@ impl Vm {
                 }
             }
         }
-        if !src.is_empty()
+        let is_slider = matches!(
+            kind,
+            CmdType::SliderNew | CmdType::ScrollbarNew | CmdType::GaugeNew
+        );
+        if is_slider {
+            let horizontal = props
+                .get(&Prop::ORIENTATION)
+                .map(Value::as_int)
+                .unwrap_or(0)
+                == 0;
+            let (bar, thumb, buttons) = crate::slider::SliderPart::parts(
+                self.slider_asset_size(&src),
+                self.slider_asset_size(
+                    props
+                        .get(&Prop::THUMBSOURCE)
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
+                self.slider_asset_size(
+                    props
+                        .get(&Prop::BUTTONSOURCE)
+                        .map(Value::as_str)
+                        .unwrap_or_default()
+                        .as_str(),
+                ),
+                horizontal,
+            );
+            let bar_size = props
+                .get(&Prop::BARSIZE)
+                .map(Value::as_int)
+                .unwrap_or(0);
+            let req_w = props.get(&Prop::WIDTH).map(Value::as_int).unwrap_or(0);
+            let req_h = props.get(&Prop::HEIGHT).map(Value::as_int).unwrap_or(0);
+            let btn_along = buttons
+                .map(|b| if horizontal { b.cell_size.0 } else { b.cell_size.1 } as i64)
+                .unwrap_or(0);
+            let (eff_w, eff_h) = if bar_size > 0 {
+                if horizontal {
+                    (if req_w > 0 { req_w } else { bar_size + btn_along * 2 }, req_h)
+                } else {
+                    (req_w, if req_h > 0 { req_h } else { bar_size + btn_along * 2 })
+                }
+            } else {
+                (req_w, req_h)
+            };
+            let size = crate::slider::slider_size(eff_w, eff_h, horizontal, bar, thumb, buttons);
+            if size.width > 0 {
+                props
+                    .entry(Prop::ORIGWIDTH)
+                    .or_insert(Value::Int(size.width as i64));
+                props.insert(Prop::WIDTH, Value::Int(size.width as i64));
+            }
+            if size.height > 0 {
+                props
+                    .entry(Prop::ORIGHEIGHT)
+                    .or_insert(Value::Int(size.height as i64));
+                props.insert(Prop::HEIGHT, Value::Int(size.height as i64));
+            }
+        } else if let Some(movie) = &movie {
+            props
+                .entry(Prop::ORIGWIDTH)
+                .or_insert(Value::Int(movie.width as i64));
+            props
+                .entry(Prop::ORIGHEIGHT)
+                .or_insert(Value::Int(movie.height as i64));
+            props
+                .entry(Prop::WIDTH)
+                .or_insert(Value::Int(movie.width as i64));
+            props
+                .entry(Prop::HEIGHT)
+                .or_insert(Value::Int(movie.height as i64));
+        } else if !src.is_empty()
             && let Some((w, h)) = self.slider_asset_size(&src)
         {
             props.entry(Prop::ORIGWIDTH).or_insert(Value::Int(w as i64));
@@ -190,7 +266,20 @@ impl Vm {
             props.entry(Prop::WIDTH).or_insert(Value::Int(w as i64));
             props.entry(Prop::HEIGHT).or_insert(Value::Int(h as i64));
         }
+        if kind == CmdType::Cinema {
+            // LiveMaker Cinema components do not expose PR_ALPHA; ignore any ALPHA prop.
+            props.remove(&Prop::ALPHA);
+        }
         self.scene.create(&name, Kind::from_cmd(c.kind), props);
+        if let Some(obj) = self.scene.get_mut(&name) {
+            obj.layer_type = crate::scene::LayerType::from_cmd(c.kind);
+            if kind == CmdType::Cinema {
+                obj.is_cinema_component = true;
+            }
+        }
+        if kind == CmdType::Caption {
+            self.sync_caption_metrics(&name);
+        }
         // Después de create: ObjDel deja el slot en Gone y watch_anim no
         // encuentra objeto. Si corre antes, el GAL nuevo nace sin anim y
         // se queda en el frame 0 (las preview de PrevMenu no pasan por aquí).
@@ -200,6 +289,27 @@ impl Vm {
         }
         if kind == CmdType::PrevMenuNew {
             self.load_prevmenu(&name, &src);
+        }
+        let map_src = self
+            .scene
+            .get(&name)
+            .map(|o| o.str(Prop::MAPSOURCE))
+            .unwrap_or_default();
+        if !map_src.is_empty() {
+            if let Some(resolved) = self.assets.data().resolve(&map_src, &[".imp"])
+                && let Ok(bytes) = self.assets.data().read(&resolved)
+            {
+                match crate::imp::ImageMap::parse(&bytes) {
+                    Ok(map) => {
+                        self.image_maps.insert(name.clone(), map);
+                        self.image_map_hover.remove(&name);
+                    }
+                    Err(e) => log::warn!("MapImg {name:?}: failed to parse {resolved:?}: {e}"),
+                }
+            }
+        } else {
+            self.image_maps.remove(&name);
+            self.image_map_hover.remove(&name);
         }
         if let Some(movie) = movie {
             self.start_lcm_movie(&name, movie);

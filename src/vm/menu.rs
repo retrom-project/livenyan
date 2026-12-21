@@ -2,7 +2,7 @@ use super::{PmButton, PrevMenu, Vm};
 use crate::assets::{Assets, IMAGE_EXTS};
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
-use crate::text::TextRenderer;
+use crate::text::{FontCacheKey, TextRenderer};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -214,7 +214,9 @@ impl Vm {
     }
 
     pub fn prevmenu_item_visible(&self, name: &str, index: usize, item_name: &str) -> bool {
-        self.menu_item_visible(name, index)
+        let is_message_ui = self.scene.message_ui_names().contains(name);
+        !(is_message_ui && self.has_visible_video())
+            && self.menu_item_visible(name, index)
             && self.menu_item_visible_key(name, &MenuItemKey::Name(item_name.to_string()))
     }
 
@@ -244,16 +246,38 @@ impl Vm {
                 .unwrap_or(&true)
     }
 
+    pub(crate) fn skip_blocked_by_disabled_menu_item(&self) -> bool {
+        self.prevmenus.iter().any(|(menu_name, menu)| {
+            let Some(object) = self.scene.get(menu_name) else {
+                return false;
+            };
+            self.scene.effective_visible(object)
+                && menu.buttons.iter().enumerate().any(|(index, button)| {
+                    (button.name == "スキップ" || button.name.eq_ignore_ascii_case("skip"))
+                        && self.prevmenu_item_visible(menu_name, index, &button.name)
+                        && !self.prevmenu_item_enabled(menu_name, index, &button.name)
+                })
+        })
+    }
+
     fn menu_text_width(
         &mut self,
         font_family: &str,
         font_height: f64,
+        font_style: u8,
         choices: &[String],
     ) -> Option<f32> {
-        let key = font_family.to_string();
+        let key = FontCacheKey::for_request(
+            font_family,
+            font_height as f32,
+            font_style,
+            &self.pixel_fonts,
+        );
         if !self.menu_fonts.contains_key(&key) {
-            let loaded = TextRenderer::load_family(
+            let loaded = TextRenderer::load_family_for_size(
                 font_family,
+                font_height as f32,
+                font_style,
                 &self.pixel_fonts,
                 self.menu_font_override.clone(),
             );
@@ -272,7 +296,7 @@ impl Vm {
             .reduce(f32::max)
     }
 
-    fn menu_intrinsic_width(
+    pub(crate) fn menu_intrinsic_width(
         &mut self,
         props: &HashMap<u8, Value>,
         choices: &[String],
@@ -287,7 +311,11 @@ impl Vm {
             .get(&Prop::FONTNAME)
             .map(Value::as_str)
             .unwrap_or_default();
-        let text_width = self.menu_text_width(&font_family, font_height, choices)?;
+        let font_style = props
+            .get(&Prop::FONTSTYLE)
+            .map(|v| v.as_int().clamp(0, 15) as u8)
+            .unwrap_or(0);
+        let text_width = self.menu_text_width(&font_family, font_height, font_style, choices)?;
 
         let border_size = |prop| {
             props
@@ -393,7 +421,7 @@ impl Vm {
             log::warn!("PrevMenu {name}: {src:?} not found");
             return;
         };
-        let started = std::time::Instant::now();
+        let started = crate::clock::Instant::now();
         let parsed = data
             .read(&file)
             .map_err(|e| e.to_string())
@@ -468,6 +496,19 @@ impl Vm {
     /// `PR_IGNOREMOUSE` (manual: マウス透過 / `IM_*`) afecta si el objeto recibe
     /// eventos de ratón — **no** la visibilidad del dibujo. No usarlo para ocultar chrome.
     pub(crate) fn prevmenu_hit(&self, x: f64, y: f64) -> Option<(String, usize)> {
+        self.prevmenu_hit_with_enabled(x, y, true)
+    }
+
+    pub(crate) fn prevmenu_hit_for_click(&self, x: f64, y: f64) -> Option<(String, usize)> {
+        self.prevmenu_hit_with_enabled(x, y, false)
+    }
+
+    fn prevmenu_hit_with_enabled(
+        &self,
+        x: f64,
+        y: f64,
+        enabled_only: bool,
+    ) -> Option<(String, usize)> {
         let mut best: Option<(i64, u64, String, usize)> = None;
         for (n, pm) in &self.prevmenus {
             let Some(o) = self.scene.get(n) else { continue };
@@ -477,7 +518,7 @@ impl Vm {
             let (ox, oy) = self.scene.abs_pos(o);
             for (i, b) in pm.buttons.iter().enumerate() {
                 if !self.prevmenu_item_visible(n, i, &b.name)
-                    || !self.prevmenu_item_enabled(n, i, &b.name)
+                    || (enabled_only && !self.prevmenu_item_enabled(n, i, &b.name))
                 {
                     continue;
                 }

@@ -10,7 +10,7 @@ use crate::lsb::names::Func;
 use crate::lsb::{CmdType, Command, LiveParser, Lsb, Param, Prop};
 pub use crate::scene::ROOT;
 use crate::scene::{Kind, Pending, Playback, Scene, TextItem, prop_of};
-use crate::text::TextRenderer;
+use crate::text::{FontCacheKey, TextRenderer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,6 +22,7 @@ mod media;
 mod menu;
 mod screen;
 mod slider;
+mod snapshot;
 mod step_flow;
 mod step_media;
 mod step_menu;
@@ -89,6 +90,10 @@ pub enum Event {
         channel: String,
         duration_ms: u64,
     },
+    SetSoundVolume {
+        channel: String,
+        volume: f32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +136,8 @@ struct Frame {
     sender: Option<String>,
     event_prop: Option<u8>,
     auto_scrap_sender: bool,
+    /// Set when a pending/in-flight `ONNOTIFY("PAUSE")` handler is invalidated by a click/resume.
+    stale_pause_notify: bool,
 }
 
 /// Botón de un PrevMenu, en coordenadas relativas al objeto.
@@ -161,6 +168,8 @@ pub struct CinemaPlayback {
     pub duration_ms: f64,
     /// PR_REPEAT: al terminar la línea de tiempo vuelve al primer frame.
     pub repeat: bool,
+    /// Timestamp when `PAUSED`/`ANIPAUSED` froze playback, if currently paused.
+    pub paused_at: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -188,9 +197,40 @@ struct VideoFrame {
     sequence: u64,
 }
 
+struct ExternalVideoPlayback {
+    id: u32,
+    width: u32,
+    height: u32,
+    playing: bool,
+    paused: bool,
+    volume: f32,
+    repeat: bool,
+}
+
+struct SoundPlayback {
+    /// Resolved asset path for duration lookup (`None` when source is empty or missing).
+    file: Option<String>,
+    /// Playback start timestamp once PCM duration is known.
+    started_at_ms: Option<f64>,
+    /// Natural clip duration in milliseconds once decoded (`Some(0.0)` if empty/missing/failed).
+    duration_ms: Option<f64>,
+    /// Explicit fade/stop deadline set by `MovieStop` (always stops & scraps when reached).
+    stop_at_ms: Option<f64>,
+    /// Last volume gain (`0.0..=1.0`) synchronized to the host audio mixer.
+    volume: f32,
+    repeat: bool,
+    paused: bool,
+    paused_at_ms: Option<f64>,
+    playing: bool,
+    /// True once `Event::PlaySound` has been emitted to the host audio mixer.
+    audio_started: bool,
+}
+
 /// Un reloj de medio por objeto. El placeholder, el LCM y el vídeo no conviven.
 enum Clock {
     Video(VideoPlayback),
+    ExternalVideo(ExternalVideoPlayback),
+    Sound(SoundPlayback),
     Cinema {
         movie: Option<CinemaPlayback>,
         /// Plazo de una pasada. `None` si repite, o si ese plazo ya disparó ONPLAYEND.
@@ -237,15 +277,30 @@ pub(crate) fn resolve_system_sound(
     data: &crate::archive::GameData,
     source: &str,
 ) -> Option<String> {
-    data.resolve(source, SOUND_EXTS).or_else(|| {
-        let source = source.trim_start_matches(['\\', '/']);
-        data.resolve(&format!("サウンド\\{source}"), SOUND_EXTS)
-    })
+    if let Some(found) = data.resolve(source, SOUND_EXTS) {
+        return Some(found);
+    }
+    let trimmed = source.trim_start_matches(['\\', '/']);
+    for prefix in [
+        "サウンド\\",
+        "サウンド\\BGM\\",
+        "サウンド\\ＢＧＭ\\",
+        "サウンド\\SE\\",
+        "サウンド\\ＳＥ\\",
+        "サウンド\\VOICE\\",
+        "サウンド\\ボイス\\",
+    ] {
+        if let Some(found) = data.resolve(&format!("{prefix}{trimmed}"), SOUND_EXTS) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl CinemaPlayback {
     pub fn playhead_ms(&self, now: f64) -> f64 {
-        let elapsed = (now - self.started_at).max(0.0);
+        let eff_now = self.paused_at.unwrap_or(now);
+        let elapsed = (eff_now - self.started_at).max(0.0);
         // REPEAT de un cine de imágenes no rebobina los clips ya vistos.
         // El último GAL se queda y su ciclo (duración del clip) vuelve a empezar.
         // Un cine de texto (cuenta atrás) sigue dando la vuelta a toda la línea.
@@ -308,11 +363,6 @@ pub(crate) struct FlipPlan {
     fade: Vec<String>,
     /// Entra desde negro en la segunda mitad del tiempo.
     fade_in: Vec<String>,
-    fade_out: bool,
-    /// La primera placa archivada es la base (el título) y se conserva.
-    remember_base: bool,
-    /// Frame de esa primera placa. Lo creado después se tira con `Delete`.
-    base_born: Option<u64>,
 }
 
 pub struct Vm {
@@ -320,7 +370,7 @@ pub struct Vm {
     pub save_dir: PathBuf,
     translations: HashMap<String, String>,
     pending_component_dimensions: Option<(String, u32, u32)>,
-    menu_fonts: HashMap<String, Option<TextRenderer>>,
+    menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     menu_font_override: Option<(PathBuf, u32)>,
     pixel_fonts: Arc<PixelFontCatalog>,
     frames: Vec<Frame>,
@@ -329,6 +379,8 @@ pub struct Vm {
     /// (conservar solo ステータス = scope 3). **fuente primaria** scopes 0|3
     /// persistentes en livenyan; 3 = status en `sequence.html`「リセット」.
     global_scopes: HashMap<String, u32>,
+    status_dirty: bool,
+    last_status_flush_ms: f64,
     pub scene: Scene,
     pub state: State,
     /// Menús `Menu` abiertos. El último es el que recibe el clic. Sobrevive a un
@@ -338,6 +390,8 @@ pub struct Vm {
     pub opts: Options,
     pub events: Vec<Event>,
     selected_string: Value,
+    selected_index: i64,
+    sound_on: bool,
     active_component: String,
     hovered_object: Option<String>,
     /// Última posición lógica del ratón (-1,-1 = fuera).
@@ -346,6 +400,9 @@ pub struct Vm {
     slider_focus: Option<String>,
     edit_cursors: HashMap<String, usize>,
     video_generation: u64,
+    derived_videos: crate::video::DerivedVideoCatalog,
+    next_external_video_id: u32,
+    video_commands: Vec<crate::video::VideoCommand>,
     pub stats: HashMap<&'static str, u64>,
     pub steps: u64,
     warned: HashSet<String>,
@@ -354,6 +411,7 @@ pub struct Vm {
     pub skip: bool,
     pub queue: std::collections::VecDeque<ObjEvent>,
     yielded: bool,
+    while_back_edges: u32,
     budget_location: Option<String>,
     last_budget_report_ms: f64,
     pressed_keys: HashSet<usize>,
@@ -407,11 +465,6 @@ pub struct Vm {
     wipe_fade: Option<wipe::WipeFade>,
     /// Placas archivadas (no hay un segundo framebuffer: una sola pasada).
     plates: Vec<std::collections::HashSet<String>>,
-    /// Nombres de la primera placa. Al cubrir de nuevo no se archivan las sobras.
-    base_plate: Option<std::collections::HashSet<String>>,
-    /// Cohort de esa placa. Un `Delete` posterior borra lo nacido desde ahí.
-    base_born: Option<u64>,
-    frame_id: u64,
     /// `<TEXTSPD>` / `TXSP*`: ms/carácter y si es ABSOLUTE (script.html).
     /// Relativo: **interpretación** baseline [`TEXT_SPEED_BASELINE_CPS`].
     text_char_ms: HashMap<String, TextSpeedOverride>,
@@ -421,12 +474,20 @@ pub struct Vm {
     wipe_flash: Option<wipe::WipeFlash>,
     /// Archivos virtuales `mem:` (calc.html). Se descartan al salir del proceso.
     mem_files: HashMap<String, Vec<u8>>,
-    /// Última captura CPU (solo tras SaveScreen on-demand; no cada frame).
-    screen_rgba: Option<(u32, u32, Vec<u8>)>,
     /// SaveScreen diferido hasta el próximo render de escena (evita readback continuo).
-    pub pending_savescreen: Option<SaveScreenRequest>,
+    pub pending_savescreen: Vec<SaveScreenRequest>,
     /// Imágenes decodificadas desde mem:/save: (caché de draw; RefCell → draw con `&Vm`).
     vfs_image_cache: std::cell::RefCell<HashMap<String, std::sync::Arc<crate::gal::Image>>>,
+    /// Tamaño lógico de presentación de texturas SaveScreen almacenadas a tamaño del target.
+    vfs_layout: HashMap<String, (u32, u32)>,
+    /// Variable temporal de sistema `@Temp` (`AssignTemp`): nombre de la variable enlazada.
+    temp_var: Option<String>,
+    /// Pila de snapshots de variables guardadas por `PushVar(...)` / restauradas por `PopVar()`.
+    pub(super) var_stack: Vec<Vec<(String, Option<Value>)>>,
+    /// Mapas de zonas interactivas `.imp` cargados para componentes `MapImgNew` (`PR_MAPSOURCE`).
+    pub(super) image_maps: HashMap<String, crate::imp::ImageMap>,
+    /// Índice del área `.imp` actualmente bajo el ratón por cada `MapImgNew`.
+    pub(super) image_map_hover: HashMap<String, usize>,
 }
 
 /// Pedido de captura calc.html SaveScreen (path + resample opcional).
@@ -435,6 +496,8 @@ pub struct SaveScreenRequest {
     pub path: String,
     pub resample_w: u32,
     pub resample_h: u32,
+    /// Objetos visibles de la superficie delantera en el instante de `SaveScreen`.
+    pub visible_names: HashSet<String>,
 }
 
 /// Override de velocidad de texto desde tags LiveNovel.
@@ -523,7 +586,43 @@ impl Vm {
         object.play.as_mut()
     }
 
+    pub(crate) fn cancel_pending_pause_notify(&mut self, obj: &str) {
+        self.queue.retain(|ev| {
+            !(ev.obj == obj
+                && ev.prop == Prop::ONNOTIFY
+                && ev.params.first().map(Value::as_str).as_deref() == Some("PAUSE"))
+        });
+        for frame in &mut self.frames {
+            if frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+                && frame.params.first().map(Value::as_str).as_deref() == Some("PAUSE")
+            {
+                frame.stale_pause_notify = true;
+            }
+        }
+    }
+
+    pub(crate) fn in_stale_pause_notify(&self, obj: &str) -> bool {
+        self.frames.iter().rev().any(|frame| {
+            frame.stale_pause_notify
+                && frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+        })
+    }
+
+    fn has_active_notify_for(&self, obj: &str) -> bool {
+        self.frames.iter().any(|frame| {
+            !frame.stale_pause_notify
+                && frame.sender.as_deref() == Some(obj)
+                && frame.event_prop == Some(Prop::ONNOTIFY)
+        }) || self
+            .queue
+            .iter()
+            .any(|ev| ev.obj == obj && ev.prop == Prop::ONNOTIFY)
+    }
+
     fn clear_play(&mut self, name: &str) {
+        self.cancel_pending_pause_notify(name);
         if let Some(object) = self.scene.get_mut(name) {
             object.play = None;
         }
@@ -559,12 +658,83 @@ impl Vm {
         }
     }
 
+    fn external_video_of(&self, name: &str) -> Option<&ExternalVideoPlayback> {
+        match self.clocks.get(name) {
+            Some(Clock::ExternalVideo(video)) => Some(video),
+            _ => None,
+        }
+    }
+
+    fn external_video_mut(&mut self, name: &str) -> Option<&mut ExternalVideoPlayback> {
+        match self.clocks.get_mut(name) {
+            Some(Clock::ExternalVideo(video)) => Some(video),
+            _ => None,
+        }
+    }
+
+    pub fn set_derived_videos(&mut self, catalog: crate::video::DerivedVideoCatalog) {
+        self.derived_videos = catalog;
+    }
+
+    pub fn take_video_commands(&mut self) -> Vec<crate::video::VideoCommand> {
+        std::mem::take(&mut self.video_commands)
+    }
+
+    pub fn external_video_info(&self, name: &str) -> Option<(u32, u32, u32)> {
+        let ext = self.external_video_of(name)?;
+        Some((ext.id, ext.width, ext.height))
+    }
+
+    pub fn has_external_video_id(&self, id: u32) -> bool {
+        self.clocks
+            .values()
+            .any(|clock| matches!(clock, Clock::ExternalVideo(ext) if ext.id == id))
+    }
+
+    pub(crate) fn alloc_external_video_id(&mut self) -> u32 {
+        let id = if self.next_external_video_id == 0 {
+            1
+        } else {
+            self.next_external_video_id
+        };
+        self.next_external_video_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn resolve_derived_video(&self, src: &str) -> Option<crate::video::DerivedVideoEntry> {
+        if src.is_empty() || self.derived_videos.is_empty() {
+            return None;
+        }
+        if let Some(resolved) = self.assets.data().resolve(src, VIDEO_EXTS)
+            && let Some(entry) = self.derived_videos.get(&resolved)
+        {
+            return Some(entry.clone());
+        }
+        self.derived_videos.resolve(src, VIDEO_EXTS).cloned()
+    }
+
+    pub fn notify_video_ended(&mut self, id: u32) {
+        let Some(name) = self.clocks.iter().find_map(|(name, clock)| match clock {
+            Clock::ExternalVideo(ext) if ext.id == id => Some(name.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        if let Some(ext) = self.external_video_mut(&name) {
+            ext.playing = false;
+        }
+        if let Some(obj) = self.scene.get_mut(&name) {
+            obj.props.insert(Prop::PLAYING, Value::Bool(false));
+        }
+        self.finish_visual_playback(&name);
+    }
+
     fn video_names(&self) -> Vec<String> {
         self.clocks
             .iter()
             .filter_map(|(name, clock)| match clock {
-                Clock::Video(_) => Some(name.clone()),
-                Clock::Cinema { .. } => None,
+                Clock::Video(_) | Clock::ExternalVideo(_) => Some(name.clone()),
+                Clock::Cinema { .. } | Clock::Sound(_) => None,
             })
             .collect()
     }
@@ -633,8 +803,11 @@ impl Vm {
             .collect()
     }
 
-    fn clear_clock(&mut self, name: &str) {
-        self.clocks.remove(name);
+    pub(crate) fn clear_clock(&mut self, name: &str) {
+        if let Some(Clock::ExternalVideo(ext)) = self.clocks.remove(name) {
+            self.video_commands
+                .push(crate::video::VideoCommand::Stop { id: ext.id });
+        }
     }
 
     /// Placeholder sin LCM, o plazo de una pasada sobre un cinema ya puesto.
@@ -706,7 +879,39 @@ impl Vm {
     }
 
     fn script_can_step(&self) -> bool {
-        matches!(self.state, State::Running | State::Menu { .. })
+        !self.frames.is_empty() && matches!(self.state, State::Running | State::Menu { .. })
+    }
+
+    fn has_interactive_event_handlers(&self) -> bool {
+        if !self.queue.is_empty() || !self.timers.is_empty() {
+            return true;
+        }
+        const PROPS: &[u8] = &[
+            Prop::ONLBTNUP,
+            Prop::ONLBTNDOWN,
+            Prop::ONRBTNUP,
+            Prop::ONRBTNDOWN,
+            Prop::ONMOUSEIN,
+            Prop::ONMOUSEOUT,
+            Prop::ONMOUSEMOVE,
+            Prop::ONWHEELDOWN,
+            Prop::ONWHEELUP,
+            Prop::ONMAPIN,
+            Prop::ONMAPOUT,
+            Prop::ONIDLE,
+            Prop::ONNOTIFY,
+            Prop::ONSELECT,
+            Prop::ONKEYDOWN,
+            Prop::ONKEYUP,
+            Prop::ONKEYREPEAT,
+            Prop::ONHOLD,
+            Prop::ONRELEASE,
+            Prop::ONLINK,
+        ];
+        self.scene.live().any(|o| {
+            self.scene.effective_visible(o)
+                && PROPS.iter().any(|&p| !o.str(p).trim().is_empty())
+        })
     }
 
     /// Menú que debe recibir el clic: el estado modal, o el que quedó abierto
@@ -745,6 +950,8 @@ impl Vm {
             frames: vec![],
             globals: HashMap::new(),
             global_scopes: HashMap::new(),
+            status_dirty: false,
+            last_status_flush_ms: f64::NEG_INFINITY,
             scene: Scene::default(),
             state: State::Running,
             modal_menus: Vec::new(),
@@ -752,6 +959,8 @@ impl Vm {
             opts,
             events: vec![],
             selected_string: Value::Str(String::new()),
+            selected_index: 0,
+            sound_on: true,
             active_component: String::new(),
             hovered_object: None,
             mouse: (-1.0, -1.0),
@@ -759,6 +968,9 @@ impl Vm {
             slider_focus: None,
             edit_cursors: HashMap::new(),
             video_generation: 0,
+            derived_videos: crate::video::DerivedVideoCatalog::default(),
+            next_external_video_id: 1,
+            video_commands: Vec::new(),
             stats: HashMap::new(),
             steps: 0,
             warned: HashSet::new(),
@@ -767,6 +979,7 @@ impl Vm {
             skip: false,
             queue: Default::default(),
             yielded: false,
+            while_back_edges: 0,
             budget_location: None,
             last_budget_report_ms: f64::NEG_INFINITY,
             pressed_keys: HashSet::new(),
@@ -805,17 +1018,38 @@ impl Vm {
             flip_plan: None,
             wipe_fade: None,
             plates: Vec::new(),
-            base_plate: None,
-            base_born: None,
-            frame_id: 0,
             text_char_ms: HashMap::new(),
             quake: None,
             wipe_flash: None,
             mem_files: HashMap::new(),
-            screen_rgba: None,
-            pending_savescreen: None,
+            pending_savescreen: Vec::new(),
             vfs_image_cache: std::cell::RefCell::new(HashMap::new()),
+            vfs_layout: HashMap::new(),
+            temp_var: None,
+            var_stack: Vec::new(),
+            image_maps: HashMap::new(),
+            image_map_hover: HashMap::new(),
         };
+        // Seed scope-3 status globals from the project's `.lpb` settings table
+        // (e.g., `ステータス最終セーブ番号 = -1`, `StatusBGMVolume = 1000`, etc.)
+        // before any scripts or `statussavedata` load override them.
+        if let Some(lpb_name) = vm
+            .assets
+            .data()
+            .names()
+            .into_iter()
+            .find(|n| n.to_ascii_lowercase().ends_with(".lpb"))
+            && let Ok(bytes) = vm.assets.data().read(&lpb_name)
+            && let Ok(project) = crate::game::parse_lpb(&bytes)
+        {
+            for (k, v) in project.initial_globals {
+                vm.global_scopes.insert(k.clone(), 3);
+                vm.globals.insert(k, v);
+            }
+        }
+        if crate::save::has_virtual_save_store() {
+            vm.load_persisted_status();
+        }
         vm.prefetch_from(&script, 0);
         vm.frames.push(Frame {
             script,
@@ -827,6 +1061,7 @@ impl Vm {
             sender: None,
             event_prop: None,
             auto_scrap_sender: false,
+            stale_pause_notify: false,
         });
         Ok(vm)
     }
@@ -916,8 +1151,13 @@ impl Vm {
     }
 
     fn lookup(&self, name: &str) -> Option<&Value> {
-        if name == "@SelStr" {
+        if name.eq_ignore_ascii_case("@SelStr") {
             Some(&self.selected_string)
+        } else if name.eq_ignore_ascii_case("@Temp") {
+            self.temp_var
+                .as_deref()
+                .filter(|target| !target.eq_ignore_ascii_case("@Temp"))
+                .and_then(|target| self.lookup(target))
         } else {
             self.frames
                 .iter()
@@ -932,11 +1172,53 @@ impl Vm {
     }
 
     fn assign(&mut self, name: &str, v: Value) {
-        if name == "@SelStr" {
+        if name.eq_ignore_ascii_case("@SelStr") {
             self.selected_string = v;
             return;
         }
-        if name == "@ActiveCompo" {
+        if name.eq_ignore_ascii_case("@SelIndex") {
+            self.selected_index = v.as_int();
+            return;
+        }
+        if name.eq_ignore_ascii_case("@HistoryMaxCount") {
+            self.history_max = v.as_int().max(0);
+            if self.history_max > 0 {
+                let cap = self.history_max as usize;
+                while self.history.len() > cap {
+                    self.history.pop_front();
+                }
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("@SoundON") {
+            let on = v.truthy();
+            if self.sound_on != on {
+                self.sound_on = on;
+                let updates: Vec<(String, f32)> = self
+                    .clocks
+                    .iter()
+                    .filter_map(|(ch, clock)| match clock {
+                        Clock::Sound(s) if s.playing => {
+                            Some((ch.clone(), if on { s.volume } else { 0.0 }))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (channel, volume) in updates {
+                    self.events.push(Event::SetSoundVolume { channel, volume });
+                }
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("@Temp") {
+            if let Some(target) = self.temp_var.clone()
+                && !target.eq_ignore_ascii_case("@Temp")
+            {
+                self.assign(&target, v);
+            }
+            return;
+        }
+        if name.eq_ignore_ascii_case("@ActiveCompo") {
             self.active_component = v.as_str();
             if let Some(edit) = self.scene.get(&self.active_component) {
                 self.edit_cursors.insert(
@@ -955,7 +1237,65 @@ impl Vm {
             *slot = v;
             return;
         }
+        if self.global_scopes.get(name) == Some(&3)
+            && self.globals.get(name) != Some(&v)
+        {
+            self.status_dirty = true;
+        }
         self.globals.insert(name.to_string(), v);
+    }
+
+    pub fn load_persisted_status(&mut self) {
+        if let Ok(restored) = crate::save::load_status(&self.save_dir) {
+            for (k, v) in restored {
+                self.global_scopes.insert(k.clone(), 3);
+                self.globals.insert(k, v);
+            }
+        }
+        self.status_dirty = false;
+    }
+
+    pub fn flush_status(&mut self) {
+        if !self.status_dirty {
+            return;
+        }
+        let status = self.status_globals();
+        if !status.is_empty() {
+            let _ = crate::save::save_status(&self.save_dir, &status);
+        }
+        self.status_dirty = false;
+        self.last_status_flush_ms = self.now;
+    }
+
+    pub(crate) fn status_globals(&self) -> HashMap<String, Value> {
+        self.globals
+            .iter()
+            .filter(|(k, _)| self.global_scopes.get(*k) == Some(&3))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// `true` when the VM is at a stable interactive/idle point (not mid-script,
+    /// mid-transition `WaitUntil`, or inside an event handler) so background
+    /// `statussavedata` persistence cannot capture transient transition flags.
+    fn is_idle_for_status_flush(&self) -> bool {
+        if self.frames.is_empty() {
+            return true;
+        }
+        if self.frames.iter().any(|f| f.saved_state.is_some()) {
+            return false;
+        }
+        match self.state {
+            State::WaitText { .. } | State::Menu { .. } | State::Ended => true,
+            State::WaitUntil { .. } => false,
+            State::Running => self.frames.last().is_some_and(|frame| {
+                frame
+                    .script
+                    .commands
+                    .get(frame.pc)
+                    .is_some_and(|cmd| CmdType::from(cmd.kind) == CmdType::Wait)
+            }),
+        }
     }
 
     fn eval(&mut self, e: Option<&LiveParser>) -> Value {
@@ -976,12 +1316,29 @@ impl Vm {
         matches!(self.state, State::Ended)
     }
 
+    /// True when a message box can accept a click (visible, not ignoring mouse clicks,
+    /// or hidden while no event handler such as `閉じる` is currently waiting on `@LClick`).
+    pub(crate) fn message_box_accepts_click(&self, object: &crate::scene::Obj) -> bool {
+        if object.ignores_mouse(crate::scene::MouseHit::Left) {
+            return false;
+        }
+        self.scene.effective_visible(object)
+            || !self.frames.iter().any(|f| f.saved_state.is_some())
+    }
+
     /// Clic / avance del usuario: completa o libera el texto en reproducción.
     pub fn click(&mut self) {
         // 1) texto apareciendo -> mostrarlo entero
         let mut revealed = false;
         let names = self.play_names();
         for n in &names {
+            if !self
+                .scene
+                .get(n)
+                .is_some_and(|o| self.message_box_accepts_click(o))
+            {
+                continue;
+            }
             let Some(p) = self.play_mut(n) else {
                 continue;
             };
@@ -1006,29 +1363,53 @@ impl Vm {
         let mut released = false;
         let mut released_names = Vec::new();
         for name in self.play_names() {
+            let Some(o) = self.scene.get(&name) else {
+                continue;
+            };
+            if !self.message_box_accepts_click(o) {
+                continue;
+            }
+            let text_paused = o.get(Prop::TEXTPAUSED).is_some_and(Value::truthy);
+            let active_notify = self.has_active_notify_for(&name);
             let Some(p) = self.play_mut(&name) else {
                 continue;
             };
-            if p.waiting_click {
+            let stranded_pause = text_paused
+                && !p.waiting_click
+                && !active_notify
+                && p.wait_for.is_none()
+                && (!p.plan.is_empty() || p.pos < p.cur.len());
+            if p.waiting_click || stranded_pause {
                 p.waiting_click = false;
                 released = true;
                 released_names.push(name);
             }
         }
         for name in &released_names {
+            self.cancel_pending_pause_notify(name);
             if let Some(o) = self.scene.get_mut(name) {
                 o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                o.props.insert(Prop::PLAYING, Value::Bool(true));
+                let cur_idx = o.int(Prop::INDEX, 0);
+                let count = o.int(Prop::COUNT, 1);
+                if cur_idx + 1 < count {
+                    o.props.insert(Prop::INDEX, Value::Int(cur_idx + 1));
+                }
             }
         }
         if released {
             return;
         }
+        let now = self.now;
         let mut skipped_wait = false;
         for name in self.play_names() {
             let Some(playback) = self.play_mut(&name) else {
                 continue;
             };
-            if playback.click_skips_wait && playback.wait_for.take().is_some() {
+            if playback.click_skips_wait
+                && (playback.wait_for.take().is_some() || playback.next > now)
+            {
+                playback.next = now;
                 playback.click_skips_wait = false;
                 skipped_wait = true;
             }
@@ -1036,15 +1417,30 @@ impl Vm {
         if skipped_wait {
             return;
         }
-        let one_shots = self.one_shot_cinemas();
+        let one_shots: Vec<String> = self
+            .one_shot_cinemas()
+            .into_iter()
+            .filter(|name| {
+                !self.scene.get(name).is_some_and(|o| {
+                    o.get(Prop::PAUSED).is_some_and(Value::truthy)
+                        || o.get(Prop::ANIPAUSED).is_some_and(Value::truthy)
+                })
+            })
+            .collect();
         if !one_shots.is_empty() {
             // Clic salta los cinemas de una sola pasada; los que repiten (HUD) siguen
             for name in one_shots {
+                let mut final_idx = None;
                 if let Some(Clock::Cinema { movie, until }) = self.clocks.get_mut(&name) {
                     *until = Some(self.now);
                     if let Some(movie) = movie {
+                        movie.paused_at = None;
                         movie.started_at = self.now - movie.duration_ms;
+                        final_idx = Some(movie.movie.duration_frames.saturating_sub(1) as i64);
                     }
+                }
+                if let (Some(idx), Some(o)) = (final_idx, self.scene.get_mut(&name)) {
+                    o.props.insert(Prop::INDEX, Value::Int(idx));
                 }
             }
             return;
@@ -1059,8 +1455,17 @@ impl Vm {
         }
     }
 
+    /// True when the active modal menu is currently interactive (not suspended via `IGNOREMOUSE`).
+    pub fn modal_menu_interactive(&self) -> bool {
+        self.modal_menu().is_some_and(|(name, _)| {
+            self.scene
+                .get(&name)
+                .is_some_and(|o| !o.ignores_mouse(crate::scene::MouseHit::Left))
+        })
+    }
+
     pub fn active_edit_name(&self) -> Option<&str> {
-        if matches!(self.state, State::Menu { .. }) {
+        if self.modal_menu_interactive() {
             return None;
         }
         let name = self.active_component.as_str();
@@ -1077,7 +1482,10 @@ impl Vm {
             .into_iter()
             .rev()
             .find(|o| {
-                if o.kind != Kind::Edit || !self.scene.effective_visible(o) {
+                if o.kind != Kind::Edit
+                    || o.ignores_mouse(crate::scene::MouseHit::Left)
+                    || !self.scene.effective_visible(o)
+                {
                     return false;
                 }
                 let (left, top) = self.scene.abs_pos(o);
@@ -1251,6 +1659,7 @@ impl Vm {
         }
         self.assign(&var, Value::Str(value.clone()));
         self.assign("@SelStr", Value::Str(value.clone()));
+        self.selected_index = i as i64;
         self.selected
             .insert((name.clone(), MenuItemKey::Index(i as i64)), true);
         if let Some(menu) = self.scene.get_mut(&name) {
@@ -1279,17 +1688,33 @@ impl Vm {
     /// ¿Hay texto esperando un clic del usuario?
     pub fn wants_click(&self) -> bool {
         self.scene.live().any(|object| {
-            object
-                .play
-                .as_ref()
-                .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
+            self.message_box_accepts_click(object)
+                && object
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
         })
     }
 
-    /// ONIDLE de cajas de mensaje (アイドル時.lsb): avance, menú de controles, etc.
-    /// Solo si no hay evento anidado ya en curso y la caja no está tipeando glifos.
-    fn fire_message_idle(&mut self) {
-        if self.frames.iter().any(|f| f.saved_state.is_some()) || !self.queue.is_empty() {
+    pub(crate) fn has_visible_video(&self) -> bool {
+        self.clocks.iter().any(|(name, clock)| {
+            matches!(clock, Clock::Video(_) | Clock::ExternalVideo(_))
+                && self.scene.get(name).is_some_and(|object| {
+                    object.kind == Kind::Movie
+                        && object.get(Prop::PLAYING).is_some_and(Value::truthy)
+                        && self.scene.effective_visible(object)
+                })
+        })
+    }
+
+    /// ONIDLE de objetos visibles (cajas de mensaje `アイドル時.lsb`, relojes,
+    /// fondos reactivos y bucles de interfaz basados en eventos).
+    /// Solo si no hay evento anidado ya en curso y, para cajas de mensaje, no está tipeando.
+    fn fire_idle_events(&mut self) {
+        if matches!(self.state, State::Ended)
+            || self.menu_is_modal()
+            || self.frames.iter().any(|f| f.saved_state.is_some())
+        {
             return;
         }
         let names: Vec<String> = self
@@ -1297,8 +1722,7 @@ impl Vm {
             .draw_order()
             .into_iter()
             .filter(|o| {
-                o.kind == Kind::Message
-                    && self.scene.effective_visible(o)
+                self.scene.effective_visible(o)
                     && o.get(Prop::ONIDLE)
                         .is_some_and(|v| !v.as_str().trim().is_empty())
             })
@@ -1374,8 +1798,11 @@ impl Vm {
     /// evento delante no puede tapar el `ONSELECT`/`ONOPENING`: si no, los clics
     /// se acumulan y salen todos al cerrar.
     fn menu_is_modal(&self) -> bool {
-        if matches!(self.state, State::Menu { .. }) {
-            return true;
+        if let State::Menu { name, .. } = &self.state {
+            return self.scene.get(name).is_some_and(|o| {
+                self.scene.effective_visible(o)
+                    && !o.ignores_mouse(crate::scene::MouseHit::Left)
+            });
         }
         let names: Vec<String> = self
             .modal_menus
@@ -1385,7 +1812,70 @@ impl Vm {
                 _ => None,
             })
             .collect();
-        names.iter().any(|name| self.menu_still_modal(name))
+        names.iter().any(|name| {
+            self.menu_still_modal(name)
+                && self
+                    .scene
+                    .get(name)
+                    .is_some_and(|o| !o.ignores_mouse(crate::scene::MouseHit::Left))
+        })
+    }
+
+    fn modal_menu_tree_contains(&self, object: &str) -> bool {
+        let mut menu_names: Vec<&str> = self
+            .modal_menus
+            .iter()
+            .filter_map(|state| match state {
+                State::Menu { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let State::Menu { name, .. } = &self.state {
+            menu_names.push(name);
+        }
+        menu_names.into_iter().any(|name| {
+            if !self.menu_still_modal(name) {
+                return false;
+            }
+            let mut root = name.to_string();
+            for _ in 0..64 {
+                let Some(parent) = self
+                    .scene
+                    .get(&root)
+                    .map(|component| component.str(Prop::PARENT))
+                else {
+                    break;
+                };
+                if parent.is_empty() || self.scene.get(&parent).is_none() {
+                    break;
+                }
+                root = parent;
+            }
+            let mut current = object.to_string();
+            for _ in 0..64 {
+                if current == root {
+                    return true;
+                }
+                let Some(parent) = self
+                    .scene
+                    .get(&current)
+                    .map(|component| component.str(Prop::PARENT))
+                else {
+                    return false;
+                };
+                if parent.is_empty() || self.scene.get(&parent).is_none() {
+                    return false;
+                }
+                current = parent;
+            }
+            false
+        })
+    }
+
+    fn event_runs_during_menu(&self, event: &ObjEvent) -> bool {
+        matches!(event.prop, Prop::ONOPENING | Prop::ONSELECT)
+            || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
+                && self.modal_menu_tree_contains(&event.obj))
     }
 
     fn promote_menu_event(&mut self) -> bool {
@@ -1395,7 +1885,7 @@ impl Vm {
         let Some(index) = self
             .queue
             .iter()
-            .position(|ev| matches!(ev.prop, Prop::ONOPENING | Prop::ONSELECT))
+            .position(|event| self.event_runs_during_menu(event))
         else {
             return !matches!(self.state, State::Menu { .. });
         };
@@ -1411,12 +1901,13 @@ impl Vm {
         if !self.promote_menu_event() {
             return;
         }
+        let menu_blocking = self.menu_is_modal();
         let menu_event = self
             .queue
             .front()
-            .is_some_and(|ev| matches!(ev.prop, Prop::ONOPENING | Prop::ONSELECT));
+            .is_some_and(|event| self.event_runs_during_menu(event));
         if matches!(self.state, State::Ended)
-            || (matches!(self.state, State::Menu { .. }) && !menu_event)
+            || (matches!(self.state, State::Menu { .. }) && menu_blocking && !menu_event)
             || self.frames.len() > 200
         {
             return;
@@ -1475,9 +1966,11 @@ impl Vm {
     /// cooperativa (un While/Wait 0 cede el resto del frame).
     pub fn update(&mut self, now: f64, budget: usize) -> usize {
         self.now = now;
-        self.frame_id = self.frame_id.saturating_add(1);
-        self.scene.set_cohort(self.frame_id);
         self.scene.update(now);
+        if self.skip && self.skip_blocked_by_disabled_menu_item() {
+            log::debug!("ignoring skip input while a visible PrevMenu skip item is disabled");
+            self.skip = false;
+        }
         if self
             .quake
             .as_ref()
@@ -1505,9 +1998,11 @@ impl Vm {
         self.update_anims();
         self.update_cinemas();
         self.update_videos();
-        self.fire_message_idle();
+        self.update_sounds();
+        self.fire_idle_events();
         self.dispatch_events();
         self.yielded = false;
+        self.while_back_edges = 0;
         let mut n = 0;
         let mut budget_location = None;
         let mut sampled_locations: HashMap<String, u64> = HashMap::new();
@@ -1549,6 +2044,13 @@ impl Vm {
         }
         // El texto puede haber empezado en este frame
         self.update_plays();
+        if self.status_dirty
+            && crate::save::has_virtual_save_store()
+            && self.is_idle_for_status_flush()
+            && (matches!(self.state, State::Ended) || now - self.last_status_flush_ms >= 5000.0)
+        {
+            self.flush_status();
+        }
         self.mouse_left_click = false;
         self.mouse_right_click = false;
         self.key_clicks.clear();
@@ -1570,6 +2072,10 @@ impl Vm {
         } else {
             self.pressed_keys.remove(&key);
         }
+    }
+
+    pub(crate) fn consume_key_click(&mut self, key: usize) {
+        self.key_clicks.remove(&key);
     }
 
     /// Repetición de tecla (el flanco ya se registró). `@KeyRepeat`, no `@KeyClick`.
@@ -1628,6 +2134,16 @@ impl Vm {
     pub fn set_mouse_wheel(&mut self, up: bool, down: bool) {
         self.wheel_up |= up;
         self.wheel_down |= down;
+        // LiveMaker maps mouse wheel down to virtual key 256 and wheel up to 257
+        // (`@KeyClick[256]` / `@KeyClick[257]`, used by LiveNovel dialogue & backlog).
+        if down {
+            self.key_clicks.insert(256);
+            self.key_repeats.insert(256);
+        }
+        if up {
+            self.key_clicks.insert(257);
+            self.key_repeats.insert(257);
+        }
     }
 
     pub fn is_hovered(&self, name: &str) -> bool {
@@ -1737,6 +2253,7 @@ impl Vm {
                 sender: None,
                 event_prop: None,
                 auto_scrap_sender: false,
+                stale_pause_notify: false,
             });
         } else if let Some(f) = self.frames.last_mut() {
             f.script = script;
@@ -2026,7 +2543,12 @@ impl Vm {
     fn do_return(&mut self, v: Value) {
         let f = self.frames.pop();
         if self.frames.is_empty() {
-            self.state = State::Ended;
+            if !self.has_interactive_event_handlers() {
+                self.state = State::Ended;
+            } else {
+                self.state = State::Running;
+                self.reapply_modal_menu();
+            }
             return;
         }
         if let Some(f) = f {
@@ -2090,7 +2612,12 @@ impl Vm {
 
     fn retire_objects(&mut self, objects: Vec<crate::scene::Obj>) {
         for o in objects {
-            self.clocks.remove(&o.name);
+            if o.kind == Kind::Other(CmdType::Sound as u8) {
+                self.events.push(Event::StopSound {
+                    channel: o.name.clone(),
+                });
+            }
+            self.clear_clock(&o.name);
             self.timers.remove(&o.name);
             self.prevmenus.remove(&o.name);
             self.forget_deleted_component(&o.name);
@@ -2133,6 +2660,50 @@ impl Vm {
         }
     }
 
+    /// Measures a `Caption` object's rendered `(width, height)` using the active font and
+    /// `prepare_display_text`, and caches the result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp`
+    /// and click hit-testing (`pointer_box`) stay pixel-accurate immediately after creation/edit.
+    pub(crate) fn sync_caption_metrics(&mut self, name: &str) {
+        let Some(o) = self.scene.get(name) else {
+            return;
+        };
+        if o.kind != Kind::Caption {
+            return;
+        }
+        let raw_text = o.str(Prop::TEXT);
+        let family = o.str(Prop::FONTNAME);
+        let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f32;
+        let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
+        let font_style = o.int(Prop::FONTSTYLE, 0) as u8;
+        let prepared = crate::text::prepare_display_text(&raw_text);
+        let line_count = prepared.lines().count().max(1) as i64;
+        let measured_w = if prepared.is_empty() {
+            0i64
+        } else if let Some(renderer) = self.message_font(&family, font_h, font_style) {
+            let px = renderer.size_for_cell_height(font_h);
+            prepared
+                .lines()
+                .map(|line| renderer.measure_text_width_raw_styled(line, px, font_style))
+                .fold(0.0f32, f32::max)
+                .ceil() as i64
+        } else {
+            prepared
+                .lines()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| f64::from(font_h) * caption_char_width(c))
+                        .sum::<f64>()
+                })
+                .fold(0.0f64, f64::max)
+                .ceil() as i64
+        };
+        let measured_h = (line_count as f32 * (font_h + line_space)).ceil() as i64;
+        if let Some(obj) = self.scene.get_mut(name) {
+            obj.props.insert(Prop::ORIGWIDTH, Value::Int(measured_w));
+            obj.props.insert(Prop::ORIGHEIGHT, Value::Int(measured_h));
+        }
+    }
+
     /// GetProp con valores por defecto del tipo adecuado: cadena vacía para propiedades de
     /// texto (PARENT, SOURCE, eventos...), VISIBLE=false si el objeto no existe
     /// (LiveNovel: `__vis = GetProp(土台, VISIBLE)` tras ObjDel de historial → caja
@@ -2164,11 +2735,32 @@ impl Vm {
                     true,
                     if p == Prop::NAME {
                         Some(Value::Str(o.name.clone()))
+                    } else if p == Prop::COMPOTYPE {
+                        Some(Value::Int(i64::from(o.layer_type)))
                     } else {
                         o.get(p).cloned()
                     },
                 ),
-                None => (false, None),
+                None => (
+                    false,
+                    if p == Prop::COMPOTYPE {
+                        if self.scene.has_motion(obj) {
+                            Some(Value::Int(i64::from(
+                                crate::scene::LayerType::PropMotion as u8,
+                            )))
+                        } else if self.cabinets.contains_key(obj) {
+                            Some(Value::Int(i64::from(
+                                crate::scene::LayerType::Cabinet as u8,
+                            )))
+                        } else {
+                            None
+                        }
+                    } else if p == Prop::PAUSED {
+                        self.scene.motion_paused(obj).map(Value::Bool)
+                    } else {
+                        None
+                    },
+                ),
             }
         };
         if let Some(v) = v {
@@ -2177,8 +2769,12 @@ impl Vm {
         if let Some(o) = self.scene.get(obj) {
             if matches!(p, Prop::WIDTH | Prop::ORIGWIDTH) {
                 if o.kind == Kind::Caption {
-                    let text = o.str(Prop::TEXT);
-                    let font_h = o.int(Prop::FONTHEIGHT, 18).max(1) as f64;
+                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int).filter(|&w| w > 0) {
+                        return Value::Int(ow);
+                    }
+                    let raw = o.str(Prop::TEXT);
+                    let text = crate::text::prepare_display_text(&raw);
+                    let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f64;
                     let max_w = text
                         .lines()
                         .map(|line| {
@@ -2197,8 +2793,12 @@ impl Vm {
                 }
             } else if matches!(p, Prop::HEIGHT | Prop::ORIGHEIGHT) {
                 if o.kind == Kind::Caption {
-                    let text = o.str(Prop::TEXT);
-                    let font_h = o.int(Prop::FONTHEIGHT, 18).max(1);
+                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int).filter(|&h| h > 0) {
+                        return Value::Int(oh);
+                    }
+                    let raw = o.str(Prop::TEXT);
+                    let text = crate::text::prepare_display_text(&raw);
+                    let font_h = o.int(Prop::FONTHEIGHT, 24).max(1);
                     let linespace = o.int(Prop::LINESPACE, 0);
                     let lines = text.lines().count().max(1) as i64;
                     return Value::Int(lines * (font_h + linespace));
@@ -2232,79 +2832,77 @@ impl Vm {
     /// Variables de sistema que el motor original provee.
     fn system_var(&self, name: &str) -> Option<Value> {
         let (w, h) = self.opts.screen;
+        if name.starts_with('@') {
+            let lower = name.to_ascii_lowercase();
+            return Some(match lower.as_str() {
+                "@scrwidth" => Value::Int(w as i64),
+                "@scrheight" => Value::Int(h as i64),
+                "@mousex" => Value::Int(self.mouse.0.round() as i64),
+                "@mousey" => Value::Int(self.mouse.1.round() as i64),
+                "@wheelup" => Value::Bool(self.wheel_up),
+                "@wheeldown" => Value::Bool(self.wheel_down),
+                "@selstr" => self.selected_string.clone(),
+                "@selindex" => Value::Int(self.selected_index),
+                "@pi" => Value::Float(std::f64::consts::PI),
+                "@historymaxcount" => Value::Int(self.history_max),
+                "@soundon" => Value::Bool(self.sound_on),
+                "@temp" => self
+                    .temp_var
+                    .as_deref()
+                    .filter(|target| !target.eq_ignore_ascii_case("@Temp"))
+                    .and_then(|target| {
+                        self.lookup(target)
+                            .cloned()
+                            .or_else(|| self.system_var(target))
+                    })
+                    .unwrap_or(Value::Empty),
+                "@activecompo" => Value::Str(self.active_component.clone()),
+                "@lclick" => Value::Bool(self.mouse_left_click),
+                "@rclick" => Value::Bool(self.mouse_right_click),
+                "@lpush" => Value::Bool(self.mouse_left),
+                "@rpush" => Value::Bool(self.mouse_right),
+                // docs/livenovel/calc.html: clic, pulsación y repetición por código de tecla.
+                "@keyclick" => self.key_flags(&self.key_clicks),
+                "@keypush" => self.key_flags(&self.pressed_keys),
+                "@keyrepeat" => self.key_flags(&self.key_repeats),
+                // Por marco de llamada: cada Call apila los suyos y se recuperan al volver
+                "@paramstr" => Value::Array(
+                    self.frames
+                        .last()
+                        .map(|f| f.params.iter().map(|v| Value::Str(v.as_str())).collect())
+                        .unwrap_or_default(),
+                ),
+                "@sender" => Value::Str(
+                    self.frames
+                        .iter()
+                        .rev()
+                        .find_map(|f| f.sender.clone())
+                        .unwrap_or_default(),
+                ),
+                "@paramcount" => Value::Int(
+                    self.frames
+                        .last()
+                        .map(|f| f.params.len() as i64)
+                        .unwrap_or(0),
+                ),
+                "@stackcount" => Value::Int(self.frames.len() as i64),
+                "@year" => Value::Str(format!("{}", crate::clock::calendar_now().0)),
+                "@month" => Value::Int(crate::clock::calendar_now().1),
+                "@day" => Value::Int(crate::clock::calendar_now().2),
+                "@hour" => Value::Int(crate::clock::calendar_now().3),
+                "@min" => Value::Int(crate::clock::calendar_now().4),
+                "@sec" => Value::Int(crate::clock::calendar_now().5),
+                "@tickcount" => Value::Int(self.now.round().max(0.0) as i64),
+                _ => return None,
+            });
+        }
         Some(match name {
-            "@ScrWidth" => Value::Int(w as i64),
-            "@ScrHeight" => Value::Int(h as i64),
-            "@WheelUp" => Value::Bool(self.wheel_up),
-            "@WheelDown" => Value::Bool(self.wheel_down),
-            "@SelStr" => self.selected_string.clone(),
-            "@ActiveCompo" => Value::Str(self.active_component.clone()),
-            "@LClick" => Value::Bool(self.mouse_left_click),
-            "@RClick" => Value::Bool(self.mouse_right_click),
-            "@LPush" => Value::Bool(self.mouse_left),
-            "@RPush" => Value::Bool(self.mouse_right),
-            // docs/livenovel/calc.html: clic, pulsación y repetición por código de tecla.
-            "@KeyClick" => self.key_flags(&self.key_clicks),
-            "@KeyPush" => self.key_flags(&self.pressed_keys),
-            "@KeyRepeat" => self.key_flags(&self.key_repeats),
             // docs/livenovel/text.html: PR_TEXTDELAY 256 = velocidad normal.
             "StatusTextSpeed" => Value::Int(256),
             // El deslizador de auto guarda segundos × 1000. Sin valor de proyecto, 1 s.
             "StatusAutoTextWait" => Value::Int(1000),
             "StatusSkipRead" => Value::Bool(false),
-            // Por marco de llamada: cada Call apila los suyos y se recuperan al volver
-            "@ParamStr" => Value::Array(
-                self.frames
-                    .last()
-                    .map(|f| f.params.iter().map(|v| Value::Str(v.as_str())).collect())
-                    .unwrap_or_default(),
-            ),
-            "@Sender" => Value::Str(
-                self.frames
-                    .iter()
-                    .rev()
-                    .find_map(|f| f.sender.clone())
-                    .unwrap_or_default(),
-            ),
-            "@ParamCount" => Value::Int(
-                self.frames
-                    .last()
-                    .map(|f| f.params.len() as i64)
-                    .unwrap_or(0),
-            ),
-            "@Year" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let days = (s / 86400) as i64;
-                let year = 1970 + days * 400 / 146097;
-                Value::Str(format!("{year}"))
-            }
-            "@Month" => Value::Int(10),
-            "@Day" => Value::Int(25),
-            "@Hour" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int(((s % 86400) / 3600) as i64)
-            }
-            "@Min" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int(((s % 3600) / 60) as i64)
-            }
-            "@Sec" => {
-                let s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                Value::Int((s % 60) as i64)
-            }
-            "StatusSoundON" => Value::Bool(true),
+            "StatusSoundON" => Value::Bool(self.sound_on),
             "StatusSEVolume" => self.lookup("SE音量").cloned().unwrap_or(Value::Int(1000)),
             "ステータスフルスクリーン" => Value::Bool(false),
             "ステータスディスプレイモード" | "ステータスMIDIポート" => {

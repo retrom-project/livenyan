@@ -5,6 +5,18 @@ use crate::lsb::names::Prop;
 use crate::scene::Kind;
 use std::collections::HashMap;
 
+pub(crate) fn parse_menu_choices(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.iter().map(Value::as_str).collect(),
+        other => other
+            .as_str()
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r').to_string())
+            .filter(|line| !line.is_empty())
+            .collect(),
+    }
+}
+
 pub(crate) fn translate_menu_choices(
     source: &[String],
     translations: &HashMap<String, String>,
@@ -47,6 +59,81 @@ impl Vm {
         detail
     }
 
+    /// Synchronizes an open modal `Kind::Menu` (`State::Menu` in `state`, `modal_menus`,
+    /// and any handler `saved_state`) and its auto-measured dimensions after `SetProp`
+    /// mutates `PR_TEXT` or typography/layout properties.
+    pub(crate) fn sync_menu_from_props(&mut self, name: &str) {
+        let Some((props, auto_width, auto_height)) = self.scene.get(name).and_then(|o| {
+            (o.kind == Kind::Menu)
+                .then(|| (o.props.clone(), o.menu_auto_width, o.menu_auto_height))
+        }) else {
+            return;
+        };
+        let values = match props.get(&Prop::TEXT) {
+            Some(v) => parse_menu_choices(v),
+            None => return,
+        };
+        let choices = translate_menu_choices(&values, &self.translations);
+
+        let update_state = |state: &mut State| {
+            if let State::Menu {
+                name: m_name,
+                choices: m_choices,
+                values: m_values,
+                ..
+            } = state
+                && m_name == name
+            {
+                m_choices.clone_from(&choices);
+                m_values.clone_from(&values);
+            }
+        };
+        update_state(&mut self.state);
+        for modal in &mut self.modal_menus {
+            update_state(modal);
+        }
+        for frame in &mut self.frames {
+            if let Some(saved) = frame.saved_state.as_mut() {
+                update_state(saved);
+            }
+        }
+
+        let visible_rows = crate::scene::menu_visible_range(
+            choices.len(),
+            props.get(&Prop::ROWCOUNT).map(Value::as_int).unwrap_or(0),
+            props.get(&Prop::TOPINDEX).map(Value::as_int).unwrap_or(0),
+        )
+        .len();
+        if auto_width
+            && let Some(width) = self.menu_intrinsic_width(&props, &choices, visible_rows)
+        {
+            let width = width.ceil() as i64;
+            self.scene.set(name, Prop::WIDTH, Value::Int(width));
+            self.scene.set(name, Prop::ORIGWIDTH, Value::Int(width));
+        }
+        if auto_height {
+            let font_height = props
+                .get(&Prop::FONTHEIGHT)
+                .map(Value::as_f64)
+                .unwrap_or(24.0);
+            let line_space = props
+                .get(&Prop::LINESPACE)
+                .map(Value::as_f64)
+                .unwrap_or(0.0);
+            let margin_y = props.get(&Prop::MARGINY).map(Value::as_int).unwrap_or(0);
+            let (_, menu_height) = crate::scene::native_menu_size(
+                visible_rows,
+                self.opts.screen.0,
+                font_height,
+                line_space,
+                margin_y,
+            );
+            self.scene.set(name, Prop::HEIGHT, Value::Int(menu_height));
+            self.scene
+                .set(name, Prop::ORIGHEIGHT, Value::Int(menu_height));
+        }
+    }
+
     /// Menu: crea el menú, traduce etiquetas visibles y entra en estado modal.
     ///
     /// Opciones: `PR_TEXT` (p. ej. `@ParamStr[0]` del novel system); si vacío,
@@ -60,15 +147,7 @@ impl Vm {
             .unwrap_or_default();
         let mut choices: Vec<String> = props
             .get(&Prop::TEXT)
-            .map(|v| match v {
-                Value::Array(a) => a.iter().map(|x| x.as_str()).collect(),
-                v => v
-                    .as_str()
-                    .split(['\n'])
-                    .map(|s| s.trim_end_matches('\r').to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            })
+            .map(parse_menu_choices)
             .unwrap_or_default();
         if choices.is_empty()
             && let Some(Value::Array(a)) = self.lookup("_tmp")
@@ -94,6 +173,12 @@ impl Vm {
         );
         let detail = format!("name={name:?} choices={}", choices.len());
         self.prevmenus.remove(&name);
+        let auto_width = !props
+            .get(&Prop::WIDTH)
+            .is_some_and(|width| width.as_int() > 0);
+        let auto_height = !props
+            .get(&Prop::HEIGHT)
+            .is_some_and(|height| height.as_int() > 0);
         let font_height = props
             .get(&Prop::FONTHEIGHT)
             .map(Value::as_f64)
@@ -122,6 +207,10 @@ impl Vm {
             .entry(Prop::ORIGHEIGHT)
             .or_insert(Value::Int(menu_height));
         self.scene.create(&name, Kind::Menu, props);
+        if let Some(menu) = self.scene.get_mut(&name) {
+            menu.menu_auto_width = auto_width;
+            menu.menu_auto_height = auto_height;
+        }
         self.fire(&name, Prop::ONOPENING, vec![]);
         // El script sigue: SetCheck, el título y el Flip van después del Menu.
         // El menú queda modal (el clic entra por choose) sin congelar la VM.

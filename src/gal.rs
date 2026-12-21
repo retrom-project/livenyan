@@ -497,7 +497,7 @@ fn read_gale_frame(r: &mut Rd, info: &Info, ver: u32, prev: &[Frame]) -> R<Frame
     let w = r.i32()?.max(0) as u32;
     let h = r.i32()?.max(0) as u32;
     let bpp = r.i32()? as u32;
-    if ![4, 8, 16, 24, 32].contains(&bpp) {
+    if ![1, 4, 8, 16, 24, 32].contains(&bpp) {
         return err(format!("unsupported bpp {bpp}"));
     }
     let mut palette = Vec::new();
@@ -706,6 +706,12 @@ fn parse_galex_all(d: &[u8], max: usize) -> R<(Info, Vec<Frame>)> {
         let ftrans = attr(ftag, "TransColor")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(-1) as i32;
+        let mut raw_hdr = ftrans.to_le_bytes().to_vec();
+        // GaleX 24/32bpp Frame TransColor is stored as 0x00RRGGBB (matching binary Gale's
+        // B,G,R,0 header byte order); swap R and B so apply_key compares RGB uniformly.
+        if bpp > 8 && ftrans >= 0 && (ftrans as u32) < 0x0100_0000 {
+            raw_hdr.swap(0, 2);
+        }
         frames.push(Frame {
             w,
             h,
@@ -713,7 +719,7 @@ fn parse_galex_all(d: &[u8], max: usize) -> R<(Info, Vec<Frame>)> {
             palette,
             layers,
             delay: fdelay,
-            raw_hdr: ftrans.to_le_bytes().to_vec(),
+            raw_hdr,
         });
     }
     Ok((info, frames))
@@ -1101,9 +1107,12 @@ fn apply_key_frame(f: &Frame, data: &[u8], px: &mut [u8], key: Option<u32>) {
             for x in 0..f.w as usize {
                 let idx = if f.bpp == 8 {
                     data.get(y * st + x).copied()
-                } else {
+                } else if f.bpp == 4 {
                     data.get(y * st + x / 2)
                         .map(|b| if x % 2 == 0 { b >> 4 } else { b & 15 })
+                } else {
+                    data.get(y * st + x / 8)
+                        .map(|b| (b >> (7 - (x % 8))) & 1)
                 };
                 if idx == Some(k as u8) {
                     px[(y * f.w as usize + x) * 4 + 3] = 0;
@@ -1160,9 +1169,15 @@ fn to_rgba(f: &Frame, data: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
                     let c = pal(*row.get(x).unwrap_or(&0) as usize);
                     (c[0], c[1], c[2], 255)
                 }
-                _ => {
+                4 => {
                     let b = *row.get(x / 2).unwrap_or(&0);
                     let i = if x % 2 == 0 { b >> 4 } else { b & 15 };
+                    let c = pal(i as usize);
+                    (c[0], c[1], c[2], 255)
+                }
+                _ => {
+                    let b = *row.get(x / 8).unwrap_or(&0);
+                    let i = (b >> (7 - (x % 8))) & 1;
                     let c = pal(i as usize);
                     (c[0], c[1], c[2], 255)
                 }
@@ -1702,6 +1717,32 @@ mod tests {
             attr(r#" BlockWidth="4" Width="10""#, "Width").as_deref(),
             Some("10")
         );
+    }
+
+    #[test]
+    fn galex_24bpp_frame_transcolor_keys_rgb_red_correctly() {
+        use std::io::Write;
+        let z = |b: &[u8]| {
+            let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(b).unwrap();
+            e.finish().unwrap()
+        };
+        // 0x00DA0205 = 14287365 -> RGB(218, 2, 5)
+        let xml = r#"<?xml version="1.0"?><Frames Version="200" Width="2" Height="1" Bpp="24" Count="1" SyncPal="1" Randomized="0" CompType="0" BGColor="255" BlockWidth="0" BlockHeight="0"><Frame TransColor="14287365" Delay="17" Disposal="2" Count="0" Count="0"><Layers Count="1" Width="2" Height="1" Bpp="24"><Layer Left="0" Top="0" Visible="1" TransColor="-1" Alpha="255" AlphaOn="0" Lock="0" /></Layers></Frame></Frames>"#;
+        // Pixel 0: RGB(218, 2, 5) -> BGR bytes [5, 2, 218]; Pixel 1: RGB(0, 112, 192) -> BGR bytes [192, 112, 0]; stride 8 (pad 2)
+        let zx = z(xml.as_bytes());
+        let pz = z(&[5u8, 2, 218, 192, 112, 0, 0, 0]);
+
+        let mut d = b"GaleX200".to_vec();
+        d.extend_from_slice(&(zx.len() as u32).to_le_bytes());
+        d.extend_from_slice(&zx);
+        d.extend_from_slice(&(pz.len() as u32).to_le_bytes());
+        d.extend_from_slice(&pz);
+        d.extend_from_slice(&0u32.to_le_bytes());
+
+        let img = decode(&d).unwrap();
+        assert_eq!(img.rgba[3], 0, "matching RGB(218,2,5) matte must become transparent");
+        assert_eq!(&img.rgba[4..8], &[0, 112, 192, 255], "foreground pixel must stay opaque");
     }
 
     #[test]

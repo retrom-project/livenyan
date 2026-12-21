@@ -150,22 +150,11 @@ impl Vm {
         object: &crate::scene::Obj,
         horizontal: bool,
     ) -> (Option<SliderPart>, Option<SliderPart>, Option<SliderPart>) {
-        (
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::SOURCE).as_str()),
-                2,
-                horizontal,
-            ),
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::THUMBSOURCE).as_str()),
-                3,
-                horizontal,
-            ),
-            SliderPart::new(
-                self.slider_asset_size(object.str(Prop::BUTTONSOURCE).as_str()),
-                6,
-                horizontal,
-            ),
+        SliderPart::parts(
+            self.slider_asset_size(object.str(Prop::SOURCE).as_str()),
+            self.slider_asset_size(object.str(Prop::THUMBSOURCE).as_str()),
+            self.slider_asset_size(object.str(Prop::BUTTONSOURCE).as_str()),
+            horizontal,
         )
     }
 
@@ -318,6 +307,7 @@ mod tests {
             ]),
         );
         vm.scene.add_motion(Motion {
+            name: None,
             obj: "slider".into(),
             prop: Prop::LEFT,
             from: 10.0,
@@ -325,6 +315,10 @@ mod tests {
             start: 0.0,
             dur: 100.0,
             soft: false,
+            move_type: 0,
+            is_prop_motion: true,
+            paused: false,
+            paused_at: None,
         });
         vm.scene.update(50.0);
         assert!(vm.focus_edit_at(210.0, 25.0));

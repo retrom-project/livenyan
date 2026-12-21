@@ -1,6 +1,7 @@
 //! Apertura de un juego: datos, proyecto (`.lpb`), script de entrada y resolución.
 
 use crate::archive::GameData;
+use crate::lsb::expr::Value;
 use crate::lsb::{Reader, extended_to_f64};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,8 @@ pub struct Project {
     pub audio_formats: String,
     /// (nombre, valor) de los ajustes de sistema.
     pub settings: Vec<(String, String)>,
+    /// Typed initial values for scope-3 (ステータス) globals declared in `.lpb`.
+    pub initial_globals: Vec<(String, Value)>,
     /// Los 16 bytes sin identificar tras el nombre (unk1/unk2 en pylivemaker), como 4 x i32.
     pub unk: [i32; 4],
 }
@@ -59,18 +62,25 @@ pub fn parse_lpb(d: &[u8]) -> Result<Project, String> {
     r.string().map_err(e)?;
     r.string().map_err(e)?;
     let mut settings = Vec::new();
+    let mut initial_globals = Vec::new();
     if let Ok(n) = r.count() {
         for _ in 0..n {
             let Ok(t) = r.u8() else { break };
             let Ok(k) = r.string() else { break };
-            let v = match t {
-                1 => r.i32().map(|v| v.to_string()),
-                2 => r.take(10).map(|b| extended_to_f64(b).to_string()),
-                3 => r.u8().map(|v| v.to_string()),
-                _ => r.string(),
+            let parsed = match t {
+                1 => r.i32().map(|v| (v.to_string(), Value::Int(i64::from(v)))),
+                2 => r
+                    .take(10)
+                    .map(|b| {
+                        let f = extended_to_f64(b);
+                        (f.to_string(), Value::Float(f))
+                    }),
+                3 => r.u8().map(|v| (v.to_string(), Value::Bool(v != 0))),
+                _ => r.string().map(|s| (s.clone(), Value::Str(s))),
             };
-            let Ok(v) = v else { break };
-            settings.push((k, v));
+            let Ok((s, val)) = parsed else { break };
+            settings.push((k.clone(), s));
+            initial_globals.push((k, val));
         }
     }
     Ok(Project {
@@ -80,6 +90,7 @@ pub fn parse_lpb(d: &[u8]) -> Result<Project, String> {
         exit_lsb,
         audio_formats,
         settings,
+        initial_globals,
         unk,
     })
 }
@@ -96,14 +107,28 @@ pub struct Game {
 }
 
 impl Game {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(path: &Path, cfg: &crate::config::Config) -> Result<Self, String> {
         let data = GameData::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "game".into());
+        Self::open_data(path.to_path_buf(), &stem, data, cfg)
+    }
+
+    pub fn open_data(
+        path: PathBuf,
+        default_stem: &str,
+        data: Arc<GameData>,
+        cfg: &crate::config::Config,
+    ) -> Result<Self, String> {
         let project = data
             .names()
             .iter()
             .find(|n| n.to_lowercase().ends_with(".lpb"))
             .and_then(|n| {
-                let started = std::time::Instant::now();
+                let started = crate::clock::Instant::now();
                 let bytes = data.read(n).ok()?;
                 log::info!(
                     "load project {n}: {} bytes in {:.1} ms",
@@ -113,10 +138,11 @@ impl Game {
                 Some(bytes)
             })
             .and_then(|d| parse_lpb(&d).map_err(|e| log::warn!("lpb: {e}")).ok());
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "game".into());
+        let stem = if default_stem.is_empty() {
+            "game".to_string()
+        } else {
+            default_stem.to_string()
+        };
         let title = project
             .as_ref()
             .map(|p| p.name.clone())
@@ -167,7 +193,7 @@ impl Game {
             logical_source
         );
         Ok(Self {
-            path: path.to_path_buf(),
+            path,
             data,
             project,
             title,

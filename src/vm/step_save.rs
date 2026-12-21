@@ -4,7 +4,7 @@ use crate::lsb::names::Prop;
 use crate::lsb::{CmdType, Command};
 
 impl Vm {
-    /// SaveCabinet / LoadCabinet: guarda o restaura objetos de la escena.
+    /// SaveCabinet / LoadCabinet: mueve objetos de/hacia la superficie trasera.
     pub(crate) fn step_cabinet(&mut self, kind: CmdType, c: &Command) -> String {
         let props = self.props_of(c);
         let cab = props
@@ -20,15 +20,15 @@ impl Vm {
             .filter(|s| !s.is_empty())
             .collect();
         if kind == CmdType::SaveCabinet {
-            // Act=false: guarda los indicados; Act=true: todos menos los indicados
+            // El manual restringe SaveCabinet a componentes de la superficie trasera.
+            // Act=false: guarda los indicados; Act=true: todos menos los indicados.
+            let back = self.scene.back_names();
             let sel: Vec<String> = if act {
-                self.scene
-                    .names()
-                    .into_iter()
-                    .filter(|n| !targets.contains(n))
-                    .collect()
+                back.into_iter().filter(|n| !targets.contains(n)).collect()
             } else {
-                targets.clone()
+                back.into_iter()
+                    .filter(|name| targets.contains(name))
+                    .collect()
             };
             let mut saved = vec![];
             for n in &sel {
@@ -46,12 +46,14 @@ impl Vm {
         } else {
             let objs = self.cabinets.remove(&cab).unwrap_or_default();
             let mut keep = vec![];
-            let mut n = 0;
+            let mut restored = std::collections::HashSet::new();
             for o in objs {
                 let want = targets.is_empty() || targets.contains(&o.name) != act;
                 if want {
+                    let name = o.name.clone();
                     self.scene.put(o);
-                    n += 1;
+                    self.scene.mark_back(&name);
+                    restored.insert(name);
                 } else {
                     keep.push(o);
                 }
@@ -59,21 +61,38 @@ impl Vm {
             if !keep.is_empty() {
                 self.cabinets.insert(cab.clone(), keep);
             }
+            let n = restored.len();
+            if !restored.is_empty() {
+                self.plates.push(restored);
+            }
             format!("{cab:?} restored {n}")
         }
     }
 
-    /// GameSave: escribe el slot con la página, etiqueta y caption del comando.
+    /// GameSave: escribe el slot con la página, etiqueta, caption y snapshot de la VM.
     pub(crate) fn step_game_save(&mut self, c: &Command) -> String {
         let slot = self.eval(c.expr("No")).as_int();
         let page = c.str("Page").unwrap_or_default();
         let label = c.u32("Label").unwrap_or(0);
         let caption = self.eval(c.expr("Caption")).as_str();
         let detail = format!("slot={slot} page={page:?} label={label} caption={caption:?}");
-        if let Err(e) =
-            crate::save::save_game(&self.save_dir, slot, page, label, &caption, &self.globals)
-        {
+        let vm_state = Some(self.encode_snapshot());
+        let status = self.status_globals();
+        let status_opt = (!status.is_empty()).then_some(&status);
+        if let Err(e) = crate::save::save_game_with_state_and_status(
+            &self.save_dir,
+            slot,
+            page,
+            label,
+            &caption,
+            &self.globals,
+            status_opt,
+            vm_state,
+        ) {
             log::error!("GameSave error: {e}");
+        } else {
+            self.status_dirty = false;
+            self.last_status_flush_ms = self.now;
         }
         detail
     }
@@ -84,9 +103,22 @@ impl Vm {
         *detail = format!("slot={slot}");
         match crate::save::load_game(&self.save_dir, slot) {
             Ok(saved) => {
-                self.globals.extend(saved.globals);
+                let mut restored_full = false;
+                if let Some(state_bytes) = saved.vm_state.as_deref() {
+                    match self.restore_snapshot(state_bytes) {
+                        Ok(()) => restored_full = true,
+                        Err(e) => log::warn!("GameLoad snapshot restore failed: {e}"),
+                    }
+                }
+                if !restored_full {
+                    self.globals.extend(saved.globals);
+                }
                 self.trace(c, detail.clone());
-                if self.goto_script(&saved.page, saved.label, false, String::new(), vec![]) {
+                if !saved.page.is_empty()
+                    && self.goto_script(&saved.page, saved.label, false, String::new(), vec![])
+                {
+                    self.yielded = true;
+                } else if restored_full {
                     self.yielded = true;
                 }
                 true

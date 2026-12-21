@@ -5,6 +5,45 @@ use crate::lsb::names::Prop;
 use crate::scene::{Kind, Motion};
 use std::collections::HashMap;
 
+fn cg_position(
+    value: Option<&String>,
+    screen_extent: i64,
+    image_extent: i64,
+    center: &str,
+    end: &str,
+) -> i64 {
+    match value.map(|v| v.trim()) {
+        Some(value) if value == center => (screen_extent - image_extent) / 2,
+        Some(value) if value == end => screen_extent - image_extent,
+        Some("L" | "T" | "") | None => 0,
+        Some(other) => other.parse::<i64>().unwrap_or(0),
+    }
+}
+
+fn cg_layer_priority(value: Option<&String>) -> Option<i64> {
+    value?
+        .strip_prefix('#')
+        .and_then(|layer| layer.parse::<i64>().ok())
+}
+
+/// LiveNovel `CREATECG` priority: `@ParamStr[7]` (`args[6]`) is the explicit
+/// Z-priority (`イベント.lsb:247`); `@ParamStr[4]` (`args[3]`, e.g. `#0`/`#1`) is
+/// actually the parent layer, used only as fallback if `args[6]` is absent.
+fn cg_priority(name: &str, args: &[String]) -> Option<i64> {
+    if name == "CREATECG" {
+        if let Some(p) = args
+            .get(6)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            return Some(p);
+        }
+        return cg_layer_priority(args.get(3));
+    }
+    None
+}
+
 impl Vm {
     /// Nombre del componente que el sistema LiveNovel usa para `{PLAYMOVIE archivo.wmv}`.
     const TEXT_MOVIE: &'static str = "ムービー";
@@ -28,11 +67,14 @@ impl Vm {
         if let Some(found) = data.resolve(reference, super::VIDEO_EXTS) {
             return Some(found);
         }
-        if !reference.contains(['\\', '/']) {
-            data.resolve(&format!("movie\\{reference}"), super::VIDEO_EXTS)
-        } else {
-            None
+        if !reference.contains(['\\', '/'])
+            && let Some(found) = data.resolve(&format!("movie\\{reference}"), super::VIDEO_EXTS)
+        {
+            return Some(found);
         }
+        self.derived_videos
+            .resolve(reference, super::VIDEO_EXTS)
+            .map(|entry| entry.key.clone())
     }
 
     /// Objeto Movie ya existente para el argumento de PLAYMOVIE (nombre o fuente).
@@ -303,19 +345,35 @@ impl Vm {
                             self.scene.set(&obj, Prop::COLOR, Value::Int(tc as i64));
                         }
                         None => {
+                            let (sw, sh) = (self.opts.screen.0 as i64, self.opts.screen.1 as i64);
+                            let align_tag = self
+                                .scene
+                                .get(&obj)
+                                .map(|o| o.str(Prop::TAG))
+                                .unwrap_or_default();
+                            let realign_cg = |vm: &mut Self, iw: i64, ih: i64| {
+                                vm.scene.set(&obj, Prop::ORIGWIDTH, Value::Int(iw));
+                                vm.scene.set(&obj, Prop::ORIGHEIGHT, Value::Int(ih));
+                                vm.scene.set(&obj, Prop::WIDTH, Value::Int(iw));
+                                vm.scene.set(&obj, Prop::HEIGHT, Value::Int(ih));
+                                if let Some((ax, ay)) = align_tag.split_once(',') {
+                                    let ax = ax.trim();
+                                    let ay = ay.trim();
+                                    if matches!(ax, "L" | "C" | "R") {
+                                        let x = cg_position(Some(&ax.to_string()), sw, iw, "C", "R");
+                                        vm.scene.set(&obj, Prop::LEFT, Value::Int(x));
+                                    }
+                                    if matches!(ay, "T" | "C" | "B") {
+                                        let y = cg_position(Some(&ay.to_string()), sh, ih, "C", "B");
+                                        vm.scene.set(&obj, Prop::TOP, Value::Int(y));
+                                    }
+                                }
+                            };
                             match self.load_lcm_movie(src) {
                                 Ok(Some(movie)) => {
+                                    let (mw, mh) = (movie.width as i64, movie.height as i64);
                                     self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
-                                    self.scene.set(
-                                        &obj,
-                                        Prop::WIDTH,
-                                        Value::Int(movie.width as i64),
-                                    );
-                                    self.scene.set(
-                                        &obj,
-                                        Prop::HEIGHT,
-                                        Value::Int(movie.height as i64),
-                                    );
+                                    realign_cg(self, mw, mh);
                                     self.start_lcm_movie(&obj, movie);
                                     log::debug!(
                                         "CHANGECG {obj:?}: started LiveCinema image timeline"
@@ -333,6 +391,9 @@ impl Vm {
                                 self.assets.request(&r);
                             }
                             self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
+                            if let Some((iw, ih)) = self.slider_asset_size(src) {
+                                realign_cg(self, iw as i64, ih as i64);
+                            }
                             self.watch_anim(&obj, src);
                         }
                     }
@@ -355,6 +416,9 @@ impl Vm {
                 let mut props: HashMap<u8, Value> = HashMap::new();
                 props.insert(Prop::NAME, Value::Str(obj.clone()));
                 props.extend(keep);
+                if let Some(priority) = cg_priority(name, args) {
+                    props.insert(Prop::PRIORITY, Value::Int(priority));
+                }
                 let target_alpha = alpha.unwrap_or(255);
                 props.insert(
                     Prop::ALPHA,
@@ -378,35 +442,33 @@ impl Vm {
                             }
                         };
                         let resolved = self.assets.data().resolve(src, IMAGE_EXTS);
-                        let size = movie.as_ref().map(|m| (m.width, m.height)).or_else(|| {
-                            resolved
-                                .as_ref()
-                                .and_then(|r| self.assets.data().read_prefix(r, 4096))
-                                .and_then(|d| crate::gal::peek_size(&d))
-                        });
+                        let size = movie
+                            .as_ref()
+                            .map(|m| (m.width, m.height))
+                            .or_else(|| self.slider_asset_size(src));
                         if movie.is_none()
                             && let Some(r) = &resolved
                         {
                             self.assets.request(r);
-                        } else if movie.is_none() && !src.to_lowercase().ends_with(".lcm") {
+                        } else if movie.is_none()
+                            && !src.to_ascii_lowercase().ends_with(".lcm")
+                            && !src.to_ascii_lowercase().ends_with(".lmt")
+                        {
                             log::warn!("{name}: image not found: {src:?}");
                         }
                         let (iw, ih) = size.map(|(w, h)| (w as i64, h as i64)).unwrap_or((sw, sh));
-                        let x = match args.get(4).map(|s| s.as_str()) {
-                            Some("C") => (sw - iw) / 2,
-                            Some("R") => sw - iw,
-                            _ => 0,
-                        };
-                        let y = match args.get(5).map(|s| s.as_str()) {
-                            Some("C") => (sh - ih) / 2,
-                            Some("B") => sh - ih,
-                            _ => 0,
-                        };
+                        let x = cg_position(args.get(4), sw, iw, "C", "R");
+                        let y = cg_position(args.get(5), sh, ih, "C", "B");
+                        let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                        let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
                         props.insert(Prop::SOURCE, Value::Str(src.clone()));
                         props.insert(Prop::LEFT, Value::Int(x));
                         props.insert(Prop::TOP, Value::Int(y));
+                        props.insert(Prop::ORIGWIDTH, Value::Int(iw));
+                        props.insert(Prop::ORIGHEIGHT, Value::Int(ih));
                         props.insert(Prop::WIDTH, Value::Int(iw));
                         props.insert(Prop::HEIGHT, Value::Int(ih));
+                        props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
                         Kind::Image
                     }
                 };
@@ -422,8 +484,15 @@ impl Vm {
                 }
                 self.clear_clock(&obj);
                 self.scene.create(&obj, kind, props);
+                if movie.is_some()
+                    && let Some(o) = self.scene.get_mut(&obj)
+                {
+                    o.is_cinema_component = true;
+                    o.layer_type = crate::scene::LayerType::Cinema as u8;
+                }
                 if time > 0.0 {
                     self.scene.add_motion(Motion {
+                        name: None,
                         obj: obj.clone(),
                         prop: Prop::ALPHA,
                         from: 0.0,
@@ -431,6 +500,10 @@ impl Vm {
                         start: self.now,
                         dur: time,
                         soft: false,
+                        move_type: 0,
+                        is_prop_motion: false,
+                        paused: false,
+                        paused_at: None,
                     });
                 }
                 if let Some(movie) = movie {
@@ -480,23 +553,55 @@ impl Vm {
                         return;
                     }
                 };
-                let repeat = if mode.eq_ignore_ascii_case("REPEAT") {
-                    true
-                } else if mode.eq_ignore_ascii_case("NORMAL") {
-                    false
-                } else {
-                    log::warn!("PLAYSND on {boxname}: unsupported mode {mode:?}");
-                    return;
+                let mode_upper = mode.trim().to_ascii_uppercase();
+                let (repeat, wait_mode, click_skips) = match mode_upper.as_str() {
+                    "REPEAT" => (true, false, false),
+                    "NORMAL" | "" => (false, false, false),
+                    "WAIT" => (false, true, false),
+                    "WAITCLICK" | "CLICK" => (false, true, true),
+                    _ if mode_upper.starts_with("WAIT") => (false, true, false),
+                    _ => {
+                        log::warn!("PLAYSND on {boxname}: unsupported mode {mode:?}");
+                        return;
+                    }
                 };
                 match resolve_system_sound(self.assets.data(), src) {
                     Some(file) => {
                         self.assets.request(&file);
+                        let gain = volume_gain(volume);
+                        let effective = if self.sound_on { gain } else { 0.0 };
+                        let mut props = HashMap::new();
+                        props.insert(Prop::NAME, Value::Str(channel.clone()));
+                        props.insert(Prop::SOURCE, Value::Str(file.clone()));
+                        props.insert(Prop::VOLUME, Value::Int(volume.round() as i64));
+                        props.insert(Prop::REPEAT, Value::Bool(repeat));
+                        props.insert(Prop::PAUSED, Value::Bool(false));
+                        props.insert(Prop::ANIPAUSED, Value::Bool(false));
+                        props.insert(Prop::AUTOSCRAP, Value::Bool(!repeat));
+                        props.insert(Prop::PLAYING, Value::Bool(true));
+                        self.clear_clock(channel);
+                        self.scene.create(
+                            channel,
+                            Kind::Other(crate::lsb::CmdType::Sound as u8),
+                            props,
+                        );
+                        if let Some(o) = self.scene.get_mut(channel) {
+                            o.layer_type = crate::scene::LayerType::Sound as u8;
+                        }
                         self.events.push(Event::PlaySound {
                             channel: channel.clone(),
-                            file,
-                            volume: volume_gain(volume),
+                            file: file.clone(),
+                            volume: effective,
                             repeat,
                         });
+                        self.start_sound_clock(channel, Some(file), gain, repeat, false);
+                        if wait_mode && !self.skip && !self.opts.trace {
+                            let deadline = self.now + 3_600_000.0;
+                            if let Some(playback) = self.play_mut(boxname) {
+                                playback.wait_for = Some((channel.clone(), deadline));
+                                playback.click_skips_wait = click_skips;
+                            }
+                        }
                     }
                     None => self.warn(
                         &format!("snd:{src}"),
@@ -522,14 +627,26 @@ impl Vm {
                     None => 0,
                 };
                 if duration_ms == 0 {
+                    self.clear_clock(channel);
                     self.events.push(Event::StopSound {
                         channel: channel.clone(),
                     });
+                    if self
+                        .scene
+                        .get(channel)
+                        .is_some_and(|o| o.kind == Kind::Other(crate::lsb::CmdType::Sound as u8))
+                    {
+                        self.scrap_component(channel);
+                    }
                 } else {
                     self.events.push(Event::FadeSound {
                         channel: channel.clone(),
                         duration_ms,
                     });
+                    let deadline = self.now + duration_ms as f64;
+                    if let Some(super::Clock::Sound(sound)) = self.clocks.get_mut(channel) {
+                        sound.stop_at_ms = Some(deadline);
+                    }
                 }
             }
             // script.html: ms/carácter; ABSOLUTE ON ignora la opción del jugador.
@@ -576,8 +693,40 @@ impl Vm {
                 );
             }
             // Permisos de menú/save: el novel system reacciona vía ONNOTIFY (como MESON).
-            "SYSMENUON" | "SYSMENUOFF" | "SAVELOADON" | "SAVELOADOFF" => {
-                self.fire(boxname, Prop::ONNOTIFY, vec![Value::Str(name.to_string())]);
+            "SYSMENUON"
+            | "SYSMENUOFF"
+            | "SYSMENUENABLE"
+            | "SYSMENUDISABLE"
+            | "SAVELOADON"
+            | "SAVELOADOFF"
+            | "SAVELOADENABLE"
+            | "SAVELOADDISABLE" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                self.fire(boxname, Prop::ONNOTIFY, params);
+            }
+            // LiveNovel WAIT: args = [ms, mode("NORMAL"|"CLICK"), skip("SKIP"|"NORMAL")]
+            "WAIT" => {
+                let ms = args
+                    .first()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    .max(0.0);
+                let click_skips = args
+                    .get(1)
+                    .is_some_and(|s| !s.trim().eq_ignore_ascii_case("NORMAL"));
+                let skippable = args
+                    .get(2)
+                    .map(|s| s.trim().eq_ignore_ascii_case("SKIP"))
+                    .unwrap_or(true);
+                let now = self.now;
+                if ms > 0.0
+                    && !(self.opts.trace || (self.skip && skippable))
+                    && let Some(p) = self.play_mut(boxname)
+                {
+                    p.next = now + ms;
+                    p.click_skips_wait = click_skips;
+                }
             }
             "OPENURL" => {
                 let url = args.first().map(String::as_str).unwrap_or("");
@@ -646,7 +795,7 @@ impl Vm {
                     stop_until: None,
                 });
             }
-            "STOPQUAKE" => {
+            "STOPQUAKE" | "QUAKESTOP" => {
                 let time = args
                     .first()
                     .and_then(|s| s.parse::<f64>().ok())
@@ -660,12 +809,72 @@ impl Vm {
                     }
                 }
             }
+            "CHGVOL" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params)
+                    && let Some(channel) = args.first().filter(|c| !c.is_empty())
+                {
+                    let target_vol = args
+                        .get(1)
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(1000.0);
+                    let time_ms = args
+                        .get(2)
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                        .unwrap_or(0.0)
+                        .max(0.0);
+                    if time_ms <= 0.0 {
+                        self.apply_set_prop(
+                            channel,
+                            Prop::VOLUME,
+                            Value::Int(target_vol.round() as i64),
+                        );
+                    } else if let Some(o) = self.scene.get(channel) {
+                        let from = o.int(Prop::VOLUME, 1000) as f64;
+                        self.scene.add_motion(Motion {
+                            name: None,
+                            obj: channel.clone(),
+                            prop: Prop::VOLUME,
+                            from,
+                            to: target_vol,
+                            start: self.now,
+                            dur: time_ms,
+                            soft: false,
+                            move_type: 0,
+                            is_prop_motion: false,
+                            paused: false,
+                            paused_at: None,
+                        });
+                    }
+                }
+            }
+            "PAUSEMEDIA" | "RESUMEMEDIA" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params)
+                    && let Some(target) = args.first().filter(|t| !t.is_empty())
+                {
+                    let pause = name == "PAUSEMEDIA";
+                    self.apply_set_prop(target, Prop::PAUSED, Value::Bool(pause));
+                    self.apply_set_prop(target, Prop::ANIPAUSED, Value::Bool(pause));
+                }
+            }
+            "MOTION" | "NAMELABEL" | "FACE" | "CGCHARNEW" | "CGCHARCHG" => {
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                self.fire(boxname, Prop::ONNOTIFY, params);
+            }
             "" => {}
             _ => {
-                self.warn(
-                    &format!("unimpl:text sysevent {name}"),
-                    &format!("system text event {name} not implemented (ignored)"),
-                );
+                let mut params = vec![Value::Str(name.to_string())];
+                params.extend(args.iter().cloned().map(Value::Str));
+                if !self.fire(boxname, Prop::ONNOTIFY, params) {
+                    self.warn(
+                        &format!("unimpl:text sysevent {name}"),
+                        &format!("system text event {name} not implemented (ignored)"),
+                    );
+                }
             }
         }
     }
