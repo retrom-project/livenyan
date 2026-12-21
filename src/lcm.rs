@@ -213,7 +213,7 @@ fn common_header(bytes: &[u8], at: usize, index: usize, count: usize, version: u
         0 | 1 => {
             let transform_size = match version {
                 108 => 111,
-                109..=111 => 127,
+                109..=110 => 127,
                 _ => 135,
             };
             let Some(payload) = cursor.checked_add(transform_size) else {
@@ -533,7 +533,7 @@ pub fn parse(bytes: &[u8]) -> Result<Movie, String> {
         let position_start = r.point()?;
         let position_end = r.point()?;
         let position_curve = [r.curve()?, r.curve()?];
-        let angle = if version < 112 {
+        let angle = if version < 111 {
             [r.real()?, 0.0]
         } else {
             [r.real()?, r.real()?]
@@ -1106,7 +1106,7 @@ mod tests {
             push_point(&mut out, [16, 0]);
             out.extend_from_slice(&[0; 2]);
             push_real(&mut out, 0.0);
-            if version >= 112 {
+            if version >= 111 {
                 push_real(&mut out, 0.0);
             }
             push_real(&mut out, 1.0);
@@ -1198,7 +1198,7 @@ mod tests {
         push_point(out, pos_end);
         out.extend_from_slice(&[0, 0]); // position_curve
         push_real(out, 0.0);
-        if version >= 112 {
+        if version >= 111 {
             push_real(out, 0.0);
         }
         push_real(out, 1.0);
@@ -1678,5 +1678,28 @@ mod tests {
             movie.get_clip_prop("chara", "COP_SOURCE", None).as_deref(),
             Some("face2.gal")
         );
+
+        // LiveMotion111 stores two f64 angles ([angle_start, angle_end]), matching v112+.
+        let mut lmt111 = Vec::new();
+        push_header(&mut lmt111, 111, [960, 540], 1);
+        lmt111[..10].copy_from_slice(b"LiveMotion");
+        push_image_clip(
+            &mut lmt111,
+            111,
+            -1,
+            30,
+            1,
+            0,
+            [480, 270],
+            [480, 270],
+            [0, 0],
+            "akagao.gal",
+        );
+        let parsed111 = parse(&lmt111).unwrap();
+        assert_eq!(
+            (parsed111.width, parsed111.height, parsed111.duration_frames),
+            (960, 540, 30)
+        );
+        assert_eq!(parsed111.sprites_at(0.0)[0].media, "akagao.gal");
     }
 }
