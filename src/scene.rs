@@ -8,6 +8,90 @@ use std::ops::Range;
 /// Nombre de la capa raíz (pantalla) en LiveMaker: el carácter 0x01.
 pub const ROOT: &str = "\u{1}";
 
+/// LiveMaker `TLiveLayerType` (`LT_*`) component type ordinals used by `ListCompo`,
+/// `CreateObject`, and `Prop::COMPOTYPE` (primary source: LiveMaker3 runtime RTTI &
+/// `docs/livenovel/calc.html`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum LayerType {
+    None = 0,
+    Audio = 1,
+    Box = 2,
+    Button = 3,
+    Cinema = 4,
+    Edit = 5,
+    Fire = 6,
+    Http = 7,
+    Images = 8,
+    Label = 9,
+    Map = 10,
+    Memo = 11,
+    Menu = 12,
+    Mes = 13,
+    Particle = 14,
+    Timer = 15,
+    Video = 16,
+    Sound = 17,
+    MapImg = 18,
+    Wave = 19,
+    Tile = 20,
+    Slider = 21,
+    Scrollbar = 22,
+    Gauge = 23,
+    CgLabel = 24,
+    PrevMenu = 25,
+    PropMotion = 26,
+    Cabinet = 27,
+}
+
+impl LayerType {
+    pub fn from_cmd(c: u8) -> u8 {
+        match CmdType::from(c) {
+            CmdType::BoxNew => Self::Box as u8,
+            CmdType::Button => Self::Button as u8,
+            CmdType::Cinema => Self::Cinema as u8,
+            CmdType::EditNew => Self::Edit as u8,
+            CmdType::FireNew => Self::Fire as u8,
+            CmdType::ImgNew => Self::Images as u8,
+            CmdType::Caption => Self::Label as u8,
+            CmdType::MemoNew => Self::Memo as u8,
+            CmdType::Menu => Self::Menu as u8,
+            CmdType::MesNew => Self::Mes as u8,
+            CmdType::ParticleNew => Self::Particle as u8,
+            CmdType::Timer => Self::Timer as u8,
+            CmdType::Movie => Self::Video as u8,
+            CmdType::Sound => Self::Sound as u8,
+            CmdType::MapImgNew => Self::MapImg as u8,
+            CmdType::WaveNew => Self::Wave as u8,
+            CmdType::TileNew => Self::Tile as u8,
+            CmdType::SliderNew => Self::Slider as u8,
+            CmdType::ScrollbarNew => Self::Scrollbar as u8,
+            CmdType::GaugeNew => Self::Gauge as u8,
+            CmdType::CGCaption => Self::CgLabel as u8,
+            CmdType::PrevMenuNew => Self::PrevMenu as u8,
+            CmdType::PropMotion => Self::PropMotion as u8,
+            CmdType::SaveCabinet => Self::Cabinet as u8,
+            _ => Self::None as u8,
+        }
+    }
+
+    pub fn from_kind(k: Kind) -> u8 {
+        match k {
+            Kind::Image => Self::Images as u8,
+            Kind::Message => Self::Mes as u8,
+            Kind::Box => Self::Box as u8,
+            Kind::Tile => Self::Tile as u8,
+            Kind::Button => Self::Button as u8,
+            Kind::Slider => Self::Slider as u8,
+            Kind::Edit => Self::Edit as u8,
+            Kind::Caption => Self::Label as u8,
+            Kind::Menu => Self::Menu as u8,
+            Kind::Movie => Self::Video as u8,
+            Kind::Other(c) => Self::from_cmd(c),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Image,
@@ -171,6 +255,8 @@ pub struct Obj {
     pub ended_unnotified: bool,
     /// Created by `CmdType::Cinema` (LiveCinema components do not expose `PR_ALPHA`).
     pub is_cinema_component: bool,
+    /// Exact LiveMaker `TLiveLayerType` (`LT_*`) ordinal for `ListCompo` and `Prop::COMPOTYPE`.
+    pub layer_type: u8,
     /// True when `Menu` width was auto-measured from choices (no explicit `PR_WIDTH`).
     pub menu_auto_width: bool,
     /// True when `Menu` height was auto-measured from choices (no explicit `PR_HEIGHT`).
@@ -198,6 +284,7 @@ impl Obj {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            layer_type: LayerType::from_kind(kind),
             menu_auto_width: false,
             menu_auto_height: false,
             scroll_y: 0,
@@ -307,6 +394,9 @@ pub struct Motion {
     pub soft: bool,
     /// LiveMaker `PropMotion` MoveType: 0 = linear, 1 = INC (ease-in), 2 = DEC (ease-out).
     pub move_type: u8,
+    /// True for script `CmdType::PropMotion` components (`LT_PROPMOTION`), false for
+    /// internal synthetic fades (e.g. `CREATECG` alpha transition).
+    pub is_prop_motion: bool,
 }
 
 #[allow(clippy::large_enum_variant)] // Gone es transitorio; boxear Live añadiría una indirección a cada acceso
@@ -746,6 +836,115 @@ impl Scene {
             .filter(|object| !self.on_back(&object.name))
             .map(|object| object.name.clone())
             .collect()
+    }
+
+    /// Enumerates component names for LiveMaker `ListCompo(var[, tipo[, padre[, recursivo]]])`.
+    ///
+    /// - `layer_type == 0` (`LT_NONE`): all component types.
+    /// - `layer_type == 26` (`LT_PROPMOTION`): active `PropMotion` animations.
+    /// - `parent == None | Some("ALL")`: all front-surface components regardless of parent.
+    /// - `parent == Some("")`: front-surface root components (or all front-surface if `recursive`).
+    /// - `parent == Some("BACKSURFACE")`: back-surface root components (or all back-surface if `recursive`).
+    /// - `parent == Some(name)`: children (or descendants if `recursive`) of `name`.
+    pub fn list_components(
+        &self,
+        layer_type: u8,
+        parent: Option<&str>,
+        recursive: bool,
+    ) -> Vec<String> {
+        const LT_NONE: u8 = LayerType::None as u8;
+        const LT_PROPMOTION: u8 = LayerType::PropMotion as u8;
+
+        let is_all_or_front_root = match parent {
+            None => true,
+            Some("") => true,
+            Some(p) if p.eq_ignore_ascii_case("ALL") => true,
+            Some(_) => false,
+        };
+
+        if layer_type == LT_PROPMOTION {
+            if !is_all_or_front_root {
+                return Vec::new();
+            }
+            return self
+                .motions
+                .iter()
+                .filter(|m| m.is_prop_motion)
+                .map(|m| m.name.clone().unwrap_or_default())
+                .collect();
+        }
+
+        let mut objs: Vec<&Obj> = match parent {
+            None => self.live().filter(|o| !self.on_back(&o.name)).collect(),
+            Some(p) if p.eq_ignore_ascii_case("ALL") => {
+                self.live().filter(|o| !self.on_back(&o.name)).collect()
+            }
+            Some(p) if p.eq_ignore_ascii_case("BACKSURFACE") => self
+                .live()
+                .filter(|o| {
+                    if !self.on_back(&o.name) {
+                        return false;
+                    }
+                    if recursive {
+                        return true;
+                    }
+                    let par = o.str(Prop::PARENT);
+                    par.is_empty() || !self.on_back(&par)
+                })
+                .collect(),
+            Some("") => self
+                .live()
+                .filter(|o| {
+                    if self.on_back(&o.name) {
+                        return false;
+                    }
+                    recursive || o.str(Prop::PARENT).is_empty()
+                })
+                .collect(),
+            Some(p) => {
+                let mut found = Vec::new();
+                let mut todo = vec![p.to_string()];
+                while let Some(cur) = todo.pop() {
+                    let mut kids: Vec<&Obj> = self
+                        .live()
+                        .filter(|o| o.str(Prop::PARENT) == cur)
+                        .collect();
+                    kids.sort_by_key(|o| o.seq);
+                    for kid in kids {
+                        found.push(kid);
+                        if recursive {
+                            todo.push(kid.name.clone());
+                        }
+                    }
+                }
+                found
+            }
+        };
+
+        if matches!(parent, None | Some(""))
+            || parent.is_some_and(|p| {
+                p.eq_ignore_ascii_case("ALL") || p.eq_ignore_ascii_case("BACKSURFACE")
+            })
+        {
+            objs.sort_by_key(|o| o.seq);
+        }
+
+        let mut out: Vec<String> = objs
+            .into_iter()
+            .filter(|o| layer_type == LT_NONE || o.layer_type == layer_type)
+            .map(|o| o.name.clone())
+            .collect();
+
+        if layer_type == LT_NONE && is_all_or_front_root {
+            for m in &self.motions {
+                if m.is_prop_motion
+                    && let Some(name) = m.name.as_deref().filter(|n| !n.is_empty())
+                {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out
     }
 
     pub fn on_back(&self, name: &str) -> bool {
@@ -1228,6 +1427,7 @@ mod tests {
             placeholder: false,
             ended_unnotified: false,
             is_cinema_component: false,
+            layer_type: LayerType::Images as u8,
             menu_auto_width: false,
             menu_auto_height: false,
             scroll_y: 0,
@@ -1284,6 +1484,7 @@ mod tests {
             dur: 100.0,
             soft: false,
             move_type: 2,
+            is_prop_motion: true,
         });
         assert!(scene.has_motion("fade"));
         scene.update(50.0);

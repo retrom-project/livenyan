@@ -254,6 +254,7 @@ impl Vm {
                 dur,
                 soft: false,
                 move_type,
+                is_prop_motion: true,
             });
             detail
         } else {

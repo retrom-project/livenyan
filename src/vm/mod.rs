@@ -2630,11 +2630,30 @@ impl Vm {
                     true,
                     if p == Prop::NAME {
                         Some(Value::Str(o.name.clone()))
+                    } else if p == Prop::COMPOTYPE {
+                        Some(Value::Int(i64::from(o.layer_type)))
                     } else {
                         o.get(p).cloned()
                     },
                 ),
-                None => (false, None),
+                None => (
+                    false,
+                    if p == Prop::COMPOTYPE {
+                        if self.scene.has_motion(obj) {
+                            Some(Value::Int(i64::from(
+                                crate::scene::LayerType::PropMotion as u8,
+                            )))
+                        } else if self.cabinets.contains_key(obj) {
+                            Some(Value::Int(i64::from(
+                                crate::scene::LayerType::Cabinet as u8,
+                            )))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    },
+                ),
             }
         };
         if let Some(v) = v {

@@ -18,14 +18,15 @@ use flate2::write::ZlibEncoder;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 
-const SNAP_MAGIC: &[u8] = b"LNYM1";
+const SNAP_MAGIC_V1: &[u8] = b"LNYM1";
+const SNAP_MAGIC_V2: &[u8] = b"LNYM2";
 
 struct Writer(Vec<u8>);
 
 impl Writer {
     fn new() -> Self {
         let mut w = Self(Vec::with_capacity(4096));
-        w.0.extend_from_slice(SNAP_MAGIC);
+        w.0.extend_from_slice(SNAP_MAGIC_V2);
         w
     }
     fn u8(&mut self, v: u8) {
@@ -224,6 +225,8 @@ impl Writer {
         self.bool(presented);
         self.bool(o.placeholder);
         self.bool(o.ended_unnotified);
+        self.u8(o.layer_type);
+        self.bool(o.is_cinema_component);
         match &o.play {
             Some(p) => {
                 self.u8(1);
@@ -273,17 +276,26 @@ impl Writer {
 struct Reader<'a> {
     d: &'a [u8],
     p: usize,
+    version: u8,
 }
 
 impl<'a> Reader<'a> {
     fn new(d: &'a [u8]) -> Result<Self, String> {
-        if d.len() < SNAP_MAGIC.len() || &d[..SNAP_MAGIC.len()] != SNAP_MAGIC {
-            return Err("invalid snapshot magic".into());
+        if d.len() >= SNAP_MAGIC_V2.len() && &d[..SNAP_MAGIC_V2.len()] == SNAP_MAGIC_V2 {
+            Ok(Self {
+                d,
+                p: SNAP_MAGIC_V2.len(),
+                version: 2,
+            })
+        } else if d.len() >= SNAP_MAGIC_V1.len() && &d[..SNAP_MAGIC_V1.len()] == SNAP_MAGIC_V1 {
+            Ok(Self {
+                d,
+                p: SNAP_MAGIC_V1.len(),
+                version: 1,
+            })
+        } else {
+            Err("invalid snapshot magic".into())
         }
-        Ok(Self {
-            d,
-            p: SNAP_MAGIC.len(),
-        })
     }
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self
@@ -485,6 +497,20 @@ impl<'a> Reader<'a> {
         let presented = self.bool()?;
         let placeholder = self.bool()?;
         let ended_unnotified = self.bool()?;
+        let (layer_type, is_cinema_component) = if self.version >= 2 {
+            (self.u8()?, self.bool()?)
+        } else {
+            let is_lcm = kind == Kind::Image
+                && props
+                    .get(&Prop::SOURCE)
+                    .is_some_and(|v| v.as_str().to_ascii_lowercase().ends_with(".lcm"));
+            let lt = if is_lcm {
+                crate::scene::LayerType::Cinema as u8
+            } else {
+                crate::scene::LayerType::from_kind(kind)
+            };
+            (lt, is_lcm)
+        };
         let play = if self.u8()? != 0 {
             let pn = self.u32()? as usize;
             let mut plan = VecDeque::with_capacity(pn.min(1024));
@@ -532,6 +558,8 @@ impl<'a> Reader<'a> {
         obj.anim = anim;
         obj.placeholder = placeholder;
         obj.ended_unnotified = ended_unnotified;
+        obj.layer_type = layer_type;
+        obj.is_cinema_component = is_cinema_component;
         Ok(ObjSnapshot {
             obj,
             archived,
@@ -909,6 +937,14 @@ impl Vm {
         self.plates = plates;
         self.cabinets = cabinets;
         self.prevmenus = prevmenus;
+        if r.version < 2 {
+            let pm_names: Vec<String> = self.prevmenus.keys().cloned().collect();
+            for pm_name in pm_names {
+                if let Some(o) = self.scene.get_mut(&pm_name) {
+                    o.layer_type = crate::scene::LayerType::PrevMenu as u8;
+                }
+            }
+        }
         self.enabled = enabled;
         self.visible = visible;
         self.selected = selected;

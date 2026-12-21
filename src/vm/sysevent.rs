@@ -481,6 +481,12 @@ impl Vm {
                 }
                 self.clear_clock(&obj);
                 self.scene.create(&obj, kind, props);
+                if movie.is_some()
+                    && let Some(o) = self.scene.get_mut(&obj)
+                {
+                    o.is_cinema_component = true;
+                    o.layer_type = crate::scene::LayerType::Cinema as u8;
+                }
                 if time > 0.0 {
                     self.scene.add_motion(Motion {
                         name: None,
@@ -492,6 +498,7 @@ impl Vm {
                         dur: time,
                         soft: false,
                         move_type: 0,
+                        is_prop_motion: false,
                     });
                 }
                 if let Some(movie) = movie {

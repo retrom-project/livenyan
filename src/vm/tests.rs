@@ -3680,6 +3680,7 @@ fn sound_volume_motion_and_snapshot_restore_sync_set_sound_volume() {
         dur: 500.0,
         soft: false,
         move_type: 0,
+        is_prop_motion: true,
     });
     vm.now = 250.0;
     vm.scene.update(250.0);
@@ -3697,4 +3698,289 @@ fn sound_volume_motion_and_snapshot_restore_sync_set_sound_volume() {
         e,
         Event::SetSoundVolume { channel, volume } if channel == "BGM" && (*volume - 1.0).abs() < 0.02
     )));
+}
+
+#[test]
+fn listcompo_filters_by_layer_type_parent_and_recursive() {
+    use crate::scene::LayerType;
+
+    let mut vm = fixture_vm();
+    vm.scene.create("root_box", Kind::Box, HashMap::new());
+    vm.scene.create(
+        "nested_box",
+        Kind::Box,
+        HashMap::from([(Prop::PARENT, Value::Str("root_box".into()))]),
+    );
+    vm.scene.create(
+        "nested_img",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str("nested_box".into()))]),
+    );
+    vm.scene.create(
+        "cinema_fx",
+        Kind::Image,
+        HashMap::from([(Prop::SOURCE, Value::Str("fx.lcm".into()))]),
+    );
+    if let Some(o) = vm.scene.get_mut("cinema_fx") {
+        o.is_cinema_component = true;
+        o.layer_type = LayerType::Cinema as u8;
+    }
+    vm.scene
+        .create("bgm", Kind::Other(CmdType::Sound as u8), HashMap::new());
+    vm.scene.create("clip", Kind::Movie, HashMap::new());
+    vm.scene.create("title", Kind::Caption, HashMap::new());
+    vm.scene.create("back_img", Kind::Image, HashMap::new());
+    vm.scene.mark_back("back_img");
+
+    // LT_BOX (2) across front surface
+    let n_box = vm.call_engine(
+        Func::LISTCOMPO,
+        &[Value::Empty, Value::Int(LayerType::Box as i64)],
+        &[Param::Var("out".into())],
+    );
+    assert_eq!(n_box, Some(Value::Int(2)));
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![
+            Value::Str("root_box".into()),
+            Value::Str("nested_box".into()),
+        ]))
+    );
+
+    // LT_CINEMA (4) distinguishes Cinema from regular Images (8)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Cinema as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("cinema_fx".into())]))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Images as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("nested_img".into())]))
+    );
+
+    // LT_SOUND (17), LT_VIDEO (16), LT_LABEL (9)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Sound as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("bgm".into())]))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Video as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::Label as i64)],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+
+    // Parent + recursive: root_box -> nested_box -> nested_img (type LT_IMAGES=8)
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("root_box".into()),
+                Value::Bool(false),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(0))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("root_box".into()),
+                Value::Bool(true),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("nested_img".into())]))
+    );
+
+    // Front root ("") vs BACKSURFACE
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Box as i64),
+                Value::Str(String::new()),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[
+                Value::Empty,
+                Value::Int(LayerType::Images as i64),
+                Value::Str("BACKSURFACE".into()),
+            ],
+            &[Param::Var("out".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("out"),
+        Some(&Value::Array(vec![Value::Str("back_img".into())]))
+    );
+
+    // Prop::COMPOTYPE returns exact LayerType ordinals
+    assert_eq!(
+        vm.get_prop("cinema_fx", Prop::COMPOTYPE),
+        Value::Int(LayerType::Cinema as i64)
+    );
+    assert_eq!(
+        vm.get_prop("bgm", Prop::COMPOTYPE),
+        Value::Int(LayerType::Sound as i64)
+    );
+    assert_eq!(
+        vm.get_prop("nested_img", Prop::COMPOTYPE),
+        Value::Int(LayerType::Images as i64)
+    );
+}
+
+#[test]
+fn listcompo_propmotion_tracks_active_motions_only_and_drops_to_zero() {
+    use crate::scene::{LayerType, Motion};
+
+    let mut vm = fixture_vm();
+    // Background scene objects that must NOT keep ListCompo(ダミー, 26) > 0.
+    vm.scene.create("ワード背景", Kind::Image, HashMap::new());
+    vm.scene.create("事件矩形", Kind::Box, HashMap::new());
+    vm.scene.create("シールド", Kind::Box, HashMap::new());
+
+    // Synthetic CREATECG fade (is_prop_motion = false) must not count as LT_PROPMOTION.
+    vm.scene.add_motion(Motion {
+        name: None,
+        obj: "ワード背景".into(),
+        prop: Prop::ALPHA,
+        from: 0.0,
+        to: 255.0,
+        start: 0.0,
+        dur: 500.0,
+        soft: false,
+        move_type: 0,
+        is_prop_motion: false,
+    });
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(0))
+    );
+
+    // Active PropMotion is listed by LT_PROPMOTION (26) and reports COMPOTYPE == 26.
+    vm.scene.add_motion(Motion {
+        name: Some("出来事移動".into()),
+        obj: "事件矩形".into(),
+        prop: Prop::LEFT,
+        from: 960.0,
+        to: 0.0,
+        start: 0.0,
+        dur: 300.0,
+        soft: false,
+        move_type: 2,
+        is_prop_motion: true,
+    });
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(1))
+    );
+    assert_eq!(
+        vm.lookup("ダミー"),
+        Some(&Value::Array(vec![Value::Str("出来事移動".into())]))
+    );
+    assert_eq!(
+        vm.get_prop("出来事移動", Prop::COMPOTYPE),
+        Value::Int(LayerType::PropMotion as i64)
+    );
+
+    // Once the motion completes, ListCompo(ダミー, 26) drops to 0 so `While (ListCompo(ダミー, 26) > 0)` exits.
+    vm.scene.update(300.0);
+    assert_eq!(
+        vm.call_engine(
+            Func::LISTCOMPO,
+            &[Value::Empty, Value::Int(LayerType::PropMotion as i64)],
+            &[Param::Var("ダミー".into())],
+        ),
+        Some(Value::Int(0))
+    );
+    assert_eq!(vm.lookup("ダミー"), Some(&Value::Array(vec![])));
+}
+
+#[test]
+fn snapshot_roundtrip_preserves_layer_type_and_cinema_flag() {
+    use crate::scene::LayerType;
+
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "fx",
+        Kind::Image,
+        HashMap::from([(Prop::SOURCE, Value::Str("fx.lcm".into()))]),
+    );
+    if let Some(o) = vm.scene.get_mut("fx") {
+        o.is_cinema_component = true;
+        o.layer_type = LayerType::Cinema as u8;
+    }
+    vm.scene.create("memo", Kind::Edit, HashMap::new());
+    if let Some(o) = vm.scene.get_mut("memo") {
+        o.layer_type = LayerType::Memo as u8;
+    }
+
+    let snap = vm.encode_snapshot();
+    vm.scene.clear();
+    vm.restore_snapshot(&snap).expect("restore v2 snapshot");
+
+    let fx = vm.scene.get("fx").expect("fx restored");
+    assert_eq!(fx.layer_type, LayerType::Cinema as u8);
+    assert!(fx.is_cinema_component);
+    let memo = vm.scene.get("memo").expect("memo restored");
+    assert_eq!(memo.layer_type, LayerType::Memo as u8);
 }

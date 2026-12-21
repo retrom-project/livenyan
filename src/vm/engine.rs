@@ -126,14 +126,40 @@ impl Env for Vm {
                 )
             }
             // docs/livenovel/calc.html: ListCompo(var[, tipo[, padre[, recursivo]]]).
-            // Sin padre (o "ALL"): todos. Padre "": frente. Tipo 0 / omitido: todas las clases.
+            // Sin padre (o "ALL"): todos. Padre "": frente. Padre "BACKSURFACE": detrás.
+            // Tipo 0 / omitido (LT_NONE): todas las clases.
             Func::LISTCOMPO => {
-                let recursive = a.get(3).map(|v| v.truthy()).unwrap_or(false);
+                let raw_type = match a.get(1) {
+                    None | Some(Value::Empty) => Some(0u8),
+                    Some(v) => u8::try_from(v.as_int()).ok(),
+                };
                 let parent = a.get(2).map(|v| v.as_str());
-                let list = match parent {
-                    None => self.scene.names(),
-                    Some(p) if p.eq_ignore_ascii_case("ALL") => self.scene.names(),
-                    Some(p) => self.scene.children(&p, recursive),
+                let recursive = a.get(3).map(|v| v.truthy()).unwrap_or(false);
+                let list = match raw_type {
+                    None => Vec::new(),
+                    Some(layer_type)
+                        if layer_type == crate::scene::LayerType::Cabinet as u8 =>
+                    {
+                        match parent.as_deref() {
+                            None | Some("") => {
+                                let mut names: Vec<String> =
+                                    self.cabinets.keys().cloned().collect();
+                                names.sort();
+                                names
+                            }
+                            Some(p) if p.eq_ignore_ascii_case("ALL") => {
+                                let mut names: Vec<String> =
+                                    self.cabinets.keys().cloned().collect();
+                                names.sort();
+                                names
+                            }
+                            Some(_) => Vec::new(),
+                        }
+                    }
+                    Some(layer_type) => {
+                        self.scene
+                            .list_components(layer_type, parent.as_deref(), recursive)
+                    }
                 };
                 let n = list.len() as i64;
                 if let Some(Param::Var(var)) = raw.first() {

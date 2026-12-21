@@ -267,10 +267,11 @@ impl Vm {
             props.remove(&Prop::ALPHA);
         }
         self.scene.create(&name, Kind::from_cmd(c.kind), props);
-        if kind == CmdType::Cinema
-            && let Some(obj) = self.scene.get_mut(&name)
-        {
-            obj.is_cinema_component = true;
+        if let Some(obj) = self.scene.get_mut(&name) {
+            obj.layer_type = crate::scene::LayerType::from_cmd(c.kind);
+            if kind == CmdType::Cinema {
+                obj.is_cinema_component = true;
+            }
         }
         if kind == CmdType::Caption {
             self.sync_caption_metrics(&name);
