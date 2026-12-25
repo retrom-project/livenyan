@@ -72,14 +72,19 @@ pub struct WebGl2Backend {
     width: u32,
     height: u32,
     external_videos: HashMap<u32, GlTexture>,
+    context_lost: bool,
 }
 
 impl WebGl2Backend {
     pub fn new(canvas: &OffscreenCanvas, width: u32, height: u32) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
-        canvas.set_width(w);
-        canvas.set_height(h);
+        if canvas.width() != w {
+            canvas.set_width(w);
+        }
+        if canvas.height() != h {
+            canvas.set_height(h);
+        }
 
         let attrs = js_sys::Object::new();
         let _ = js_sys::Reflect::set(&attrs, &"preserveDrawingBuffer".into(), &true.into());
@@ -181,7 +186,23 @@ impl WebGl2Backend {
             width: w,
             height: h,
             external_videos: HashMap::new(),
+            context_lost: false,
         })
+    }
+
+    pub fn mark_context_lost(&mut self) {
+        self.context_lost = true;
+        self.external_videos.clear();
+    }
+
+    pub fn restore(&mut self, canvas: &OffscreenCanvas) -> Result<(), String> {
+        let w = self.width;
+        let h = self.height;
+        self.context_lost = true;
+        self.external_videos.clear();
+        let restored = Self::new(canvas, w, h)?;
+        *self = restored;
+        Ok(())
     }
 
     pub fn upload_external_video_bitmap(
@@ -189,6 +210,9 @@ impl WebGl2Backend {
         id: u32,
         bitmap: &ImageBitmap,
     ) -> Result<(), String> {
+        if self.is_context_lost() {
+            return Ok(());
+        }
         let w = bitmap.width();
         let h = bitmap.height();
         if w == 0 || h == 0 {
@@ -286,7 +310,7 @@ impl WebGl2Backend {
         angle_rad: f32,
         pivot_xy: [f32; 2],
     ) {
-        if dst.w <= 0.0 || dst.h <= 0.0 || tex_w == 0 || tex_h == 0 {
+        if self.is_context_lost() || dst.w <= 0.0 || dst.h <= 0.0 || tex_w == 0 || tex_h == 0 {
             return;
         }
         let (mut u0, mut v0, mut uw, mut vh) = match src {
@@ -341,6 +365,9 @@ impl WebGl2Backend {
         let h = height.max(1);
         self.width = w;
         self.height = h;
+        if self.is_context_lost() {
+            return;
+        }
         self.gl.viewport(0, 0, w as i32, h as i32);
         self.gl.use_program(Some(&self.program));
         self.gl
@@ -367,6 +394,10 @@ impl WebGl2Backend {
 
 impl Drop for WebGl2Backend {
     fn drop(&mut self) {
+        if self.context_lost || self.gl.is_context_lost() {
+            self.external_videos.clear();
+            return;
+        }
         for (_, tex) in self.external_videos.drain() {
             self.gl.delete_texture(Some(&tex.handle));
         }
@@ -379,6 +410,10 @@ impl Drop for WebGl2Backend {
 impl RenderBackend for WebGl2Backend {
     type Tex = GlTexture;
 
+    fn is_context_lost(&self) -> bool {
+        self.context_lost || self.gl.is_context_lost()
+    }
+
     fn create_texture(
         &mut self,
         w: u32,
@@ -386,6 +421,9 @@ impl RenderBackend for WebGl2Backend {
         rgba: &[u8],
         filter: Filter,
     ) -> Result<Self::Tex, String> {
+        if self.is_context_lost() {
+            return Err("webgl2 context lost".into());
+        }
         if w == 0 || h == 0 {
             return Err("empty texture dimensions".into());
         }
@@ -449,6 +487,9 @@ impl RenderBackend for WebGl2Backend {
         h: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
+        if self.is_context_lost() {
+            return Err("webgl2 context lost".into());
+        }
         let expected = (w as usize)
             .checked_mul(h as usize)
             .and_then(|n| n.checked_mul(4))
@@ -500,10 +541,15 @@ impl RenderBackend for WebGl2Backend {
     }
 
     fn destroy_texture(&mut self, tex: Self::Tex) {
-        self.gl.delete_texture(Some(&tex.handle));
+        if !self.is_context_lost() {
+            self.gl.delete_texture(Some(&tex.handle));
+        }
     }
 
     fn clear(&mut self, color: Color) {
+        if self.is_context_lost() {
+            return;
+        }
         self.gl.disable(Gl::SCISSOR_TEST);
         self.gl.clear_color(
             f32::from(color.r) / 255.0,
@@ -515,7 +561,7 @@ impl RenderBackend for WebGl2Backend {
     }
 
     fn fill_rect(&mut self, rect: Rect, color: Color, blend: Blend) {
-        if rect.w <= 0.0 || rect.h <= 0.0 {
+        if self.is_context_lost() || rect.w <= 0.0 || rect.h <= 0.0 {
             return;
         }
         self.apply_blend(blend);
@@ -638,18 +684,26 @@ impl RenderBackend for WebGl2Backend {
     }
 
     fn destroy_external_video(&mut self, id: u32) {
-        if let Some(tex) = self.external_videos.remove(&id) {
+        if let Some(tex) = self.external_videos.remove(&id)
+            && !self.is_context_lost()
+        {
             self.gl.delete_texture(Some(&tex.handle));
         }
     }
 
     fn destroy_all_external_videos(&mut self) {
+        let lost = self.is_context_lost();
         for (_, tex) in self.external_videos.drain() {
-            self.gl.delete_texture(Some(&tex.handle));
+            if !lost {
+                self.gl.delete_texture(Some(&tex.handle));
+            }
         }
     }
 
     fn set_clip(&mut self, rect: Option<Rect>) {
+        if self.is_context_lost() {
+            return;
+        }
         match rect {
             Some(r) => {
                 let x = r.x.floor() as i32;
@@ -669,6 +723,9 @@ impl RenderBackend for WebGl2Backend {
     }
 
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {
+        if self.is_context_lost() {
+            return None;
+        }
         let w = w.min(self.width);
         let h = h.min(self.height);
         if w == 0 || h == 0 {

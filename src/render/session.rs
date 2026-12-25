@@ -174,6 +174,19 @@ impl<B: RenderBackend> WebSession<B> {
         self.vm.notify_video_ended(id);
     }
 
+    /// Drops all cached GPU textures without ending the session (e.g. across WebGL context loss).
+    pub fn reset_gpu_resources(&mut self) {
+        self.backend.destroy_all_external_videos();
+        self.gfx.destroy_all(&mut self.backend);
+    }
+
+    /// Re-renders the current VM scene immediately without advancing simulation time.
+    pub fn rerender_current_frame(&mut self) {
+        if !self.exited {
+            self.render_frame();
+        }
+    }
+
     pub fn set_paused(&mut self, paused: bool, now_ms: f64) {
         if self.paused == paused {
             return;
@@ -442,6 +455,9 @@ impl<B: RenderBackend> WebSession<B> {
     }
 
     fn render_frame(&mut self) {
+        if self.backend.is_context_lost() {
+            return;
+        }
         let (lw, lh) = self.game.logical;
         let savescreen_reqs = self.vm.take_pending_savescreen();
 
@@ -590,6 +606,7 @@ mod tests {
         draw_log: Vec<String>,
         destroyed_external_videos: Vec<u32>,
         destroyed_all_external_videos: usize,
+        context_lost: bool,
     }
 
     impl MockBackend {
@@ -603,6 +620,7 @@ mod tests {
                 draw_log: Vec::new(),
                 destroyed_external_videos: Vec::new(),
                 destroyed_all_external_videos: 0,
+                context_lost: false,
             }
         }
     }
@@ -690,6 +708,10 @@ mod tests {
 
         fn destroy_all_external_videos(&mut self) {
             self.destroyed_all_external_videos += 1;
+        }
+
+        fn is_context_lost(&self) -> bool {
+            self.context_lost
         }
 
         fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -920,5 +942,45 @@ mod tests {
             } if output == ".retrom/media/livemaker/clip-0001-111122223333.mp4"
         ));
         assert!(session.backend().destroyed_all_external_videos >= 1);
+    }
+
+    #[test]
+    fn context_loss_skips_draws_and_restores_cached_textures_cleanly() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render");
+        let files: Vec<(String, Arc<dyn ByteSource>)> = ["ゲームメイン.lsb", "pic.gal"]
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                (
+                    name.to_string(),
+                    Arc::new(bytes) as Arc<dyn ByteSource>,
+                )
+            })
+            .collect();
+        let data = GameData::open_host(files).unwrap();
+        let mut session = WebSession::new(data, "fixture", MockBackend::new(), None, 48_000).unwrap();
+
+        session.step(0.0);
+        assert!(session.backend().clears >= 1);
+        assert!(session.backend().blits >= 1);
+        let initial_textures = session.gfx.images.len();
+        assert!(initial_textures >= 1);
+
+        // Simulate WebGL context loss: drop cached textures and skip drawing while lost.
+        session.backend_mut().context_lost = true;
+        session.reset_gpu_resources();
+        assert!(session.gfx.images.is_empty());
+        let clears_while_lost = session.backend().clears;
+        let blits_while_lost = session.backend().blits;
+        session.step(16.0);
+        assert_eq!(session.backend().clears, clears_while_lost);
+        assert_eq!(session.backend().blits, blits_while_lost);
+
+        // Simulate context restoration: immediate re-render rebuilds and blits all textures.
+        session.backend_mut().context_lost = false;
+        session.rerender_current_frame();
+        assert!(session.backend().clears > clears_while_lost);
+        assert!(session.backend().blits > blits_while_lost);
+        assert_eq!(session.gfx.images.len(), initial_textures);
     }
 }

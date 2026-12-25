@@ -277,6 +277,7 @@ mod wasm_api {
 
     #[wasm_bindgen]
     pub struct WebEngine {
+        canvas: OffscreenCanvas,
         session: WebSession<WebGl2Backend>,
     }
 
@@ -377,7 +378,7 @@ mod wasm_api {
             canvas.set_height(lh);
             session.backend_mut().resize(lw, lh);
 
-            Ok(Self { session })
+            Ok(Self { canvas, session })
         }
 
         pub fn width(&self) -> u32 {
@@ -468,6 +469,23 @@ mod wasm_api {
         #[wasm_bindgen(js_name = notifyVideoEnded)]
         pub fn notify_video_ended(&mut self, id: u32) {
             self.session.notify_video_ended(id);
+        }
+
+        #[wasm_bindgen(js_name = handleContextLost)]
+        pub fn handle_context_lost(&mut self) {
+            self.session.backend_mut().mark_context_lost();
+            self.session.reset_gpu_resources();
+        }
+
+        #[wasm_bindgen(js_name = handleContextRestored)]
+        pub fn handle_context_restored(&mut self) -> Result<(), JsValue> {
+            self.session.reset_gpu_resources();
+            self.session
+                .backend_mut()
+                .restore(&self.canvas)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_WEBGL_RESTORE_FAILED: {e}")))?;
+            self.session.rerender_current_frame();
+            Ok(())
         }
 
         #[wasm_bindgen(js_name = setTextHook)]

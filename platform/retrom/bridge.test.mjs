@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
 import vm from "node:vm";
 import {abi, create, normalizeTextHook} from "./bridge.mjs";
 
@@ -263,4 +264,13 @@ test("worker ignores fire-and-forget video messages without emitting RPC results
     globalThis.postMessage = prevPostMessage;
     globalThis.onmessage = prevOnMessage;
   }
+});
+
+test("worker registers webglcontextlost (preventDefault) and webglcontextrestored listeners", async () => {
+  const src = await readFile(new URL("./worker.mjs", import.meta.url), "utf8");
+  assert.match(src, /addEventListener\("webglcontextlost"/);
+  assert.match(src, /preventDefault/);
+  assert.match(src, /handleContextLost/);
+  assert.match(src, /addEventListener\("webglcontextrestored"/);
+  assert.match(src, /handleContextRestored/);
 });
