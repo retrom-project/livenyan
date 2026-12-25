@@ -341,6 +341,28 @@ fn is_sjis_lead(b: u8) -> bool {
     (0x81..=0x9f).contains(&b) || (0xe0..=0xfc).contains(&b)
 }
 
+/// Returns `true` when `s` cannot be losslessly encoded in the active legacy single/double-byte
+/// encoding (for example, UTF-8 Simplified Chinese injected by an external `RTXTTHK1` translation
+/// hook while the game runs in Shift-JIS/CP932). Calling `encoding_rs::Encoding::encode` on such
+/// strings would replace unmappable characters with `&#NNNNN;` HTML entities.
+fn has_unmappable_legacy_chars(s: &str) -> bool {
+    match crate::util::text_encoding() {
+        crate::util::TextEncoding::Utf8 => false,
+        crate::util::TextEncoding::Gbk => encoding_rs::GBK.encode(s).2,
+        crate::util::TextEncoding::Auto | crate::util::TextEncoding::Sjis => {
+            encoding_rs::SHIFT_JIS.encode(s).2
+        }
+    }
+}
+
+fn dbcs_char_width(ch: char) -> usize {
+    if ch.is_ascii() { 1 } else { 2 }
+}
+
+fn dbcs_byte_len(s: &str) -> usize {
+    s.chars().map(dbcs_char_width).sum()
+}
+
 /// Quita un lead byte final incompleto tras un Copy por bytes (calc.html FixStr).
 /// En livenyan las cadenas son Unicode: un corte SJIS a mitad de carácter suele
 /// decodificar como `U+FFFD` al final — se elimina (**interpretación** del mismo caso).
@@ -349,6 +371,9 @@ fn fix_str_sjis(s: &str) -> String {
     let mut trimmed = s.to_string();
     while trimmed.ends_with('\u{FFFD}') {
         trimmed.pop();
+    }
+    if has_unmappable_legacy_chars(&trimmed) {
+        return trimmed;
     }
     // Luego lead SJIS huérfano si aún quedara tras re-encode.
     let mut bytes = to_cp932(&trimmed);
@@ -369,6 +394,29 @@ fn fix_str_sjis(s: &str) -> String {
 
 /// `Copy` por bytes CP932, índice 1-based; `count == None` → hasta el final.
 fn sjis_copy(s: &str, start_1based: i64, count: Option<i64>) -> String {
+    if has_unmappable_legacy_chars(s) {
+        let start = (start_1based - 1).max(0) as usize;
+        let max_cols = count.map(|n| n.max(0) as usize);
+        let mut col = 0usize;
+        let mut taken = 0usize;
+        let mut out = String::new();
+        for ch in s.chars() {
+            let w = dbcs_char_width(ch);
+            if col + w <= start {
+                col += w;
+                continue;
+            }
+            if let Some(limit) = max_cols
+                && taken + w > limit
+            {
+                break;
+            }
+            out.push(ch);
+            taken += w;
+            col += w;
+        }
+        return out;
+    }
     let bytes = to_cp932(s);
     let start = (start_1based - 1).max(0) as usize;
     if start >= bytes.len() {
@@ -382,6 +430,22 @@ fn sjis_copy(s: &str, start_1based: i64, count: Option<i64>) -> String {
 }
 
 fn sjis_delete(s: &str, start_1based: i64, count: Option<i64>) -> String {
+    if has_unmappable_legacy_chars(s) {
+        let start = (start_1based - 1).max(0) as usize;
+        let end = count
+            .map(|n| start.saturating_add(n.max(0) as usize))
+            .unwrap_or(usize::MAX);
+        let mut col = 0usize;
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            let w = dbcs_char_width(ch);
+            if col >= end || col + w <= start {
+                out.push(ch);
+            }
+            col += w;
+        }
+        return out;
+    }
     let mut bytes = to_cp932(s);
     let start = ((start_1based - 1).max(0) as usize).min(bytes.len());
     let end = match count {
@@ -393,6 +457,23 @@ fn sjis_delete(s: &str, start_1based: i64, count: Option<i64>) -> String {
 }
 
 fn sjis_insert(target: &str, ins: &str, pos_1based: i64) -> String {
+    if has_unmappable_legacy_chars(target) || has_unmappable_legacy_chars(ins) {
+        let at = (pos_1based - 1).max(0) as usize;
+        let mut col = 0usize;
+        let mut byte_idx = target.len();
+        for (idx, ch) in target.char_indices() {
+            if col >= at {
+                byte_idx = idx;
+                break;
+            }
+            col += dbcs_char_width(ch);
+        }
+        let mut out = String::with_capacity(target.len() + ins.len());
+        out.push_str(&target[..byte_idx]);
+        out.push_str(ins);
+        out.push_str(&target[byte_idx..]);
+        return out;
+    }
     let mut bytes = to_cp932(target);
     let ins_bytes = to_cp932(ins);
     let at = ((pos_1based - 1).max(0) as usize).min(bytes.len());
@@ -1091,11 +1172,19 @@ fn call_func(f: u8, a: &[Value], raw: &[Param], env: &mut dyn Env) -> Value {
         Func::INTTOHEX => Value::Str(format!("{:X}", n(0))),
         Func::LENGTH | Func::JLENGTH => match g(0) {
             Value::Array(v) => Value::Int(v.len() as i64),
-            v => Value::Int(if f == Func::LENGTH {
-                encoding_rs::SHIFT_JIS.encode(&v.as_str()).0.len()
-            } else {
-                v.as_str().chars().count()
-            } as i64),
+            v => {
+                let text = v.as_str();
+                Value::Int(if f == Func::LENGTH {
+                    let (encoded, _, had_errors) = encoding_rs::SHIFT_JIS.encode(&text);
+                    if had_errors {
+                        dbcs_byte_len(&text)
+                    } else {
+                        encoded.len()
+                    }
+                } else {
+                    text.chars().count()
+                } as i64)
+            }
         },
         Func::GETARRAYSIZE => Value::Int(match g(0) {
             Value::Array(v) => v.len() as i64,
@@ -1999,5 +2088,46 @@ mod tests {
         };
         assert_eq!(eval(&c3, &mut env), Value::Str("No.07".into()));
         assert_eq!(env.0["label"], Value::Str("No.07".into()));
+    }
+
+    #[test]
+    fn sjis_string_ops_preserve_utf8_simplified_chinese_without_entity_mojibake() {
+        let prev = crate::util::text_encoding();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Sjis);
+
+        let text = "【Retrom实测】鲷鱼烧·邋遢·骤";
+        assert_eq!(super::fix_str_sjis(text), text);
+        assert_eq!(super::fix_str_sjis(&format!("{text}\u{FFFD}")), text);
+
+        // Copy first 14 DBCS columns: 【(2) + Retrom(6) + 实(2) + 测(2) + 】(2) = 14.
+        let copied = super::sjis_copy(text, 1, Some(14));
+        assert_eq!(copied, "【Retrom实测】");
+        assert!(!copied.contains("&#"));
+
+        // Copy tail after column 14 -> "鲷鱼烧·邋遢·骤".
+        let tail = super::sjis_copy(text, 15, None);
+        assert_eq!(tail, "鲷鱼烧·邋遢·骤");
+        assert!(!tail.contains("&#"));
+
+        // Delete & Insert stay valid UTF-8 with zero HTML numeric entities.
+        let deleted = super::sjis_delete(text, 1, Some(14));
+        assert_eq!(deleted, "鲷鱼烧·邋遢·骤");
+        let inserted = super::sjis_insert("鲷鱼烧", "【实测】", 1);
+        assert_eq!(inserted, "【实测】鲷鱼烧");
+
+        // Length returns DBCS column length (not inflated &#NNNNN; byte count).
+        let mut env = E(HashMap::new());
+        let len_expr = LiveParser {
+            entries: vec![od(
+                op::FUNC,
+                "r",
+                Some(Func::LENGTH),
+                vec![Param::Str(text.into())],
+            )],
+        };
+        // 6 ASCII chars * 1 + 12 non-ASCII chars * 2 = 30.
+        assert_eq!(eval(&len_expr, &mut env), Value::Int(30));
+
+        crate::util::set_text_encoding(prev);
     }
 }

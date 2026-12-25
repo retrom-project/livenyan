@@ -2,6 +2,8 @@
 
 use crate::lft::{LivePixelFont, PixelFontCatalog};
 use crate::scene::TextItem;
+use crate::text_hook::TextHook;
+use ab_glyph::VariableFont as _;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,9 +12,115 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// Exact byte length of a complete little-endian UTF-16 BMP remap table (`65536 * 2`).
 pub const TEXT_CODEPAGE_BYTES: usize = 65_536 * 2;
 
+/// Canonical 24-character Simplified Chinese coverage probe.
+///
+/// Combines 20 high-frequency Simplified Chinese characters with 4 uncommon GB2312/GBK
+/// characters (`鲷`, `邋`, `遢`, `骤`) so Japanese-only, ASCII-only, and subsetted fonts
+/// are rejected under `font_priority=true` while complete Simplified Chinese / Pan-CJK
+/// outline fonts are preserved as primary.
+pub const SC_COVERAGE_PROBE: [char; 24] = [
+    '\u{8FD9}', // 这
+    '\u{4EEC}', // 们
+    '\u{8BF4}', // 说
+    '\u{6CA1}', // 没
+    '\u{5BF9}', // 对
+    '\u{8BA9}', // 让
+    '\u{8FD8}', // 还
+    '\u{8FDB}', // 进
+    '\u{7ED9}', // 给
+    '\u{8FC7}', // 过
+    '\u{4F1A}', // 会
+    '\u{6765}', // 来
+    '\u{7740}', // 着
+    '\u{91CC}', // 里
+    '\u{4E48}', // 么
+    '\u{4E3A}', // 为
+    '\u{79CD}', // 种
+    '\u{6837}', // 样
+    '\u{70B9}', // 点
+    '\u{5934}', // 头
+    '\u{9CB7}', // 鲷
+    '\u{908B}', // 邋
+    '\u{9062}', // 遢
+    '\u{9AA4}', // 骤
+];
+
+/// Parses an OpenType/TrueType face (or TTC face at `index`) and pins variable-font
+/// weight to Regular (`wght=400.0`) so variable CJK fonts do not default to Thin (`100`).
+pub fn load_font_arc_regular(bytes: Vec<u8>, index: u32) -> Result<ab_glyph::FontArc, String> {
+    let mut font =
+        ab_glyph::FontVec::try_from_vec_and_index(bytes, index).map_err(|e| e.to_string())?;
+    let _ = font.set_variation(b"wght", 400.0);
+    Ok(ab_glyph::FontArc::from(font))
+}
+
+/// Returns `true` when `font` natively covers every character in [`SC_COVERAGE_PROBE`]
+/// with a non-`.notdef` glyph id and a real glyph outline.
+pub fn font_supports_simplified_chinese<F: ab_glyph::Font>(font: &F) -> bool {
+    SC_COVERAGE_PROBE.iter().all(|&ch| {
+        let id = font.glyph_id(ch);
+        id.0 != 0 && font.outline(id).is_some()
+    })
+}
+
+/// Returns `true` when any face in `bytes` (TTF/OTF or TTC/OTC collection) covers
+/// every character in [`SC_COVERAGE_PROBE`].
+pub fn font_bytes_supports_simplified_chinese(bytes: &[u8]) -> bool {
+    let face_count = opentype_collection_count(bytes);
+    for index in 0..face_count {
+        if let Ok(face) = ab_glyph::FontRef::try_from_slice_and_index(bytes, index)
+            && font_supports_simplified_chinese(&face)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolves `(primary, fallback)` for an optional candidate game/overlay outline font
+/// paired with the host CJK fallback font under `font_priority`.
+///
+/// - When `font_priority == false`: keeps `candidate` as primary (if provided) with `host_cjk`
+///   as per-glyph fallback.
+/// - When `font_priority == true`: probes `candidate` with [`SC_COVERAGE_PROBE`]. If all 24
+///   probe characters are covered, preserves `candidate` as primary with `host_cjk` as
+///   per-glyph fallback; otherwise promotes `host_cjk` to primary (retaining `candidate` as
+///   secondary fallback).
+pub fn select_font_pair_with_priority(
+    candidate: Option<(ab_glyph::FontArc, String)>,
+    host_cjk: (ab_glyph::FontArc, String),
+    font_priority: bool,
+) -> ((ab_glyph::FontArc, String), Option<(ab_glyph::FontArc, String)>) {
+    match candidate {
+        None => (host_cjk, None),
+        Some((cand_font, cand_name)) => {
+            if !font_priority || font_supports_simplified_chinese(&cand_font) {
+                ((cand_font, cand_name), Some(host_cjk))
+            } else {
+                (host_cjk, Some((cand_font, cand_name)))
+            }
+        }
+    }
+}
+
+struct RegisteredGameFont {
+    families: Vec<String>,
+    font: ab_glyph::FontArc,
+    face: String,
+    sc_supported: bool,
+}
+
 struct HostFontState {
     primary: Option<(ab_glyph::FontArc, String)>,
     fallback: Option<(ab_glyph::FontArc, String)>,
+    /// Canonical host CJK fallback font (preserved even when an overlay/game font is primary).
+    host_cjk: Option<(ab_glyph::FontArc, String)>,
+    /// Optional overlay outline font (preserved across runtime `font_priority` / host CJK toggles).
+    overlay: Option<(ab_glyph::FontArc, String)>,
+    /// Optional game-bundled TTF/OTF/TTC faces scanned from `GameData`.
+    game_outline_fonts: Vec<RegisteredGameFont>,
+    /// External translation `font_priority` flag (bypasses `.lft` bitmaps and non-SC faces).
+    font_priority: bool,
 }
 
 #[derive(Default)]
@@ -20,6 +128,8 @@ struct TextRemapState {
     codepage: Option<Box<[u16; 65_536]>>,
     /// Exact display-string replacements keyed by `\n`-normalized source string.
     replacements: HashMap<String, String>,
+    /// Active `RTXTTHK1` external translation hook for display-layer captions/buttons.
+    text_hook: Option<Arc<TextHook>>,
 }
 
 static HOST_FONTS: OnceLock<Mutex<HostFontState>> = OnceLock::new();
@@ -30,6 +140,10 @@ fn host_fonts_cell() -> &'static Mutex<HostFontState> {
         Mutex::new(HostFontState {
             primary: None,
             fallback: None,
+            host_cjk: None,
+            overlay: None,
+            game_outline_fonts: Vec::new(),
+            font_priority: false,
         })
     })
 }
@@ -47,11 +161,56 @@ fn host_outline_fallback_pair() -> Option<(ab_glyph::FontArc, Option<ab_glyph::F
     }
 }
 
-/// Clears any active display character codepage and string replacement tables.
+/// Clears any active display character codepage, string replacement tables, and text hook.
 pub fn clear_text_remaps() {
     let mut guard = text_remap_cell().lock().unwrap();
     guard.codepage = None;
     guard.replacements.clear();
+    guard.text_hook = None;
+    let mut fonts = host_fonts_cell().lock().unwrap();
+    fonts.font_priority = false;
+    fonts.game_outline_fonts.clear();
+}
+
+/// Installs or clears the active `RTXTTHK1` translation hook for display-layer lookup.
+pub fn set_text_hook(hook: Option<Arc<TextHook>>) {
+    text_remap_cell().lock().unwrap().text_hook = hook;
+}
+
+/// Returns the active display-layer `RTXTTHK1` translation hook, if any.
+pub fn text_hook() -> Option<Arc<TextHook>> {
+    text_remap_cell().lock().unwrap().text_hook.clone()
+}
+
+/// Enables or disables external translation `font_priority` and re-evaluates the
+/// active host/overlay font pair when a host CJK font is registered.
+pub fn set_font_priority(enabled: bool) {
+    let mut guard = host_fonts_cell().lock().unwrap();
+    guard.font_priority = enabled;
+    if let Some(host_cjk) = guard.host_cjk.clone() {
+        let overlay = guard.overlay.clone();
+        let (primary, fallback) = select_font_pair_with_priority(overlay, host_cjk, enabled);
+        guard.primary = Some(primary);
+        guard.fallback = fallback;
+    }
+}
+
+/// Builds a fresh default [`TextRenderer`] from the currently selected host/overlay
+/// outline font pair, if registered.
+pub fn host_default_renderer() -> Option<TextRenderer> {
+    let guard = host_fonts_cell().lock().unwrap();
+    let (primary, face) = guard.primary.as_ref()?;
+    let fallback = guard.fallback.as_ref().map(|(f, _)| f.clone());
+    Some(TextRenderer::from_font_arc(
+        primary.clone(),
+        fallback,
+        face.clone(),
+    ))
+}
+
+/// Returns whether external translation `font_priority` is currently active.
+pub fn font_priority() -> bool {
+    host_fonts_cell().lock().unwrap().font_priority
 }
 
 /// Installs or clears a 131,072-byte little-endian UTF-16 BMP character remap table.
@@ -269,12 +428,13 @@ fn remap_char_with_table(c: char, table: &[u16; 65_536]) -> char {
     c
 }
 
-/// Applies active display-string substitution (`text-replace.json`) or character remap
-/// (`text-codepage.bin`) for rendering/measurement. Replacement hits return their target
-/// UTF-8 text directly without double-remapping through the codepage table.
+/// Applies active display-string substitution (`text-replace.json`), external `RTXTTHK1`
+/// text hook, or character remap (`text-codepage.bin`) for rendering/measurement.
+/// Replacement and text-hook hits return their target UTF-8 text directly without
+/// double-remapping through the codepage table.
 pub fn prepare_display_text(text: &str) -> Cow<'_, str> {
     let guard = text_remap_cell().lock().unwrap();
-    if guard.codepage.is_none() && guard.replacements.is_empty() {
+    if guard.codepage.is_none() && guard.replacements.is_empty() && guard.text_hook.is_none() {
         return Cow::Borrowed(text);
     }
     if !guard.replacements.is_empty() {
@@ -286,6 +446,14 @@ pub fn prepare_display_text(text: &str) -> Cow<'_, str> {
             if let Some(replaced) = guard.replacements.get(&norm) {
                 return Cow::Owned(replaced.clone());
             }
+        }
+    }
+    if let Some(hook) = guard.text_hook.as_deref() {
+        if let Some(translated) = hook.resolve_text(text) {
+            return Cow::Owned(translated);
+        }
+        if hook.is_already_translated(text) {
+            return Cow::Borrowed(text);
         }
     }
     if let Some(table) = guard.codepage.as_deref() {
@@ -380,8 +548,234 @@ pub fn set_host_fonts(
     fallback: Option<(ab_glyph::FontArc, String)>,
 ) {
     let mut guard = host_fonts_cell().lock().unwrap();
+    guard.overlay = if fallback.is_some() {
+        primary.clone()
+    } else {
+        None
+    };
+    guard.host_cjk = fallback.clone().or_else(|| primary.clone());
     guard.primary = primary;
     guard.fallback = fallback;
+}
+
+/// Configures the canonical host CJK fallback font and optional overlay font,
+/// applying [`SC_COVERAGE_PROBE`] when `font_priority` is enabled, and returns
+/// the default [`TextRenderer`].
+pub fn set_host_cjk_and_overlay_fonts(
+    host_cjk: (ab_glyph::FontArc, String),
+    overlay: Option<(ab_glyph::FontArc, String)>,
+    priority: bool,
+) -> TextRenderer {
+    let (primary, fallback) =
+        select_font_pair_with_priority(overlay.clone(), host_cjk.clone(), priority);
+    {
+        let mut guard = host_fonts_cell().lock().unwrap();
+        guard.host_cjk = Some(host_cjk);
+        guard.overlay = overlay;
+        guard.primary = Some(primary.clone());
+        guard.fallback = fallback.clone();
+        guard.font_priority = priority;
+    }
+    TextRenderer::from_font_arc(primary.0, fallback.map(|(f, _)| f), primary.1)
+}
+
+/// Updates only the host CJK fallback font bytes while preserving any existing
+/// registered overlay and game outline fonts and re-evaluating `font_priority`.
+pub fn update_host_cjk_font(host_cjk: (ab_glyph::FontArc, String)) -> TextRenderer {
+    let mut guard = host_fonts_cell().lock().unwrap();
+    let priority = guard.font_priority;
+    let overlay = guard.overlay.clone();
+    let (primary, fallback) = select_font_pair_with_priority(overlay, host_cjk.clone(), priority);
+    guard.host_cjk = Some(host_cjk);
+    guard.primary = Some(primary.clone());
+    guard.fallback = fallback.clone();
+    TextRenderer::from_font_arc(primary.0, fallback.map(|(f, _)| f), primary.1)
+}
+
+/// Clears any registered game-bundled TTF/OTF/TTC outline fonts.
+pub fn clear_game_outline_fonts() {
+    host_fonts_cell().lock().unwrap().game_outline_fonts.clear();
+}
+
+/// Registers a single in-memory game-bundled TTF/OTF/TTC blob for `FONTNAME` resolution
+/// and [`SC_COVERAGE_PROBE`] evaluation under `font_priority`.
+pub fn register_game_outline_font_bytes(label: &str, bytes: &[u8]) -> usize {
+    let face_count = opentype_collection_count(bytes);
+    let stem = label
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(label)
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(label);
+    let mut added = 0usize;
+    let mut parsed = Vec::new();
+    for index in 0..face_count {
+        let Ok(font) = load_font_arc_regular(bytes.to_vec(), index) else {
+            continue;
+        };
+        let mut families: Vec<String> = extract_opentype_family_names(bytes, index)
+            .into_iter()
+            .map(|n| normalize_font_family(&n))
+            .filter(|n| !n.is_empty())
+            .collect();
+        let norm_stem = normalize_font_family(stem);
+        if !norm_stem.is_empty() && !families.contains(&norm_stem) {
+            families.push(norm_stem);
+        }
+        let sc_supported = font_supports_simplified_chinese(&font);
+        let face = if face_count > 1 {
+            format!("GameFont:{label}#{index}")
+        } else {
+            format!("GameFont:{label}")
+        };
+        parsed.push(RegisteredGameFont {
+            families,
+            font,
+            face,
+            sc_supported,
+        });
+        added += 1;
+    }
+    if !parsed.is_empty() {
+        host_fonts_cell()
+            .lock()
+            .unwrap()
+            .game_outline_fonts
+            .extend(parsed);
+    }
+    added
+}
+
+/// Scans `GameData` for any bundled `.ttf`/`.otf`/`.ttc`/`.otc` outline fonts and
+/// registers them for `FONTNAME` resolution and `SC_COVERAGE_PROBE` evaluation.
+pub fn register_game_outline_fonts_from_data(data: &crate::archive::GameData) -> usize {
+    clear_game_outline_fonts();
+    let mut total = 0usize;
+    for name in data.names() {
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".ttf")
+            || lower.ends_with(".otf")
+            || lower.ends_with(".ttc")
+            || lower.ends_with(".otc"))
+        {
+            continue;
+        }
+        let Ok(bytes) = data.read(name) else {
+            log::warn!("cannot read embedded outline font {name}");
+            continue;
+        };
+        total += register_game_outline_font_bytes(name, &bytes);
+    }
+    total
+}
+
+fn opentype_collection_count(bytes: &[u8]) -> u32 {
+    if bytes.len() >= 12 && &bytes[..4] == b"ttcf" {
+        let count = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        count.clamp(1, 256)
+    } else {
+        1
+    }
+}
+
+fn read_be_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(bytes.get(off..off + 2)?.try_into().ok()?))
+}
+
+fn read_be_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(off..off + 4)?.try_into().ok()?))
+}
+
+/// Pure-Rust OpenType `name` table reader extracting family names (IDs 1 and 16)
+/// for a single TTF/OTF face or TTC collection index.
+fn extract_opentype_family_names(bytes: &[u8], face_index: u32) -> Vec<String> {
+    let face_offset = if bytes.len() >= 12 && &bytes[..4] == b"ttcf" {
+        let Some(off) = read_be_u32(bytes, 12 + (face_index as usize) * 4) else {
+            return Vec::new();
+        };
+        off as usize
+    } else if face_index == 0 {
+        0
+    } else {
+        return Vec::new();
+    };
+    let Some(num_tables) = read_be_u16(bytes, face_offset + 4) else {
+        return Vec::new();
+    };
+    let mut name_table: Option<(usize, usize)> = None;
+    for i in 0..usize::from(num_tables) {
+        let rec = face_offset + 12 + i * 16;
+        let Some(tag) = bytes.get(rec..rec + 4) else {
+            break;
+        };
+        if tag == b"name" {
+            let Some(off) = read_be_u32(bytes, rec + 8) else {
+                return Vec::new();
+            };
+            let Some(len) = read_be_u32(bytes, rec + 12) else {
+                return Vec::new();
+            };
+            name_table = Some((off as usize, len as usize));
+            break;
+        }
+    }
+    let Some((table_off, table_len)) = name_table else {
+        return Vec::new();
+    };
+    let Some(table) = bytes.get(table_off..table_off.saturating_add(table_len)) else {
+        return Vec::new();
+    };
+    let Some(count) = read_be_u16(table, 2) else {
+        return Vec::new();
+    };
+    let Some(str_off) = read_be_u16(table, 4) else {
+        return Vec::new();
+    };
+    let storage = usize::from(str_off);
+    let mut out = Vec::new();
+    for i in 0..usize::from(count) {
+        let rec = 6 + i * 12;
+        let (Some(platform_id), Some(encoding_id), Some(name_id), Some(length), Some(offset)) = (
+            read_be_u16(table, rec),
+            read_be_u16(table, rec + 2),
+            read_be_u16(table, rec + 6),
+            read_be_u16(table, rec + 8),
+            read_be_u16(table, rec + 10),
+        ) else {
+            break;
+        };
+        if !matches!(name_id, 1 | 16) || length == 0 {
+            continue;
+        }
+        let start = storage.saturating_add(usize::from(offset));
+        let end = start.saturating_add(usize::from(length));
+        let Some(raw) = table.get(start..end) else {
+            continue;
+        };
+        let decoded = if platform_id == 0 || (platform_id == 3 && matches!(encoding_id, 0 | 1 | 10))
+        {
+            if raw.len() % 2 != 0 {
+                continue;
+            }
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()
+        } else if platform_id == 1 && encoding_id == 0 {
+            Some(raw.iter().map(|&b| char::from(b)).collect())
+        } else {
+            None
+        };
+        if let Some(name) = decoded {
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && !out.contains(&trimmed) {
+                out.push(trimmed);
+            }
+        }
+    }
+    out
 }
 
 pub fn host_default_font() -> Option<(ab_glyph::FontArc, String)> {
@@ -541,6 +935,7 @@ pub struct FontCacheKey {
     family: String,
     pixel_height: u16,
     pixel_style: u8,
+    font_priority: bool,
 }
 
 impl FontCacheKey {
@@ -550,9 +945,11 @@ impl FontCacheKey {
         font_style: u8,
         catalog: &PixelFontCatalog,
     ) -> Self {
+        let priority = font_priority();
         let req_h = font_height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
         let req_style = font_style & 0x03;
-        if outline_family_query(family).is_none()
+        if !priority
+            && outline_family_query(family).is_none()
             && !family.is_empty()
             && catalog.get_exact(family, req_h, req_style).is_some()
         {
@@ -560,12 +957,14 @@ impl FontCacheKey {
                 family: family.to_string(),
                 pixel_height: req_h,
                 pixel_style: req_style,
+                font_priority: priority,
             }
         } else {
             Self {
                 family: family.to_string(),
                 pixel_height: 0,
                 pixel_style: 0,
+                font_priority: priority,
             }
         }
     }
@@ -595,13 +994,14 @@ pub type Rendered = crate::rgba::RgbaImage;
 
 impl TextRenderer {
     /// Carga perezosa (ab_glyph/ttf-parser): casi instantánea incluso con TTC CJK grandes.
+    /// Fija `wght=400.0` en fuentes variables para evitar peso Thin por defecto.
     pub fn load(path: &Path, index: u32) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
+        let primary = load_font_arc_regular(bytes, index)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self {
             backend: FontBackend::Outline {
-                primary: ab_glyph::FontArc::from(font),
+                primary,
                 fallback: None,
             },
             face: path.display().to_string(),
@@ -611,9 +1011,8 @@ impl TextRenderer {
     }
 
     pub fn from_bytes(bytes: Vec<u8>, index: u32, face: String) -> Result<Self, String> {
-        let font = ab_glyph::FontVec::try_from_vec_and_index(bytes, index)
-            .map_err(|e| format!("{face}: {e}"))?;
-        Ok(Self::from_font_arc(ab_glyph::FontArc::from(font), None, face))
+        let primary = load_font_arc_regular(bytes, index).map_err(|e| format!("{face}: {e}"))?;
+        Ok(Self::from_font_arc(primary, None, face))
     }
 
     pub fn from_font_arc(
@@ -674,7 +1073,8 @@ impl TextRenderer {
 
     /// Resuelve `FONTNAME` para una altura y estilo dados: primero coincidencia exacta en
     /// catálogo `.lft` (`(family, cell_height, bold/italic)`, idéntico a `TPixelFontManager`),
-    /// y si no existe coincidencia exacta cae a fuentes de contorno (Web host o TTF del sistema).
+    /// y si no existe coincidencia exacta (o si `font_priority` está activo, evitando bitmaps
+    /// CP932 sin cobertura de chino simplificado) cae a fuentes de contorno.
     pub fn load_family_for_size(
         family: &str,
         font_height: f32,
@@ -684,8 +1084,9 @@ impl TextRenderer {
     ) -> Option<Self> {
         let req_h = font_height.round().clamp(1.0, f32::from(u16::MAX)) as u16;
         let req_style = font_style & 0x03;
-        // Un nombre con sustituto de contorno no pasa por el `.lft` embebido.
-        if outline_family_query(family).is_none()
+        // Un nombre con sustituto de contorno o con `font_priority` activo no usa `.lft` bitmap.
+        if !font_priority()
+            && outline_family_query(family).is_none()
             && !family.is_empty()
             && let Some(pixel) = catalog.get_exact(family, req_h, req_style)
         {
@@ -699,14 +1100,16 @@ impl TextRenderer {
         Self::load_outline_family(family, outline_override)
     }
 
-    /// Resuelve `FONTNAME`: primero catálogo `.lft`, luego fuentes host (Web) o TTF del sistema.
+    /// Resuelve `FONTNAME`: primero catálogo `.lft` (salvo `font_priority`), luego fuentes
+    /// embebidas del juego / host (Web) o TTF del sistema.
     pub fn load_family(
         family: &str,
         catalog: &PixelFontCatalog,
         outline_override: Option<(PathBuf, u32)>,
     ) -> Option<Self> {
-        // Un nombre con sustituto de contorno no pasa por el `.lft` embebido.
-        if outline_family_query(family).is_none()
+        // Un nombre con sustituto de contorno o con `font_priority` activo no usa `.lft` bitmap.
+        if !font_priority()
+            && outline_family_query(family).is_none()
             && !family.is_empty()
             && let Some(pixel) = catalog.get(family)
         {
@@ -721,18 +1124,68 @@ impl TextRenderer {
         family: &str,
         outline_override: Option<(PathBuf, u32)>,
     ) -> Option<Self> {
+        let scale = outline_size_scale_for_fallback(family);
         if outline_override.is_none() {
             let guard = host_fonts_cell().lock().unwrap();
+            let priority = guard.font_priority;
+            let host_cjk = guard
+                .host_cjk
+                .clone()
+                .or_else(|| guard.fallback.clone())
+                .or_else(|| guard.primary.clone());
+
+            // 1. Check game-bundled TTF/OTF/TTC faces matching the requested family.
+            if !family.is_empty() && !guard.game_outline_fonts.is_empty() {
+                let norm_req = normalize_font_family(family);
+                if let Some(game_font) = guard
+                    .game_outline_fonts
+                    .iter()
+                    .find(|entry| entry.families.iter().any(|f| f == &norm_req))
+                {
+                    let (primary, fallback, face) = if !priority || game_font.sc_supported {
+                        (
+                            game_font.font.clone(),
+                            host_cjk.as_ref().map(|(f, _)| f.clone()),
+                            game_font.face.clone(),
+                        )
+                    } else if let Some((cjk_font, cjk_face)) = host_cjk.clone() {
+                        (cjk_font, Some(game_font.font.clone()), cjk_face)
+                    } else {
+                        (game_font.font.clone(), None, game_font.face.clone())
+                    };
+                    drop(guard);
+                    let mut renderer = Self::from_font_arc(primary, fallback, face);
+                    renderer.outline_size_scale = scale;
+                    return Some(renderer);
+                }
+            }
+
+            // 2. Host-supplied outline fonts (browser runtime / embedded host CJK).
             if let Some((primary, face)) = guard.primary.clone() {
-                let fallback = guard.fallback.as_ref().map(|(f, _)| f.clone());
+                let fallback = guard.fallback.clone();
                 drop(guard);
-                let mut renderer = Self::from_font_arc(primary, fallback, face);
-                renderer.outline_size_scale = outline_size_scale_for_fallback(family);
+                let (selected_primary, selected_fallback) = if priority {
+                    if let Some(cjk) = host_cjk
+                        && !font_supports_simplified_chinese(&primary)
+                    {
+                        (cjk, Some((primary, face)))
+                    } else {
+                        ((primary, face), fallback)
+                    }
+                } else {
+                    ((primary, face), fallback)
+                };
+                let mut renderer = Self::from_font_arc(
+                    selected_primary.0,
+                    selected_fallback.map(|(f, _)| f),
+                    selected_primary.1,
+                );
+                renderer.outline_size_scale = scale;
                 return Some(renderer);
             } else if let Some((fallback, face)) = guard.fallback.clone() {
                 drop(guard);
                 let mut renderer = Self::from_font_arc(fallback, None, face);
-                renderer.outline_size_scale = outline_size_scale_for_fallback(family);
+                renderer.outline_size_scale = scale;
                 return Some(renderer);
             }
         }
@@ -747,6 +1200,18 @@ impl TextRenderer {
             })?;
         match Self::load(&outline.0, outline.1) {
             Ok(mut renderer) => {
+                if font_priority() {
+                    let host_cjk = host_fonts_cell().lock().unwrap().host_cjk.clone();
+                    if let Some((cjk_font, cjk_face)) = host_cjk
+                        && let FontBackend::Outline { primary, .. } = &renderer.backend
+                        && !font_supports_simplified_chinese(primary)
+                    {
+                        let mut cjk_renderer =
+                            Self::from_font_arc(cjk_font, Some(primary.clone()), cjk_face);
+                        cjk_renderer.outline_size_scale = outline.2;
+                        return Some(cjk_renderer);
+                    }
+                }
                 renderer.outline_size_scale = outline.2;
                 log::info!(
                     "font family {family:?} using outline {} size {:.3}",
@@ -1012,18 +1477,18 @@ impl TextRenderer {
         px: f32,
     ) -> Glyph {
         use ab_glyph::{Font, ScaleFont};
-        let primary_id = primary.glyph_id(c);
-        let (font, id) = if primary_id.0 != 0 {
-            (primary, primary_id)
-        } else if let Some(fb) = fallback {
-            let fb_id = fb.glyph_id(c);
-            if fb_id.0 != 0 {
-                (fb, fb_id)
-            } else {
-                (primary, primary_id)
-            }
+        let covers = |f: &ab_glyph::FontArc| -> Option<ab_glyph::GlyphId> {
+            let id = f.glyph_id(c);
+            (id.0 != 0 && (c.is_whitespace() || f.outline(id).is_some())).then_some(id)
+        };
+        let (font, id) = if let Some(pid) = covers(primary) {
+            (primary, pid)
+        } else if let Some(fb) = fallback
+            && let Some(fid) = covers(fb)
+        {
+            (fb, fid)
         } else {
-            (primary, primary_id)
+            (primary, primary.glyph_id(c))
         };
         let sf = font.as_scaled(px);
         let advance = sf.h_advance(id);
@@ -1646,7 +2111,11 @@ fn em_size_for_cell_height(height: f32, cell_height: f32) -> f32 {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
+    use super::TEST_STATE_LOCK;
     use super::{
         TextRenderer, blit_inline_image, em_size_for_cell_height, font_family_fallback_query,
         inline_image_vertical_offset, outline_size_scale_for_fallback,
@@ -1779,7 +2248,7 @@ mod tests {
             TEXT_CODEPAGE_BYTES, clear_text_remaps, parse_text_replacements_json,
             prepare_display_items, prepare_display_text, set_text_codepage, set_text_replacements,
         };
-        let _guard = REMAP_TEST_LOCK.lock().unwrap();
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_text_remaps();
 
         let mut table = vec![0u8; TEXT_CODEPAGE_BYTES];
@@ -1838,8 +2307,6 @@ mod tests {
         clear_text_remaps();
         assert_eq!(prepare_display_text("諜").as_ref(), "諜");
     }
-
-    static REMAP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn pixel_font_falls_back_per_glyph_to_outline_font_when_glyph_is_missing() {
@@ -2041,6 +2508,9 @@ mod tests {
 
     #[test]
     fn load_family_for_size_matches_lft_only_on_exact_height_and_style() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear_text_remaps();
+        super::set_host_fonts(None, None);
         use crate::lft::{LivePixelFont, build_synthetic_lft_styled};
         let font_candidates = [
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -2139,5 +2609,388 @@ mod tests {
             !mismatch_italic.is_pixel_font(),
             "italic request without italic .lft must fall back to outline font"
         );
+    }
+
+    const INCIDENT_ANOMALY_TEXT: &str = "【Retrom实测】鲷鱼烧·邋遢·骤";
+
+    /// Builds a minimal valid TrueType font mapping every BMP char in `chars` to a
+    /// rectangular glyph of size `(xmax, ymax)` with the given OpenType family name.
+    fn minimal_ttf_with_chars(family: &str, chars: &[char], xmax: i16, ymax: i16) -> Vec<u8> {
+        let mut sorted: Vec<u16> = chars
+            .iter()
+            .filter_map(|&ch| u16::try_from(u32::from(ch)).ok())
+            .collect();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert!(!sorted.is_empty());
+
+        let seg_count = sorted.len() + 1;
+        let seg_count_x2 = (seg_count * 2) as u16;
+        let entry_selector = seg_count.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 2;
+        let range_shift = seg_count_x2 - search_range;
+        let subtable_len = (16 + seg_count * 8) as u16;
+
+        let mut cmap = Vec::new();
+        for v in [0u16, 1, 3, 1] {
+            cmap.extend(v.to_be_bytes());
+        }
+        cmap.extend(12u32.to_be_bytes());
+        for v in [
+            4u16,
+            subtable_len,
+            0,
+            seg_count_x2,
+            search_range,
+            entry_selector,
+            range_shift,
+        ] {
+            cmap.extend(v.to_be_bytes());
+        }
+        for &cp in &sorted {
+            cmap.extend(cp.to_be_bytes());
+        }
+        cmap.extend(0xFFFFu16.to_be_bytes());
+        cmap.extend(0u16.to_be_bytes());
+        for &cp in &sorted {
+            cmap.extend(cp.to_be_bytes());
+        }
+        cmap.extend(0xFFFFu16.to_be_bytes());
+        for &cp in &sorted {
+            let id_delta = 1u16.wrapping_sub(cp);
+            cmap.extend(id_delta.to_be_bytes());
+        }
+        cmap.extend(1u16.to_be_bytes());
+        for _ in 0..seg_count {
+            cmap.extend(0u16.to_be_bytes());
+        }
+
+        let mut glyf = Vec::new();
+        for v in [1i16, 0, 0, xmax, ymax] {
+            glyf.extend(v.to_be_bytes());
+        }
+        glyf.extend(3u16.to_be_bytes());
+        glyf.extend(0u16.to_be_bytes());
+        glyf.extend([0x01u8; 4]);
+        for v in [0i16, xmax, 0, -xmax, 0, 0, ymax, 0] {
+            glyf.extend(v.to_be_bytes());
+        }
+        if !glyf.len().is_multiple_of(2) {
+            glyf.push(0);
+        }
+
+        let mut head = vec![0u8; 54];
+        head[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[38..40].copy_from_slice(&1000i16.to_be_bytes());
+        head[40..42].copy_from_slice(&1000i16.to_be_bytes());
+        head[46..48].copy_from_slice(&8u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2i16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&1000u16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&2u16.to_be_bytes());
+
+        let mut hmtx = Vec::new();
+        for (adv, lsb) in [(500u16, 0i16), (xmax.max(200) as u16, 0i16)] {
+            hmtx.extend(adv.to_be_bytes());
+            hmtx.extend(lsb.to_be_bytes());
+        }
+
+        let mut loca = Vec::new();
+        for off in [0u16, 0, (glyf.len() / 2) as u16] {
+            loca.extend(off.to_be_bytes());
+        }
+
+        let mut maxp = vec![0u8; 32];
+        maxp[..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&2u16.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+
+        let name_utf16: Vec<u8> = family
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut name = Vec::new();
+        for v in [0u16, 1, 18, 3, 1, 0x0409, 1, name_utf16.len() as u16, 0] {
+            name.extend(v.to_be_bytes());
+        }
+        name.extend(&name_utf16);
+
+        let mut os2 = vec![0u8; 96];
+        os2[0..2].copy_from_slice(&4u16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+
+        let mut post = vec![0u8; 32];
+        post[..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+
+        let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
+            (b"OS/2", os2),
+            (b"cmap", cmap),
+            (b"glyf", glyf),
+            (b"head", head),
+            (b"hhea", hhea),
+            (b"hmtx", hmtx),
+            (b"loca", loca),
+            (b"maxp", maxp),
+            (b"name", name),
+            (b"post", post),
+        ];
+        tables.sort_by_key(|(tag, _)| **tag);
+
+        let num_tables = tables.len() as u16;
+        let entry_sel = num_tables.ilog2() as u16;
+        let sr = (1u16 << entry_sel) * 16;
+        let rs = num_tables * 16 - sr;
+        let mut out = Vec::new();
+        out.extend(0x0001_0000u32.to_be_bytes());
+        out.extend(num_tables.to_be_bytes());
+        out.extend(sr.to_be_bytes());
+        out.extend(entry_sel.to_be_bytes());
+        out.extend(rs.to_be_bytes());
+
+        let mut offset = 12 + usize::from(num_tables) * 16;
+        let mut body = Vec::new();
+        for (tag, data) in tables {
+            let len = data.len();
+            out.extend_from_slice(tag);
+            out.extend(0u32.to_be_bytes());
+            out.extend((offset as u32).to_be_bytes());
+            out.extend((len as u32).to_be_bytes());
+            body.extend(&data);
+            while !body.len().is_multiple_of(4) {
+                body.push(0);
+            }
+            offset = 12 + usize::from(num_tables) * 16 + body.len();
+        }
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn sc_coverage_probe_matches_canonical_24_codepoints_and_classifies_fonts() {
+        let expected_codepoints: [u32; 24] = [
+            0x8FD9, 0x4EEC, 0x8BF4, 0x6CA1, 0x5BF9, 0x8BA9, 0x8FD8, 0x8FDB, 0x7ED9, 0x8FC7, 0x4F1A,
+            0x6765, 0x7740, 0x91CC, 0x4E48, 0x4E3A, 0x79CD, 0x6837, 0x70B9, 0x5934, 0x9CB7, 0x908B,
+            0x9062, 0x9AA4,
+        ];
+        assert_eq!(super::SC_COVERAGE_PROBE.len(), 24);
+        for (&ch, &cp) in super::SC_COVERAGE_PROBE.iter().zip(&expected_codepoints) {
+            assert_eq!(u32::from(ch), cp);
+        }
+
+        let mut full_sc_chars: Vec<char> = super::SC_COVERAGE_PROBE.to_vec();
+        full_sc_chars.extend(INCIDENT_ANOMALY_TEXT.chars());
+        let full_sc_bytes = minimal_ttf_with_chars("FullSCFace", &full_sc_chars, 650, 700);
+
+        // Subset font covers first 20 common SC chars + `鱼烧骤` but lacks `鲷` / `邋` / `遢`.
+        let mut subset_chars: Vec<char> = super::SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤']);
+        let subset_bytes = minimal_ttf_with_chars("SubsetSCFace", &subset_chars, 650, 700);
+
+        // Missing only a single rare probe character (`鲷` U+9CB7).
+        let missing_tai_chars: Vec<char> = super::SC_COVERAGE_PROBE
+            .iter()
+            .copied()
+            .filter(|&c| c != '鲷')
+            .collect();
+        let missing_tai_bytes = minimal_ttf_with_chars("MissingTaiFace", &missing_tai_chars, 650, 700);
+
+        // JP-only and ASCII-only fonts.
+        let jp_chars: Vec<char> = "あいうえお日本語A".chars().collect();
+        let jp_bytes = minimal_ttf_with_chars("JpOnlyFace", &jp_chars, 650, 700);
+        let ascii_chars: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars().collect();
+        let ascii_bytes = minimal_ttf_with_chars("AsciiOnlyFace", &ascii_chars, 650, 700);
+
+        assert!(super::font_bytes_supports_simplified_chinese(&full_sc_bytes));
+        assert!(!super::font_bytes_supports_simplified_chinese(&subset_bytes));
+        assert!(!super::font_bytes_supports_simplified_chinese(&missing_tai_bytes));
+        assert!(!super::font_bytes_supports_simplified_chinese(&jp_bytes));
+        assert!(!super::font_bytes_supports_simplified_chinese(&ascii_bytes));
+
+        let full_arc = super::load_font_arc_regular(full_sc_bytes, 0).unwrap();
+        let subset_arc = super::load_font_arc_regular(subset_bytes, 0).unwrap();
+        let jp_arc = super::load_font_arc_regular(jp_bytes, 0).unwrap();
+        assert!(super::font_supports_simplified_chinese(&full_arc));
+        assert!(!super::font_supports_simplified_chinese(&subset_arc));
+        assert!(!super::font_supports_simplified_chinese(&jp_arc));
+    }
+
+    #[test]
+    fn font_priority_preserves_full_sc_rejects_subset_jp_and_bypasses_lft_bitmap() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear_text_remaps();
+        super::set_host_fonts(None, None);
+
+        let mut full_sc_chars: Vec<char> = super::SC_COVERAGE_PROBE.to_vec();
+        full_sc_chars.extend(INCIDENT_ANOMALY_TEXT.chars());
+        let mut host_cjk_chars = full_sc_chars.clone();
+        host_cjk_chars.extend(['★', 'あ', '日', '本', '語']);
+        let mut subset_chars: Vec<char> = super::SC_COVERAGE_PROBE[..20].to_vec();
+        subset_chars.extend(['鱼', '烧', '骤']);
+        let jp_chars: Vec<char> = "あいうえお日本語A".chars().collect();
+
+        // Host CJK has narrow 300px advance; game fonts have wide 700px advance so we can
+        // verify which font actually rasterized each glyph.
+        let host_bytes = minimal_ttf_with_chars("HostCJK", &host_cjk_chars, 300, 500);
+        let full_bytes = minimal_ttf_with_chars("FullSCGame", &full_sc_chars, 700, 700);
+        let subset_bytes = minimal_ttf_with_chars("SubsetSCGame", &subset_chars, 700, 700);
+        let jp_bytes = minimal_ttf_with_chars("JpOnlyGame", &jp_chars, 700, 700);
+
+        let host_arc = super::load_font_arc_regular(host_bytes, 0).unwrap();
+        let full_arc = super::load_font_arc_regular(full_bytes.clone(), 0).unwrap();
+        let subset_arc = super::load_font_arc_regular(subset_bytes.clone(), 0).unwrap();
+        let jp_arc = super::load_font_arc_regular(jp_bytes.clone(), 0).unwrap();
+
+        // Direct pair selection under font_priority=true:
+        let ((p_full, p_full_name), fb_full) = super::select_font_pair_with_priority(
+            Some((full_arc, "full-sc".into())),
+            (host_arc.clone(), "bundled-cjk".into()),
+            true,
+        );
+        assert_eq!(p_full_name, "full-sc");
+        assert_eq!(fb_full.as_ref().map(|(_, n)| n.as_str()), Some("bundled-cjk"));
+        let mut full_renderer =
+            TextRenderer::from_font_arc(p_full, fb_full.map(|(f, _)| f), p_full_name);
+        // FullSCGame renders incident string using its wide glyphs, while missing '★' falls back to HostCJK.
+        assert!(full_renderer.glyph('鲷', 24.0).advance > full_renderer.glyph('★', 24.0).advance);
+        assert!(full_renderer.glyph('★', 24.0).w > 0);
+
+        let ((_, p_sub_name), _) = super::select_font_pair_with_priority(
+            Some((subset_arc, "subset-sc".into())),
+            (host_arc.clone(), "bundled-cjk".into()),
+            true,
+        );
+        assert_eq!(p_sub_name, "bundled-cjk");
+
+        let ((_, p_jp_name), _) = super::select_font_pair_with_priority(
+            Some((jp_arc, "jp-only".into())),
+            (host_arc.clone(), "bundled-cjk".into()),
+            true,
+        );
+        assert_eq!(p_jp_name, "bundled-cjk");
+
+        // End-to-end game outline catalog + `.lft` bitmap bypass under font_priority=true.
+        super::set_host_cjk_and_overlay_fonts((host_arc, "bundled-cjk".into()), None, true);
+        assert_eq!(super::register_game_outline_font_bytes("full_sc.ttf", &full_bytes), 1);
+        assert_eq!(super::register_game_outline_font_bytes("subset_sc.ttf", &subset_bytes), 1);
+        assert_eq!(super::register_game_outline_font_bytes("jp_only.ttf", &jp_bytes), 1);
+
+        let cov = [255u8; 16];
+        let (name_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("07やさしさゴシック");
+        let lft = crate::lft::LivePixelFont::parse(&crate::lft::build_synthetic_lft_styled(
+            name_bytes.as_ref(),
+            20,
+            0,
+            &[(u16::from(b'A'), 10, &cov)],
+        ))
+        .unwrap();
+        let mut lft_catalog = PixelFontCatalog::default();
+        lft_catalog.insert_parsed(lft);
+
+        // Under font_priority=true:
+        // 1. FullSCGame is preserved as primary.
+        let mut r_full =
+            TextRenderer::load_family_for_size("FullSCGame", 24.0, 0, &lft_catalog, None).unwrap();
+        assert_eq!(r_full.face(), "GameFont:full_sc.ttf");
+        // 2. SubsetSCGame and JpOnlyGame switch to bundled-cjk.
+        let mut r_sub =
+            TextRenderer::load_family_for_size("SubsetSCGame", 24.0, 0, &lft_catalog, None)
+                .unwrap();
+        assert_eq!(r_sub.face(), "bundled-cjk");
+        let r_jp =
+            TextRenderer::load_family_for_size("JpOnlyGame", 24.0, 0, &lft_catalog, None).unwrap();
+        assert_eq!(r_jp.face(), "bundled-cjk");
+        // 3. `.lft` bitmap font is bypassed to bundled-cjk.
+        let r_lft_priority = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            0,
+            &lft_catalog,
+            None,
+        )
+        .unwrap();
+        assert!(!r_lft_priority.is_pixel_font());
+        assert_eq!(r_lft_priority.face(), "bundled-cjk");
+
+        // Rasterize full incident anomaly string with BOTH preserved FullSCGame and switched HostCJK.
+        let incident_items: Vec<TextItem> = INCIDENT_ANOMALY_TEXT
+            .chars()
+            .map(|c| TextItem::Char(c.to_string()))
+            .collect();
+        for renderer in [&mut r_full, &mut r_sub] {
+            for ch in INCIDENT_ANOMALY_TEXT.chars() {
+                let g = renderer.glyph(ch, 24.0);
+                assert!(
+                    g.w > 0 && g.h > 0 && g.cov.iter().any(|&a| a > 0),
+                    "expected visible rasterized pixels for '{ch}' in {}",
+                    renderer.face()
+                );
+            }
+            let img = renderer.render(&incident_items, 400, 48, 24.0, [255, 255, 255, 255], false);
+            assert!(img.rgba.chunks_exact(4).any(|px| px[3] > 0));
+        }
+
+        // Turning font_priority off restores `.lft` bitmap selection.
+        super::set_font_priority(false);
+        let r_lft_normal = TextRenderer::load_family_for_size(
+            "07やさしさゴシック",
+            20.0,
+            0,
+            &lft_catalog,
+            None,
+        )
+        .unwrap();
+        assert!(r_lft_normal.is_pixel_font());
+
+        super::clear_text_remaps();
+        super::set_host_fonts(None, None);
+    }
+
+    #[test]
+    fn prepare_display_text_resolves_text_hook_without_codepage_corruption() {
+        let _guard = TEST_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::clear_text_remaps();
+
+        let mut table = vec![0u8; super::TEXT_CODEPAGE_BYTES];
+        // Map '鲷' -> '誤' in codepage to prove TextHook output is NEVER double-remapped.
+        let idx = ('鲷' as usize) * 2;
+        table[idx..idx + 2].copy_from_slice(&('誤' as u16).to_le_bytes());
+        super::set_text_codepage(Some(&table)).unwrap();
+
+        let payload = crate::text_hook::TextHook::encode(
+            true,
+            &[("アリス", "爱丽丝")],
+            &[],
+            &[("テスト本文", INCIDENT_ANOMALY_TEXT)],
+        );
+        let hook = std::sync::Arc::new(crate::text_hook::TextHook::parse(&payload).unwrap());
+        super::set_text_hook(Some(hook));
+
+        assert_eq!(
+            super::prepare_display_text("テスト本文").as_ref(),
+            INCIDENT_ANOMALY_TEXT
+        );
+        assert_eq!(
+            super::prepare_display_text("【アリス】").as_ref(),
+            "【爱丽丝】"
+        );
+        // Already-translated string is never re-translated or corrupted.
+        assert_eq!(
+            super::prepare_display_text(INCIDENT_ANOMALY_TEXT).as_ref(),
+            INCIDENT_ANOMALY_TEXT
+        );
+
+        super::clear_text_remaps();
     }
 }

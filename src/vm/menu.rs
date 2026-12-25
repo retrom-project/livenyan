@@ -95,6 +95,21 @@ impl Vm {
 
     /// calc.html: índice de `label` entre los ítems del menú. `-1` si no está.
     pub(crate) fn menu_label_index(&self, name: &str, label: &str) -> i64 {
+        if let super::State::Menu {
+            name: active,
+            choices,
+            values,
+            ..
+        } = &self.state
+            && active == name
+        {
+            return choices
+                .iter()
+                .position(|item| item == label)
+                .or_else(|| values.iter().position(|item| item == label))
+                .map(|index| index as i64)
+                .unwrap_or(-1);
+        }
         self.menu_labels(name)
             .iter()
             .position(|item| item == label)
@@ -962,5 +977,73 @@ mod tests {
             vm.prevmenu_button_image("menu", 0, &skip, true),
             "skip-on.gal"
         );
+    }
+
+    #[test]
+    fn text_hook_translates_menu_choices_and_preserves_original_selection_values() {
+        let _guard = crate::text::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use super::super::step_menu::translate_menu_choices_with_hook;
+        use crate::text_hook::TextHook;
+
+        let payload = TextHook::encode(
+            true,
+            &[],
+            &[],
+            &[
+                ("セーブする", "【Retrom实测】保存"),
+                ("ロードする", "鲷鱼烧·邋遢·骤"),
+            ],
+        );
+        let hook = Arc::new(TextHook::parse(&payload).unwrap());
+        let source = vec!["セーブする".to_string(), "ロードする".to_string()];
+        let translated = translate_menu_choices_with_hook(&source, &HashMap::new(), Some(&hook));
+        assert_eq!(translated, vec!["【Retrom实测】保存", "鲷鱼烧·邋遢·骤"]);
+
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&path).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 0,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.set_text_hook(Some(hook));
+        vm.scene.create("choice_menu", Kind::Menu, HashMap::new());
+        vm.state = State::Menu {
+            name: "choice_menu".into(),
+            choices: translated.clone(),
+            values: source.clone(),
+            var: "選択値".into(),
+        };
+
+        // Lookup by BOTH translated display label and original script value works.
+        assert_eq!(vm.menu_label_index("choice_menu", "【Retrom实测】保存"), 0);
+        assert_eq!(vm.menu_label_index("choice_menu", "セーブする"), 0);
+        assert_eq!(vm.menu_label_index("choice_menu", "ロードする"), 1);
+
+        // Selecting index 1 writes the ORIGINAL Japanese value back to script vars.
+        vm.choose(1);
+        assert_eq!(
+            vm.lookup("選択値"),
+            Some(&Value::Str("ロードする".into()))
+        );
+        assert_eq!(
+            vm.lookup("@SelStr"),
+            Some(&Value::Str("ロードする".into()))
+        );
+        vm.set_text_hook(None);
     }
 }

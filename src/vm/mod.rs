@@ -369,6 +369,7 @@ pub struct Vm {
     assets: Arc<Assets>,
     pub save_dir: PathBuf,
     translations: HashMap<String, String>,
+    text_hook: Option<Arc<crate::text_hook::TextHook>>,
     pending_component_dimensions: Option<(String, u32, u32)>,
     menu_fonts: HashMap<FontCacheKey, Option<TextRenderer>>,
     menu_font_override: Option<(PathBuf, u32)>,
@@ -943,6 +944,7 @@ impl Vm {
             assets,
             save_dir: PathBuf::from("."),
             translations: HashMap::new(),
+            text_hook: None,
             pending_component_dimensions: None,
             menu_fonts: HashMap::new(),
             menu_font_override: None,
@@ -1076,6 +1078,21 @@ impl Vm {
 
     pub fn set_translations(&mut self, translations: HashMap<String, String>) {
         self.translations = translations;
+    }
+
+    /// Installs or clears the active `RTXTTHK1` external translation hook,
+    /// synchronizing display-layer hooks, `font_priority`, and clearing cached
+    /// font renderers so font selection reflects the updated priority immediately.
+    pub fn set_text_hook(&mut self, hook: Option<Arc<crate::text_hook::TextHook>>) {
+        let priority = hook.as_ref().is_some_and(|h| h.font_priority());
+        crate::text::set_text_hook(hook.clone());
+        crate::text::set_font_priority(priority);
+        self.text_hook = hook;
+        self.menu_fonts.clear();
+    }
+
+    pub fn text_hook(&self) -> Option<&crate::text_hook::TextHook> {
+        self.text_hook.as_deref()
     }
 
     pub fn location(&self) -> String {

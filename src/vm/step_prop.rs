@@ -104,6 +104,29 @@ impl Vm {
             _ => None,
         };
         let ok = self.scene.set(obj, p, v);
+        if ok
+            && kind == Kind::Message
+            && p == Prop::TEXT
+            && let Some(hook) = self.text_hook.as_deref()
+            && let Some(o) = self.scene.get_mut(obj)
+        {
+            let raw = o.str(Prop::TEXT);
+            if let Some(translated) = hook.resolve_text(&raw) {
+                o.text = translated
+                    .chars()
+                    .filter(|&c| c != '\r')
+                    .map(|c| {
+                        if c == '\n' {
+                            crate::scene::TextItem::Newline
+                        } else {
+                            crate::scene::TextItem::Char(c.to_string())
+                        }
+                    })
+                    .collect();
+                o.shown = o.text.len();
+                o.text_rev += 1;
+            }
+        }
         if ok && let Some((other_p, other_v)) = angle_sync {
             let _ = self.scene.set(obj, other_p, other_v);
         }

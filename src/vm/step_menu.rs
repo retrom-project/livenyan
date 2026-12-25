@@ -17,9 +17,18 @@ pub(crate) fn parse_menu_choices(value: &Value) -> Vec<String> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn translate_menu_choices(
     source: &[String],
     translations: &HashMap<String, String>,
+) -> Vec<String> {
+    translate_menu_choices_with_hook(source, translations, None)
+}
+
+pub(crate) fn translate_menu_choices_with_hook(
+    source: &[String],
+    translations: &HashMap<String, String>,
+    text_hook: Option<&crate::text_hook::TextHook>,
 ) -> Vec<String> {
     source
         .iter()
@@ -27,6 +36,7 @@ pub(crate) fn translate_menu_choices(
             translations
                 .get(&crate::text_export::menu_item_id(choice))
                 .cloned()
+                .or_else(|| text_hook.and_then(|h| h.resolve_text(choice)))
                 .unwrap_or_else(|| choice.clone())
         })
         .collect()
@@ -73,7 +83,11 @@ impl Vm {
             Some(v) => parse_menu_choices(v),
             None => return,
         };
-        let choices = translate_menu_choices(&values, &self.translations);
+        let choices = translate_menu_choices_with_hook(
+            &values,
+            &self.translations,
+            self.text_hook.as_deref(),
+        );
 
         let update_state = |state: &mut State| {
             if let State::Menu {
@@ -159,14 +173,16 @@ impl Vm {
                 .collect();
         }
         let values = choices.clone();
+        choices = translate_menu_choices_with_hook(
+            &choices,
+            &self.translations,
+            self.text_hook.as_deref(),
+        );
         let translated_count = choices
             .iter()
-            .filter(|choice| {
-                self.translations
-                    .contains_key(&crate::text_export::menu_item_id(choice))
-            })
+            .zip(&values)
+            .filter(|(display, raw)| display != raw)
             .count();
-        choices = translate_menu_choices(&choices, &self.translations);
         log::debug!(
             "Menu {name:?}: translated {translated_count}/{} visible option labels",
             choices.len()

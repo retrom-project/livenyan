@@ -124,6 +124,34 @@ impl<B: RenderBackend> WebSession<B> {
         self.vm.set_derived_videos(catalog);
     }
 
+    /// Installs or clears the active `RTXTTHK1` external translation hook and
+    /// invalidates cached text/menu textures and font renderers.
+    pub fn set_text_hook(&mut self, hook: Option<Arc<crate::text_hook::TextHook>>) {
+        self.vm.set_text_hook(hook);
+        if let Some(renderer) = crate::text::host_default_renderer() {
+            self.font = Some(renderer);
+        }
+        self.invalidate_text_caches();
+    }
+
+    /// Replaces the default outline font renderer and invalidates cached text/menu textures.
+    pub fn set_default_font(&mut self, font: Option<TextRenderer>) {
+        self.font = font;
+        self.invalidate_text_caches();
+    }
+
+    fn invalidate_text_caches(&mut self) {
+        self.gfx.menu_fonts.clear();
+        for (_, (_, _, tex)) in self.gfx.texts.drain() {
+            self.backend.destroy_texture(tex);
+        }
+        if let Some(menu) = self.gfx.menu.take() {
+            for tex in menu.textures.into_iter().flatten() {
+                self.backend.destroy_texture(tex);
+            }
+        }
+    }
+
     pub fn take_video_commands(&mut self) -> Vec<crate::video::VideoCommand> {
         let commands = self.vm.take_video_commands();
         for cmd in &commands {

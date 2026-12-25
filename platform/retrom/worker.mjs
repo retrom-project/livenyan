@@ -157,6 +157,7 @@ async function start(message) {
     message.textEncoding ?? "auto",
     message.sampleRate || 48000,
     Array.isArray(message.derivedVideos) ? message.derivedVideos : [],
+    message.textHook ? new Uint8Array(message.textHook) : null,
   );
   const width = engine.width();
   const height = engine.height();

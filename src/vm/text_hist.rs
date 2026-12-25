@@ -211,11 +211,18 @@ impl Vm {
                 }
                 Glyph::Var { name, .. } => {
                     let v = self.lookup(name).cloned().unwrap_or_default().as_str();
-                    let displayed = self
+                    let displayed: std::borrow::Cow<'_, str> = if let Some(t) = self
                         .translations
                         .get(&crate::text_export::menu_item_id(&v))
-                        .map(String::as_str)
-                        .unwrap_or(&v);
+                    {
+                        std::borrow::Cow::Borrowed(t.as_str())
+                    } else if let Some(t) =
+                        self.text_hook.as_deref().and_then(|h| h.resolve_text(&v))
+                    {
+                        std::borrow::Cow::Owned(t)
+                    } else {
+                        std::borrow::Cow::Borrowed(v.as_str())
+                    };
                     for c in displayed.chars() {
                         if c == '\r' {
                             continue;
@@ -1515,5 +1522,142 @@ mod tests {
         assert!(vm.quake.is_some());
         vm.system_text_event("msg", "QUAKESTOP", &["0".into()]);
         assert!(vm.quake.is_none());
+    }
+
+    #[test]
+    fn text_hook_end_to_end_translates_step_text_ins_vars_and_history() {
+        let _guard = crate::text::TEST_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        use crate::lsb::{CmdType, Command, Field, LiveParser, OpeData, Param, TpWord, op};
+        use crate::text_hook::TextHook;
+
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&p).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 0,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene.create(
+            "メッセージボックス",
+            Kind::Message,
+            HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+        );
+        vm.assign("ヒーロー", Value::Str("勇者".into()));
+
+        let payload = TextHook::encode(
+            true,
+            &[("十弥", "时弥")],
+            &[],
+            &[
+                ("「おはよう」", "【Retrom实测】鲷鱼烧·邋遢·骤"),
+                ("勇者", "勇者大人"),
+            ],
+        );
+        vm.set_text_hook(Some(Arc::new(TextHook::parse(&payload).unwrap())));
+
+        let mut body: Vec<Glyph> = "十弥"
+            .chars()
+            .map(|c| Glyph::Char {
+                ch: c.to_string(),
+                decorator: -1,
+                link: -1,
+                speed: 0,
+                condition: -1,
+            })
+            .collect();
+        body.push(Glyph::Return {
+            kind: crate::lsb::tpword::brk::LINE,
+        });
+        body.extend("「おはよう」".chars().map(|c| Glyph::Char {
+            ch: c.to_string(),
+            decorator: -1,
+            link: -1,
+            speed: 0,
+            condition: -1,
+        }));
+        body.push(Glyph::Return {
+            kind: crate::lsb::tpword::brk::LINE,
+        });
+        body.push(Glyph::Var {
+            name: "ヒーロー".into(),
+            hist: false,
+        });
+
+        let cmd = Command {
+            kind: CmdType::TextIns as u8,
+            indent: 0,
+            mute: false,
+            not_update: false,
+            line_no: 10,
+            fields: vec![
+                (
+                    "Target",
+                    Field::Expr(LiveParser {
+                        entries: vec![OpeData {
+                            op: op::TO,
+                            name: "____0".into(),
+                            func: None,
+                            operands: vec![Param::Str("メッセージボックス".into())],
+                        }],
+                    }),
+                ),
+                ("Text", Field::Text(Box::new(TpWord { body, ..TpWord::default() }))),
+                (
+                    "Hist",
+                    Field::Expr(LiveParser {
+                        entries: vec![OpeData {
+                            op: op::TO,
+                            name: "____1".into(),
+                            func: None,
+                            operands: vec![Param::Flag(true)],
+                        }],
+                    }),
+                ),
+                (
+                    "Wait",
+                    Field::Expr(LiveParser {
+                        entries: vec![OpeData {
+                            op: op::TO,
+                            name: "____2".into(),
+                            func: None,
+                            operands: vec![Param::Flag(false)],
+                        }],
+                    }),
+                ),
+            ],
+        };
+
+        vm.step_text_ins(0, &cmd, 1, false);
+        vm.update_plays();
+
+        assert_eq!(
+            vm.get_prop("メッセージボックス", Prop::TEXT),
+            Value::Str("时弥\r\n【Retrom实测】鲷鱼烧·邋遢·骤\r\n勇者大人".into())
+        );
+        let hist_items = vm.build_history_items(false);
+        let hist_text: String = hist_items
+            .iter()
+            .map(|it| match it {
+                TextItem::Newline => "\n",
+                TextItem::Char(s) => s.as_str(),
+                _ => "",
+            })
+            .collect();
+        assert_eq!(hist_text, "时弥\n【Retrom实测】鲷鱼烧·邋遢·骤\n勇者大人");
+        vm.set_text_hook(None);
     }
 }

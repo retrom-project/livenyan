@@ -1333,11 +1333,18 @@ impl Vm {
             started.elapsed().as_secs_f64() * 1000.0
         );
         for (clip_index, clip) in movie.clips.iter_mut().enumerate() {
-            if let crate::lcm::TrackContent::Text { value, .. } = &mut clip.content
-                && let Some(translated) =
-                    self.translations.get(&format!("{name}:clip={clip_index}"))
-            {
-                *value = translated.clone();
+            if let crate::lcm::TrackContent::Text { value, .. } = &mut clip.content {
+                let clip_id = format!("{name}:clip={clip_index}");
+                if let Some(translated) = self.translations.get(&clip_id) {
+                    *value = translated.clone();
+                } else if let Some(hook) = self.text_hook.as_deref()
+                    && let Some(translated) = hook
+                        .resolve_by_scoped_id(&name, &clip_id)
+                        .map(str::to_owned)
+                        .or_else(|| hook.resolve_text(value))
+                {
+                    *value = translated;
+                }
             }
             if let crate::lcm::TrackContent::Image(media) = &mut clip.content {
                 match self
