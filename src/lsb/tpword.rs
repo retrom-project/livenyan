@@ -1,6 +1,7 @@
 //! Bloques de texto enriquecido `TpWord` (port de pylivemaker `lsb/novel.py`).
 
 use super::{LiveParser, ParseError, Reader, Result};
+use crate::text_hook::{TextHook, is_likely_speaker_header};
 use crate::util::cp932;
 
 #[derive(Debug, Clone)]
@@ -194,6 +195,9 @@ impl TpWord {
                 break;
             };
             position += ch.len_utf8();
+            if ch == '\r' {
+                continue;
+            }
             if ch == '\n' {
                 body.push(Glyph::Return {
                     kind: breaks.next().unwrap_or(brk::LINE),
@@ -215,6 +219,425 @@ impl TpWord {
         }
         self.body = body;
         true
+    }
+
+    /// Applies an external `RTXTTHK1` [`TextHook`] to this `TpWord` in-place while
+    /// preserving all inline control events, page/pause breaks, runtime variables,
+    /// inline images, alignment divs, conditions, links, speeds, and style decorators.
+    ///
+    /// Resolution cascade:
+    /// 1. `by_id` match using `<script>:line=<line>:command=<pc>:field=Text` (direct or scoped).
+    /// 2. Whole-block `translation_template()` lookup in `by_text`.
+    /// 3. Structural segment-by-segment translation between hard barriers (`<PG>`, `<PS>`,
+    ///    `<CLR>`, `Event`, `Div`, `Img`, `Indent`, `Undent`, condition changes), supporting
+    ///    variable-interpolated templates (`{{LV:VAR:n}}`, `{var}`, `%s`), multi-line speaker
+    ///    + dialogue blocks, and inline style spans.
+    pub fn apply_text_hook(
+        &mut self,
+        hook: &TextHook,
+        script_name: &str,
+        line_no: u32,
+        cmd_index: usize,
+    ) -> bool {
+        if !hook.is_active() || self.body.is_empty() {
+            return false;
+        }
+
+        // 1. Exact ID match (`script.lsb:line=N:command=M:field=Text`).
+        let translation_id = format!("{script_name}:line={line_no}:command={cmd_index}:field=Text");
+        if let Some(translated) = hook
+            .resolve_by_scoped_id(script_name, &translation_id)
+            .map(str::to_owned)
+        {
+            if self.replace_translation_text(&translated)
+                || self.replace_plain_text(&translated)
+            {
+                return true;
+            }
+        }
+
+        // 2. Whole-TpWord template match (`by_text`).
+        let template = self.translation_template();
+        if let Some(translated) = hook.resolve_text_whole(&template)
+            && self.replace_translation_text(&translated)
+        {
+            return true;
+        }
+
+        // 3. Structural segment-by-segment translation preserving all barriers.
+        let orig_body = std::mem::take(&mut self.body);
+        let mut new_body: Vec<Glyph> = Vec::with_capacity(orig_body.len());
+        let mut changed = false;
+
+        // Track global non-char/non-return token indices matching `translation_template()`.
+        let mut token_index = 0usize;
+        let mut idx = 0usize;
+        while idx < orig_body.len() {
+            if is_hard_barrier(&orig_body[idx]) {
+                if !matches!(orig_body[idx], Glyph::Return { .. }) {
+                    token_index += 1;
+                }
+                new_body.push(orig_body[idx].clone());
+                idx += 1;
+                continue;
+            }
+
+            // Gather a contiguous segment of Char / Return(LINE) / Var, tracking
+            // each glyph's global token index (used only for Glyph::Var).
+            let seg_start = idx;
+            let mut seg_var_tokens: Vec<(usize, usize)> = Vec::new(); // (offset_in_seg, global_token_idx)
+            while idx < orig_body.len() && !is_hard_barrier(&orig_body[idx]) {
+                if matches!(orig_body[idx], Glyph::Var { .. }) {
+                    seg_var_tokens.push((idx - seg_start, token_index));
+                    token_index += 1;
+                }
+                idx += 1;
+            }
+            let seg = &orig_body[seg_start..idx];
+
+            // Sub-split on `Glyph::Char.condition` boundaries so history-only and
+            // live-only text streams never merge.
+            let mut sub_start = 0usize;
+            while sub_start < seg.len() {
+                let active_cond = seg[sub_start..].iter().find_map(|g| match g {
+                    Glyph::Char { condition, .. } => Some(*condition),
+                    _ => None,
+                });
+                let mut sub_end = sub_start;
+                while sub_end < seg.len() {
+                    if let Glyph::Char { condition, .. } = seg[sub_end]
+                        && active_cond.is_some_and(|c| c != condition)
+                    {
+                        break;
+                    }
+                    sub_end += 1;
+                }
+                let sub = &seg[sub_start..sub_end];
+                let sub_vars: Vec<(usize, usize)> = seg_var_tokens
+                    .iter()
+                    .filter(|&&(off, _)| off >= sub_start && off < sub_end)
+                    .map(|&(off, tok)| (off - sub_start, tok))
+                    .collect();
+                if self.translate_segment(hook, sub, &sub_vars, &mut new_body) {
+                    changed = true;
+                }
+                sub_start = sub_end;
+            }
+        }
+
+        self.body = new_body;
+        changed
+    }
+
+    fn decorator_without_ruby(&mut self, decorator_idx: i32) -> i32 {
+        if decorator_idx < 0 {
+            return decorator_idx;
+        }
+        let Some(orig) = self.decorators.get(decorator_idx as usize) else {
+            return decorator_idx;
+        };
+        if orig.ruby.is_empty() {
+            return decorator_idx;
+        }
+        let raw = orig.raw;
+        if let Some(pos) = self
+            .decorators
+            .iter()
+            .position(|d| d.ruby.is_empty() && d.raw == raw)
+        {
+            return pos as i32;
+        }
+        let new_idx = self.decorators.len() as i32;
+        self.decorators.push(Decorator {
+            ruby: String::new(),
+            raw,
+        });
+        new_idx
+    }
+
+    fn segment_style(&mut self, glyphs: &[Glyph], strip_ruby: bool) -> (i32, i32, u32, i32) {
+        let style = glyphs
+            .iter()
+            .find_map(|g| match g {
+                Glyph::Char {
+                    decorator,
+                    link,
+                    speed,
+                    condition,
+                    ..
+                } => Some((*decorator, *link, *speed, *condition)),
+                _ => None,
+            })
+            .unwrap_or((0, -1, 0, -1));
+        if strip_ruby {
+            let dec = self.decorator_without_ruby(style.0);
+            (dec, style.1, style.2, style.3)
+        } else {
+            style
+        }
+    }
+
+    fn translate_segment(
+        &mut self,
+        hook: &TextHook,
+        seg: &[Glyph],
+        var_tokens: &[(usize, usize)],
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        if seg.is_empty() {
+            return false;
+        }
+        if !var_tokens.is_empty() {
+            if self.translate_var_segment(hook, seg, var_tokens, out) {
+                return true;
+            }
+            // Fallback: treat each Glyph::Var as a barrier and translate surrounding text runs.
+            let mut changed = false;
+            let mut cursor = 0usize;
+            for &(var_off, _) in var_tokens {
+                if var_off > cursor && self.translate_pure_segment(hook, &seg[cursor..var_off], out)
+                {
+                    changed = true;
+                }
+                out.push(seg[var_off].clone());
+                cursor = var_off + 1;
+            }
+            if cursor < seg.len() && self.translate_pure_segment(hook, &seg[cursor..], out) {
+                changed = true;
+            }
+            return changed;
+        }
+        self.translate_pure_segment(hook, seg, out)
+    }
+
+    fn translate_var_segment(
+        &mut self,
+        hook: &TextHook,
+        seg: &[Glyph],
+        var_tokens: &[(usize, usize)],
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        let vars: Vec<(usize, usize, &str)> = var_tokens
+            .iter()
+            .filter_map(|&(off, gtok)| match &seg[off] {
+                Glyph::Var { name, .. } => Some((off, gtok, name.as_str())),
+                _ => None,
+            })
+            .collect();
+        if vars.len() != var_tokens.len() || vars.is_empty() {
+            return false;
+        }
+
+        // Build candidate placeholder representations for every Glyph::Var in the segment:
+        // 1. Global token `{{LV:VAR:<gtok>}}` (matches `TpWord::translation_template()`).
+        // 2. Local token `{{LV:VAR:<local>}}` (0-based within this segment).
+        // 3. Named brace `{<var_name>}` (when all var names are non-empty and unique).
+        // 4. Sequential `%s` placeholders.
+        let mut candidate_sets: Vec<(Vec<String>, bool)> = Vec::new();
+        let global_ph: Vec<String> = vars
+            .iter()
+            .map(|&(_, gtok, _)| format!("{{{{LV:VAR:{gtok}}}}}"))
+            .collect();
+        let local_ph: Vec<String> = (0..vars.len())
+            .map(|i| format!("{{{{LV:VAR:{i}}}}}"))
+            .collect();
+        candidate_sets.push((global_ph.clone(), false));
+        if local_ph != global_ph {
+            candidate_sets.push((local_ph, false));
+        }
+        let unique_names: std::collections::HashSet<&str> =
+            vars.iter().map(|&(_, _, n)| n).collect();
+        if unique_names.len() == vars.len() && unique_names.iter().all(|n| !n.is_empty()) {
+            let named_ph: Vec<String> = vars.iter().map(|&(_, _, n)| format!("{{{n}}}")).collect();
+            candidate_sets.push((named_ph, false));
+        }
+        candidate_sets.push((vec!["%s".to_string(); vars.len()], true));
+
+        for (placeholders, sequential) in candidate_sets {
+            let mut tpl = String::new();
+            let mut var_idx = 0usize;
+            for g in seg {
+                match g {
+                    Glyph::Char { ch, .. } => tpl.push_str(ch),
+                    Glyph::Return { kind: brk::LINE } => tpl.push('\n'),
+                    Glyph::Var { .. } => {
+                        tpl.push_str(&placeholders[var_idx]);
+                        var_idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+            let Some(translated) = hook.resolve_text_whole(&tpl) else {
+                continue;
+            };
+            let style = self.segment_style(seg, true);
+            if let Some(rebuilt) =
+                rebuild_var_segment(&translated, seg, &vars, &placeholders, sequential, style)
+            {
+                out.extend(rebuilt);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn translate_pure_segment(
+        &mut self,
+        hook: &TextHook,
+        seg: &[Glyph],
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        if seg.is_empty() {
+            return false;
+        }
+        let has_chars = seg.iter().any(|g| matches!(g, Glyph::Char { .. }));
+        if !has_chars {
+            out.extend_from_slice(seg);
+            return false;
+        }
+
+        let seg_text = pure_segment_text(seg);
+        // 1. Whole-segment lookup (matches multi-line blocks and single lines verbatim).
+        if let Some(translated) = hook.resolve_text_whole(&seg_text) {
+            let style = self.segment_style(seg, true);
+            push_translated_chars(&translated, style, out);
+            return true;
+        }
+
+        // 2. If segment contains `\n` (`brk::LINE`), translate line-by-line preserving
+        //    each line's own style and detecting speaker header lines.
+        let has_line_break = seg
+            .iter()
+            .any(|g| matches!(g, Glyph::Return { kind: brk::LINE }));
+        if has_line_break {
+            let lines: Vec<&[Glyph]> = seg
+                .split(|g| matches!(g, Glyph::Return { kind: brk::LINE }))
+                .collect();
+            let line_texts: Vec<String> = lines.iter().map(|l| pure_segment_text(l)).collect();
+            let mut changed = false;
+            for (li, line_glyphs) in lines.iter().enumerate() {
+                if li > 0 {
+                    out.push(Glyph::Return { kind: brk::LINE });
+                }
+                let next_non_empty = line_texts[li + 1..]
+                    .iter()
+                    .map(String::as_str)
+                    .find(|t| !t.trim().is_empty());
+                let prefer_speaker = is_likely_speaker_header(&line_texts[li], next_non_empty);
+                if self.translate_single_line(
+                    hook,
+                    line_glyphs,
+                    &line_texts[li],
+                    prefer_speaker,
+                    out,
+                ) {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        // 3. Single line without `\n`: try style-span fallback if multiple styles exist.
+        self.translate_style_spans(hook, seg, out)
+    }
+
+    fn translate_single_line(
+        &mut self,
+        hook: &TextHook,
+        line_glyphs: &[Glyph],
+        line_text: &str,
+        prefer_speaker: bool,
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        if line_glyphs.is_empty() {
+            return false;
+        }
+        let mapped = if prefer_speaker {
+            hook.resolve_speaker(line_text)
+                .or_else(|| hook.resolve_text_whole(line_text))
+        } else {
+            hook.resolve_text_whole(line_text)
+        };
+        if let Some(translated) = mapped {
+            let style = self.segment_style(line_glyphs, true);
+            push_translated_chars(&translated, style, out);
+            return true;
+        }
+        self.translate_style_spans(hook, line_glyphs, out)
+    }
+
+    fn translate_style_spans(
+        &mut self,
+        hook: &TextHook,
+        glyphs: &[Glyph],
+        out: &mut Vec<Glyph>,
+    ) -> bool {
+        let mut span_count = 0usize;
+        let mut prev_style: Option<(i32, i32, u32, i32)> = None;
+        for g in glyphs {
+            if let Glyph::Char {
+                decorator,
+                link,
+                speed,
+                condition,
+                ..
+            } = g
+            {
+                let cur = (*decorator, *link, *speed, *condition);
+                if prev_style != Some(cur) {
+                    span_count += 1;
+                    prev_style = Some(cur);
+                }
+            }
+        }
+        if span_count <= 1 {
+            out.extend_from_slice(glyphs);
+            return false;
+        }
+
+        let mut changed = false;
+        let mut idx = 0usize;
+        while idx < glyphs.len() {
+            let Glyph::Char {
+                decorator,
+                link,
+                speed,
+                condition,
+                ..
+            } = glyphs[idx]
+            else {
+                out.push(glyphs[idx].clone());
+                idx += 1;
+                continue;
+            };
+            let span_style = (decorator, link, speed, condition);
+            let start = idx;
+            while idx < glyphs.len() {
+                if let Glyph::Char {
+                    decorator: d,
+                    link: l,
+                    speed: s,
+                    condition: c,
+                    ..
+                } = glyphs[idx]
+                    && (d, l, s, c) == span_style
+                {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let span = &glyphs[start..idx];
+            let text = pure_segment_text(span);
+            if let Some(translated) = hook.resolve_text_whole(&text) {
+                let dec = self.decorator_without_ruby(decorator);
+                push_translated_chars(&translated, (dec, link, speed, condition), out);
+                changed = true;
+            } else {
+                out.extend_from_slice(span);
+            }
+        }
+        changed
     }
 
     pub fn replace_plain_text(&mut self, translated: &str) -> bool {
@@ -278,6 +701,115 @@ impl TpWord {
             _ => None,
         })
     }
+}
+
+fn is_hard_barrier(glyph: &Glyph) -> bool {
+    !matches!(
+        glyph,
+        Glyph::Char { .. } | Glyph::Return { kind: brk::LINE } | Glyph::Var { .. }
+    )
+}
+
+fn pure_segment_text(glyphs: &[Glyph]) -> String {
+    let mut s = String::new();
+    for g in glyphs {
+        match g {
+            Glyph::Char { ch, .. } => s.push_str(ch),
+            Glyph::Return { kind: brk::LINE } => s.push('\n'),
+            _ => {}
+        }
+    }
+    s
+}
+
+fn push_translated_chars(translated: &str, style: (i32, i32, u32, i32), out: &mut Vec<Glyph>) {
+    let (decorator, link, speed, condition) = style;
+    for ch in translated.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            out.push(Glyph::Return { kind: brk::LINE });
+        } else {
+            out.push(Glyph::Char {
+                ch: ch.to_string(),
+                decorator,
+                link,
+                speed,
+                condition,
+            });
+        }
+    }
+}
+
+fn rebuild_var_segment(
+    translated: &str,
+    seg: &[Glyph],
+    vars: &[(usize, usize, &str)],
+    placeholders: &[String],
+    sequential: bool,
+    style: (i32, i32, u32, i32),
+) -> Option<Vec<Glyph>> {
+    let mut out = Vec::new();
+    if sequential {
+        let mut cursor = 0usize;
+        let mut next_var = 0usize;
+        while let Some(rel) = translated[cursor..].find("%s") {
+            let pos = cursor + rel;
+            if next_var >= vars.len() {
+                return None;
+            }
+            push_translated_chars(&translated[cursor..pos], style, &mut out);
+            out.push(seg[vars[next_var].0].clone());
+            next_var += 1;
+            cursor = pos + 2;
+        }
+        if next_var != vars.len() {
+            return None;
+        }
+        push_translated_chars(&translated[cursor..], style, &mut out);
+        return Some(out);
+    }
+
+    // Distinct placeholders (`{{LV:VAR:n}}` or `{var_name}`): allow reordering while
+    // strictly requiring every variable placeholder to appear exactly once.
+    let mut seen = vec![false; vars.len()];
+    let mut cursor = 0usize;
+    while cursor < translated.len() {
+        let mut matched: Option<(usize, usize)> = None;
+        for (i, ph) in placeholders.iter().enumerate() {
+            if !ph.is_empty() && translated[cursor..].starts_with(ph.as_str()) {
+                matched = Some((i, ph.len()));
+                break;
+            }
+        }
+        if let Some((var_i, ph_len)) = matched {
+            if seen[var_i] {
+                return None;
+            }
+            seen[var_i] = true;
+            out.push(seg[vars[var_i].0].clone());
+            cursor += ph_len;
+            continue;
+        }
+        let ch = translated[cursor..].chars().next()?;
+        cursor += ch.len_utf8();
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            out.push(Glyph::Return { kind: brk::LINE });
+        } else {
+            out.push(Glyph::Char {
+                ch: ch.to_string(),
+                decorator: style.0,
+                link: style.1,
+                speed: style.2,
+                condition: style.3,
+            });
+        }
+    }
+    seen.iter().all(|&s| s).then_some(out)
 }
 
 fn translation_token(glyph: &Glyph, index: usize) -> String {
@@ -495,5 +1027,212 @@ mod tests {
         assert!(!text.replace_translation_text("Hola"));
         assert!(!text.replace_translation_text("Hola {{LV:VAR:9}}"));
         assert!(matches!(text.body[0], Glyph::Var { .. }));
+    }
+
+    #[test]
+    fn apply_text_hook_translates_multipage_tpword_and_preserves_events_vars_and_styles() {
+        use super::Decorator;
+        use crate::text_hook::TextHook;
+
+        let make_chars = |s: &str, decorator: i32| -> Vec<Glyph> {
+            s.chars()
+                .map(|c| Glyph::Char {
+                    ch: c.to_string(),
+                    decorator,
+                    link: -1,
+                    speed: 20,
+                    condition: 0,
+                })
+                .collect()
+        };
+
+        // Multi-page LiveMaker TpWord combining:
+        // - Leading MESON/PLAYSND events + history IMG
+        // - Page 1: speaker line + quoted dialogue + <PG>
+        // - Page 2: runtime variable interpolation (`お疲れ様です。{プレイヤー名}様。`) + <PS>
+        // - Page 3: ruby-decorated line whose old JP furigana is cleared while color/style raw stays intact
+        let mut body = vec![
+            Glyph::Event {
+                event: "\x01MESON\r\n1".into(),
+            },
+            Glyph::Div { align: 0 },
+            Glyph::Img {
+                src: "voice.gal".into(),
+                align: 0,
+                condition: 1,
+            },
+        ];
+        body.extend(make_chars("十弥", 0));
+        body.push(Glyph::Return { kind: brk::LINE });
+        body.extend(make_chars("「ふぅ、いい天気だ」", 0));
+        body.push(Glyph::Return { kind: brk::PAGE });
+        body.extend(make_chars("お疲れ様です。", 0));
+        body.push(Glyph::Var {
+            name: "プレイヤー名".into(),
+            hist: false,
+        });
+        body.extend(make_chars("様。", 0));
+        body.push(Glyph::Return { kind: brk::PAUSE });
+        body.extend(make_chars("漢字のテスト", 1));
+        body.push(Glyph::Event {
+            event: "MESEND".into(),
+        });
+
+        let mut tw = TpWord {
+            version: 105,
+            decorators: vec![
+                Decorator {
+                    ruby: String::new(),
+                    raw: [0x00FF_FFFF, 0, 0, 0],
+                },
+                Decorator {
+                    ruby: "かんじ".into(),
+                    raw: [0x0000_00FF, 0, 1, 0],
+                },
+            ],
+            conditions: vec![String::new(), "履歴用メッセージボックス".into()],
+            links: Vec::new(),
+            body,
+        };
+
+        let payload = TextHook::encode(
+            true,
+            &[("十弥", "时弥")],
+            &[],
+            &[
+                ("「ふぅ、いい天気だ」", "【Retrom实测】鲷鱼烧·邋遢·骤"),
+                ("お疲れ様です。{プレイヤー名}様。", "辛苦了，{プレイヤー名}大人。"),
+                ("漢字のテスト", "汉字测试"),
+            ],
+        );
+        let hook = TextHook::parse(&payload).unwrap();
+
+        assert!(tw.apply_text_hook(&hook, "00000001.lsb", 40, 40));
+
+        // Events, Div, Img, Return(PAGE/PAUSE), and Var MUST all survive intact.
+        assert!(matches!(
+            &tw.body[0],
+            Glyph::Event { event } if event == "\x01MESON\r\n1"
+        ));
+        assert!(matches!(&tw.body[1], Glyph::Div { align: 0 }));
+        assert!(matches!(
+            &tw.body[2],
+            Glyph::Img { src, condition: 1, .. } if src == "voice.gal"
+        ));
+        assert!(tw.body.iter().any(|g| matches!(g, Glyph::Return { kind: brk::PAGE })));
+        assert!(tw.body.iter().any(|g| matches!(g, Glyph::Return { kind: brk::PAUSE })));
+        assert!(tw.body.iter().any(|g| matches!(
+            g,
+            Glyph::Var { name, .. } if name == "プレイヤー名"
+        )));
+        assert!(matches!(
+            tw.body.last(),
+            Some(Glyph::Event { event }) if event == "MESEND"
+        ));
+
+        let plain = tw.plain_text();
+        assert_eq!(
+            plain,
+            "时弥\n【Retrom实测】鲷鱼烧·邋遢·骤\n辛苦了，大人。\n汉字测试"
+        );
+
+        // The ruby-decorated span's color/bold raw is preserved on a ruby-stripped decorator.
+        let hanzi_dec = tw
+            .body
+            .iter()
+            .rev()
+            .find_map(|g| match g {
+                Glyph::Char { ch, decorator, .. } if ch == "汉" => Some(*decorator),
+                _ => None,
+            })
+            .expect("translated char");
+        let dec = &tw.decorators[hanzi_dec as usize];
+        assert!(dec.ruby.is_empty(), "stale JP ruby must be stripped");
+        assert_eq!(dec.raw, [0x0000_00FF, 0, 1, 0], "color and bold raw must be preserved");
+    }
+
+    #[test]
+    fn apply_text_hook_supports_by_id_lv_var_tokens_style_spans_and_conditions() {
+        use crate::text_hook::TextHook;
+
+        // 1. Scoped by_id match with {{LV:VAR:0}} placeholder.
+        let mut tw_id = TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "名".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Var {
+                    name: "player".into(),
+                    hist: false,
+                },
+            ],
+            ..TpWord::default()
+        };
+        let hook_id = TextHook::parse(&TextHook::encode(
+            true,
+            &[],
+            &[(
+                "scene.lsb\0scene.lsb:line=7:command=2:field=Text",
+                "你好，{{LV:VAR:0}}！",
+            )],
+            &[],
+        ))
+        .unwrap();
+        assert!(tw_id.apply_text_hook(&hook_id, "scene.lsb", 7, 2));
+        assert_eq!(tw_id.plain_text(), "你好，！");
+        assert!(matches!(
+            tw_id.body[3],
+            Glyph::Var { ref name, .. } if name == "player"
+        ));
+
+        // 2. Inline style-span translation inside a mixed-decorator line & condition isolation.
+        let mut tw_spans = TpWord {
+            body: vec![
+                Glyph::Char {
+                    ch: "前".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: 0,
+                },
+                Glyph::Char {
+                    ch: "赤".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: 0,
+                },
+                Glyph::Char {
+                    ch: "歴".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: 1,
+                },
+            ],
+            conditions: vec![String::new(), "履歴用メッセージボックス".into()],
+            ..TpWord::default()
+        };
+        let hook_spans = TextHook::parse(&TextHook::encode(
+            true,
+            &[],
+            &[],
+            &[("赤", "红"), ("歴", "史")],
+        ))
+        .unwrap();
+        assert!(tw_spans.apply_text_hook(&hook_spans, "scene.lsb", 1, 0));
+        assert_eq!(tw_spans.plain_text(), "前红史");
+        assert!(matches!(
+            &tw_spans.body[1],
+            Glyph::Char { ch, decorator: 1, condition: 0, .. } if ch == "红"
+        ));
+        assert!(matches!(
+            &tw_spans.body[2],
+            Glyph::Char { ch, decorator: 0, condition: 1, .. } if ch == "史"
+        ));
     }
 }

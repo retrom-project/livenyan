@@ -157,6 +157,11 @@ pub trait RenderBackend {
     /// Destroys all host-uploaded external video textures.
     fn destroy_all_external_videos(&mut self) {}
 
+    /// Reports whether the underlying GPU context is currently lost and cannot draw or read back.
+    fn is_context_lost(&self) -> bool {
+        false
+    }
+
     /// Captures the current rendered logical frame as top-down RGBA8 (`w * h * 4` bytes).
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>>;
 }
@@ -215,6 +220,8 @@ impl<T> GfxState<T> {
             backend.destroy_texture(tex);
         }
         self.image_texture_cache.clear();
+        self.image_texture_used_this_frame.clear();
+        self.animation_delays.clear();
         for (_, (tex, _, _, _, _)) in self.video_textures.drain() {
             backend.destroy_texture(tex);
         }

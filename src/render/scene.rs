@@ -894,10 +894,11 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                     );
                 }
                 if o.kind == Kind::Button {
-                    let text = o.str(Prop::TEXT);
-                    if !text.is_empty()
+                    let raw_text = o.str(Prop::TEXT);
+                    if !raw_text.is_empty()
                         && let Some(font) = font.as_deref_mut()
                     {
+                        let text = crate::text::prepare_display_text(&raw_text);
                         let px = o
                             .get(Prop::FONTHEIGHT)
                             .map(Value::as_f64)
@@ -909,13 +910,35 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                             .unwrap_or(cfg.text.color);
                         let items: Vec<TextItem> = text
                             .chars()
-                            .map(|c| TextItem::Char(c.to_string()))
+                            .filter(|c| *c != '\r')
+                            .map(|c| {
+                                if c == '\n' {
+                                    TextItem::Newline
+                                } else {
+                                    TextItem::Char(c.to_string())
+                                }
+                            })
                             .collect();
-                        let text_width = font.measure_text_width(&text, px).ceil().max(1.0);
+                        let text_width = font.measure_text_width_raw_styled(&text, px, 0).ceil().max(1.0);
                         let text_height = (px * 1.5).ceil().max(1.0);
                         let box_w = text_width.min(dw).max(1.0) as u32;
                         let box_h = text_height.min(dh).max(1.0) as u32;
-                        let img = font.render_aligned(&items, box_w, box_h, px, color, false, 1);
+                        let img = font.render_styled_raw(
+                            &items,
+                            box_w,
+                            box_h,
+                            px,
+                            0.0,
+                            color,
+                            0,
+                            false,
+                            [0, 0, 0, color[3] / 2 + 64],
+                            false,
+                            [0, 0, 0, 255],
+                            1,
+                            0,
+                            &std::collections::HashMap::new(),
+                        );
                         if img.w > 0
                             && img.h > 0
                             && let Ok(texture) =

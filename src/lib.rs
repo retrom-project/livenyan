@@ -29,6 +29,7 @@ pub mod scene;
 pub mod slider;
 pub mod text;
 pub mod text_export;
+pub mod text_hook;
 pub mod util;
 pub mod video;
 pub mod vm;

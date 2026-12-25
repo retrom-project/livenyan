@@ -8,7 +8,7 @@ mod wasm_api {
     use super::webgl::WebGl2Backend;
     use livenyan::archive::{ByteSource, GameData};
     use livenyan::render::{InputEvent, WebSession};
-    use livenyan::text::TextRenderer;
+    use livenyan::text_hook::TextHook;
     use livenyan::video::{DerivedVideoCatalog, DerivedVideoEntry, VideoCommand};
     use std::io;
     use std::sync::{Arc, Once};
@@ -277,6 +277,7 @@ mod wasm_api {
 
     #[wasm_bindgen]
     pub struct WebEngine {
+        canvas: OffscreenCanvas,
         session: WebSession<WebGl2Backend>,
     }
 
@@ -296,6 +297,7 @@ mod wasm_api {
             text_encoding: &str,
             sample_rate: u32,
             derived_videos: JsValue,
+            text_hook_bytes: Option<Vec<u8>>,
         ) -> Result<WebEngine, JsValue> {
             init_runtime_hooks();
             update_clock_from_js(0.0);
@@ -311,6 +313,15 @@ mod wasm_api {
                     .map_err(|e| JsValue::from_str(&format!("LIVENYAN_TEXT_REPLACE_INVALID: {e}")))?;
                 livenyan::text::set_text_replacements(map);
             }
+            let parsed_hook = match text_hook_bytes.as_deref() {
+                Some(bytes) if !bytes.is_empty() => Some(Arc::new(
+                    TextHook::parse(bytes).map_err(|e| {
+                        JsValue::from_str(&format!("LIVENYAN_TEXT_HOOK_INVALID: {e}"))
+                    })?,
+                )),
+                _ => None,
+            };
+            let font_priority = parsed_hook.as_ref().is_some_and(|h| h.font_priority());
 
             let restored = parse_restored_saves(restored_saves)?;
             livenyan::save::install_virtual_save_store(
@@ -320,40 +331,31 @@ mod wasm_api {
                 })),
             );
 
-            let bundled_font = ab_glyph::FontVec::try_from_vec(font_bytes.to_vec())
-                .map(ab_glyph::FontArc::from)
+            let bundled_font = livenyan::text::load_font_arc_regular(font_bytes.to_vec(), 0)
                 .map_err(|e| JsValue::from_str(&format!("LIVENYAN_FONT_INVALID: {e}")))?;
 
-            let (primary_font, fallback_font, primary_name) = match overlay_font_bytes {
+            let overlay_font = match overlay_font_bytes {
                 Some(bytes) if !bytes.is_empty() => {
-                    let overlay = ab_glyph::FontVec::try_from_vec(bytes)
-                        .map(ab_glyph::FontArc::from)
-                        .map_err(|e| {
-                            JsValue::from_str(&format!("LIVENYAN_OVERLAY_FONT_INVALID: {e}"))
-                        })?;
-                    (
-                        overlay,
-                        Some(bundled_font.clone()),
-                        "overlay-font".to_string(),
-                    )
+                    let overlay = livenyan::text::load_font_arc_regular(bytes, 0).map_err(|e| {
+                        JsValue::from_str(&format!("LIVENYAN_OVERLAY_FONT_INVALID: {e}"))
+                    })?;
+                    Some((overlay, "overlay-font".to_string()))
                 }
-                _ => (bundled_font.clone(), None, "bundled-cjk".to_string()),
+                _ => None,
             };
 
-            livenyan::text::set_host_fonts(
-                Some((primary_font.clone(), primary_name.clone())),
-                fallback_font
-                    .as_ref()
-                    .map(|f| (f.clone(), "bundled-cjk".to_string())),
+            let default_renderer = livenyan::text::set_host_cjk_and_overlay_fonts(
+                (bundled_font, "bundled-cjk".to_string()),
+                overlay_font,
+                font_priority,
             );
-            let default_renderer =
-                TextRenderer::from_font_arc(primary_font, fallback_font, primary_name);
 
             let host_files = parse_file_list(files)?;
             let parsed_overlay_roots = parse_overlay_roots(overlay_roots)?;
             let parsed_derived_videos = parse_derived_videos(derived_videos)?;
             let data = GameData::open_host_with_overlays(host_files, &parsed_overlay_roots)
                 .map_err(|e| JsValue::from_str(&format!("LIVENYAN_OPEN_FAILED: {e}")))?;
+            livenyan::text::register_game_outline_fonts_from_data(&data);
 
             // Determine game logical dimensions via a preliminary probe or default, then create WebGL2.
             let backend = WebGl2Backend::new(&canvas, 800, 600)
@@ -369,13 +371,14 @@ mod wasm_api {
             .map_err(|e| JsValue::from_str(&format!("LIVENYAN_INIT_FAILED: {e}")))?;
 
             session.set_derived_videos(parsed_derived_videos);
+            session.set_text_hook(parsed_hook);
 
             let (lw, lh) = session.logical_size();
             canvas.set_width(lw);
             canvas.set_height(lh);
             session.backend_mut().resize(lw, lh);
 
-            Ok(Self { session })
+            Ok(Self { canvas, session })
         }
 
         pub fn width(&self) -> u32 {
@@ -466,6 +469,47 @@ mod wasm_api {
         #[wasm_bindgen(js_name = notifyVideoEnded)]
         pub fn notify_video_ended(&mut self, id: u32) {
             self.session.notify_video_ended(id);
+        }
+
+        #[wasm_bindgen(js_name = handleContextLost)]
+        pub fn handle_context_lost(&mut self) {
+            self.session.backend_mut().mark_context_lost();
+            self.session.reset_gpu_resources();
+        }
+
+        #[wasm_bindgen(js_name = handleContextRestored)]
+        pub fn handle_context_restored(&mut self) -> Result<(), JsValue> {
+            self.session.reset_gpu_resources();
+            self.session
+                .backend_mut()
+                .restore(&self.canvas)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_WEBGL_RESTORE_FAILED: {e}")))?;
+            self.session.rerender_current_frame();
+            Ok(())
+        }
+
+        #[wasm_bindgen(js_name = setTextHook)]
+        pub fn set_text_hook(&mut self, text_hook_bytes: Option<Vec<u8>>) -> Result<(), JsValue> {
+            let parsed = match text_hook_bytes.as_deref() {
+                Some(bytes) if !bytes.is_empty() => Some(Arc::new(
+                    TextHook::parse(bytes).map_err(|e| {
+                        JsValue::from_str(&format!("LIVENYAN_TEXT_HOOK_INVALID: {e}"))
+                    })?,
+                )),
+                _ => None,
+            };
+            self.session.set_text_hook(parsed);
+            Ok(())
+        }
+
+        #[wasm_bindgen(js_name = setHostFont)]
+        pub fn set_host_font(&mut self, font_bytes: &[u8]) -> Result<(), JsValue> {
+            let font = livenyan::text::load_font_arc_regular(font_bytes.to_vec(), 0)
+                .map_err(|e| JsValue::from_str(&format!("LIVENYAN_FONT_INVALID: {e}")))?;
+            let renderer =
+                livenyan::text::update_host_cjk_font((font, "bundled-cjk".to_string()));
+            self.session.set_default_font(Some(renderer));
+            Ok(())
         }
 
         #[wasm_bindgen(js_name = flushStatus)]

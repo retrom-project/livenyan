@@ -6,6 +6,7 @@ import {SaveStore} from "./save-store.mjs";
 const FRAME_MS = 1000 / 60;
 let engine = null;
 let canvas = null;
+let detachContextListeners = null;
 let store = null;
 let state = null;
 let data = null;
@@ -139,12 +140,44 @@ async function attachSyncReaders(message) {
   }
 }
 
+function attachCanvasContextListeners(targetCanvas) {
+  detachContextListeners?.();
+  detachContextListeners = null;
+  if (!targetCanvas || typeof targetCanvas.addEventListener !== "function") return;
+  const onLost = (event) => {
+    event?.preventDefault?.();
+    if (!stopped && engine && typeof engine.handleContextLost === "function") {
+      try {
+        engine.handleContextLost();
+      } catch (error) {
+        console.warn("livenyan webglcontextlost:", error);
+      }
+    }
+  };
+  const onRestored = () => {
+    if (!stopped && engine && typeof engine.handleContextRestored === "function") {
+      try {
+        engine.handleContextRestored();
+      } catch (error) {
+        fail(error);
+      }
+    }
+  };
+  targetCanvas.addEventListener("webglcontextlost", onLost);
+  targetCanvas.addEventListener("webglcontextrestored", onRestored);
+  detachContextListeners = () => {
+    targetCanvas.removeEventListener?.("webglcontextlost", onLost);
+    targetCanvas.removeEventListener?.("webglcontextrestored", onRestored);
+  };
+}
+
 async function start(message) {
   state = new Int32Array(message.shared, 0, 4);
   data = new Uint8Array(message.shared, 16);
   await Promise.all([init({module_or_path: message.wasmURL}), attachSyncReaders(message)]);
   store = new SaveStore(message.identity, message.restore);
   canvas = message.canvas;
+  attachCanvasContextListeners(canvas);
   engine = new WebEngine(
     canvas,
     message.files.map((file) => [file.path, file.sizeBytes]),
@@ -157,6 +190,7 @@ async function start(message) {
     message.textEncoding ?? "auto",
     message.sampleRate || 48000,
     Array.isArray(message.derivedVideos) ? message.derivedVideos : [],
+    message.textHook ? new Uint8Array(message.textHook) : null,
   );
   const width = engine.width();
   const height = engine.height();
@@ -259,6 +293,8 @@ globalThis.onmessage = async (event) => {
       case "close":
         stopped = true;
         clearTimeout(request);
+        detachContextListeners?.();
+        detachContextListeners = null;
         closeSyncReaders();
         if (engine) {
           engine.dispose();

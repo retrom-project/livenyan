@@ -39,16 +39,22 @@ impl Vm {
             .frames
             .last()
             .expect("TextIns has an active script frame");
-        let translation_key = format!(
-            "{}:line={}:command={pc}:field=Text",
-            frame.script.name, c.line_no
-        );
-        if let Some(translated) = self.translations.get(&translation_key)
-            && !tw.replace_translation_text(translated)
+        let script_name = frame.script.name.clone();
+        let translation_key = format!("{script_name}:line={}:command={pc}:field=Text", c.line_no);
+        let mut translated_by_catalog = false;
+        if let Some(translated) = self.translations.get(&translation_key) {
+            if tw.replace_translation_text(translated) {
+                translated_by_catalog = true;
+            } else {
+                log::debug!(
+                    "skipping translation with missing or invalid runtime placeholders: {translation_key}"
+                );
+            }
+        }
+        if !translated_by_catalog
+            && let Some(hook) = self.text_hook.as_deref()
         {
-            log::debug!(
-                "skipping translation with missing or invalid runtime placeholders: {translation_key}"
-            );
+            tw.apply_text_hook(hook, &script_name, c.line_no, pc);
         }
         let mut detail = format!("target={target:?} chars={}", tw.char_count());
         if show {

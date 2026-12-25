@@ -319,15 +319,31 @@ pub fn encode_status_variables(vars: &HashMap<String, Value>) -> Vec<u8> {
                 out.extend_from_slice(&[1, 0, 0xff, 0xff, 0xff, 0xff, 0]);
             }
             Value::Str(s) => {
-                out.push(4u8); // Type 4 = Str
-                out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&name_bytes);
-                out.extend_from_slice(&0u32.to_le_bytes()); // scope
-                out.extend_from_slice(&1u32.to_le_bytes()); // arr_len
-                let s_bytes = to_cp932(s);
-                out.extend_from_slice(&(s_bytes.len() as u32).to_le_bytes());
-                out.extend_from_slice(&s_bytes);
-                out.extend_from_slice(&[1, 0, 0xff, 0xff, 0xff, 0xff, 0]);
+                let use_utf8 = !matches!(
+                    crate::util::text_encoding(),
+                    crate::util::TextEncoding::Utf8
+                ) && encoding_rs::SHIFT_JIS.encode(s).2;
+                if use_utf8 {
+                    out.push(6u8); // Type 6 = UTF-8 Str (extension livenyan)
+                    out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&name_bytes);
+                    out.extend_from_slice(&0u32.to_le_bytes()); // scope
+                    out.extend_from_slice(&1u32.to_le_bytes()); // arr_len
+                    let s_bytes = s.as_bytes();
+                    out.extend_from_slice(&(s_bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(s_bytes);
+                    out.extend_from_slice(&[1, 0, 0xff, 0xff, 0xff, 0xff, 0]);
+                } else {
+                    out.push(4u8); // Type 4 = Str
+                    out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&name_bytes);
+                    out.extend_from_slice(&0u32.to_le_bytes()); // scope
+                    out.extend_from_slice(&1u32.to_le_bytes()); // arr_len
+                    let s_bytes = to_cp932(s);
+                    out.extend_from_slice(&(s_bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&s_bytes);
+                    out.extend_from_slice(&[1, 0, 0xff, 0xff, 0xff, 0xff, 0]);
+                }
             }
             Value::Array(items) => {
                 out.push(5u8); // Type 5 = Array (extension livenyan)
@@ -419,6 +435,20 @@ pub fn decode_status_variables(data: &[u8]) -> io::Result<HashMap<String, Value>
                     break;
                 }
                 let s = cp932(&data[pos..pos + slen]);
+                pos += slen;
+                Value::Str(s)
+            }
+            6 => {
+                // UTF-8 Str (extension livenyan)
+                if pos + 4 > data.len() {
+                    break;
+                }
+                let slen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                if pos + slen > data.len() {
+                    break;
+                }
+                let s = String::from_utf8_lossy(&data[pos..pos + slen]).into_owned();
                 pos += slen;
                 Value::Str(s)
             }
@@ -1071,5 +1101,27 @@ mod tests {
             ]))
         );
         clear_virtual_save_store();
+    }
+
+    #[test]
+    fn status_variables_preserve_utf8_simplified_chinese_under_sjis_encoding() {
+        let prev = crate::util::text_encoding();
+        crate::util::set_text_encoding(crate::util::TextEncoding::Sjis);
+
+        let mut vars = HashMap::new();
+        vars.insert(
+            "ステータス最新メモ".into(),
+            Value::Str("【Retrom实测】鲷鱼烧·邋遢·骤".into()),
+        );
+        vars.insert("通常文字".into(), Value::Str("おはよう".into()));
+        let encoded = encode_status_variables(&vars);
+        let decoded = decode_status_variables(&encoded).unwrap();
+        assert_eq!(
+            decoded.get("ステータス最新メモ"),
+            Some(&Value::Str("【Retrom实测】鲷鱼烧·邋遢·骤".into()))
+        );
+        assert_eq!(decoded.get("通常文字"), Some(&Value::Str("おはよう".into())));
+
+        crate::util::set_text_encoding(prev);
     }
 }

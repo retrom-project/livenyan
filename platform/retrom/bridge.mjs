@@ -6,6 +6,22 @@ import {createVideoManager, loadDerivedVideoManifest} from "./video.mjs";
 
 export const abi = "livenyan-host-v1";
 
+export function normalizeTextHook(raw) {
+  if (raw == null) return null;
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw).slice().buffer;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+  }
+  throw new Error("LIVENYAN_TEXT_HOOK_INVALID");
+}
+
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
 const FONT_CHUNK_BYTES = 1024 * 1024;
@@ -169,6 +185,7 @@ export async function create(options) {
   if (!globalThis.crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
     throw new Error("LIVENYAN_ISOLATION_REQUIRED");
   }
+  const textHook = normalizeTextHook(options.textHook);
   const shared = new SharedArrayBuffer(16 + 1024 * 1024);
   const state = new Int32Array(shared, 0, 4);
   const data = new Uint8Array(shared, 16);
@@ -349,6 +366,7 @@ export async function create(options) {
       ...(overlayFont ? [overlayFont] : []),
       ...(textCodepage ? [textCodepage] : []),
       ...(textReplace ? [textReplace] : []),
+      ...(textHook ? [textHook] : []),
       audio.port,
       ...untransferredPorts,
     ];
@@ -368,6 +386,7 @@ export async function create(options) {
         overlayFont,
         textCodepage,
         textReplace,
+        textHook,
         derivedVideos: derivedMedia
           ? derivedMedia.records.map((r) => [
               r.key,
