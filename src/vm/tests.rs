@@ -4560,3 +4560,180 @@ fn prop_motion_preserves_floats_honors_paused_and_plusxy_angle_clip_mapimg() {
             && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
     }));
 }
+
+#[test]
+fn changecg_box_to_image_preserves_tag_alignment_and_alpha_without_parsing_fade_ms_as_left() {
+    let mut vm = fixture_vm();
+    // CREATECG solid black Box with C, B alignment and 500ms fade.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "背景".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "0".into(),
+            "19".into(),
+            "500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+        ],
+    );
+    let box_obj = vm.scene.get("背景").expect("initial Box created");
+    assert_eq!(box_obj.kind, Kind::Box);
+    assert_eq!(box_obj.int(Prop::LEFT, -1), 0);
+    assert_eq!(box_obj.int(Prop::TOP, -1), 0);
+    assert_eq!(box_obj.str(Prop::TAG), "C,B");
+
+    // CHANGECG Box -> Image with 500ms fade duration at args[4] (no alpha arg).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\CG\\031.gal".into(),
+            "NORMAL".into(),
+            "19".into(),
+            "500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+        ],
+    );
+    let img_obj = vm.scene.get("背景").expect("recreated Image");
+    assert_eq!(img_obj.kind, Kind::Image);
+    assert_eq!(img_obj.int(Prop::LEFT, -1), 0, "args[4]=500 is fade ms, not LEFT");
+    assert_eq!(img_obj.int(Prop::TOP, -1), 0);
+    assert_eq!(img_obj.str(Prop::TAG), "C,B");
+    let fade_motion = vm
+        .scene
+        .motions
+        .iter()
+        .find(|m| m.obj == "背景" && m.prop == Prop::ALPHA)
+        .expect("500ms alpha fade motion");
+    assert_eq!(fade_motion.to, 255.0);
+
+    // CHANGECG Image -> Box -> Image with 1500ms fade duration at args[4] and explicit args[11] alpha.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+        ],
+    );
+    assert_eq!(vm.scene.get("背景").unwrap().kind, Kind::Box);
+    assert_eq!(vm.scene.get("背景").unwrap().str(Prop::TAG), "C,B");
+
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\暗闇.gal".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "1500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "200".into(),
+        ],
+    );
+    let img2 = vm.scene.get("背景").expect("recreated Image 2");
+    assert_eq!(img2.kind, Kind::Image);
+    assert_eq!(img2.int(Prop::LEFT, -1), 0, "args[4]=1500 must not shift LEFT");
+    assert_eq!(img2.int(Prop::TOP, -1), 0);
+    assert_eq!(img2.str(Prop::TAG), "C,B");
+    let fade2 = vm
+        .scene
+        .motions
+        .iter()
+        .find(|m| m.obj == "背景" && m.prop == Prop::ALPHA)
+        .expect("1500ms alpha fade motion");
+    assert_eq!(fade2.to, 200.0);
+
+    // Same-kind CHANGECG (Image -> Image) honors args[11] alpha as well.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\暗闇2.gal".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "128".into(),
+        ],
+    );
+    assert_eq!(vm.scene.get("背景").unwrap().int(Prop::ALPHA, -1), 128);
+    assert_eq!(vm.scene.get("背景").unwrap().int(Prop::LEFT, -1), 0);
+}
+
+#[test]
+fn createcg_and_changecg_parse_bbggrr_tcolor_without_swapping_rb() {
+    let mut vm = fixture_vm();
+    // Delphi TColor $1C407B -> B=0x1C, G=0x40, R=0x7B (warm sepia amber).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "msk".into(),
+            "$1C407B".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "500".into(),
+            "".into(),
+            "0".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "100".into(),
+        ],
+    );
+    let msk = vm.scene.get("msk").expect("msk box");
+    assert_eq!(msk.int(Prop::ALPHA, -1), 100);
+    assert_eq!(
+        crate::text::tcolor(msk.int(Prop::COLOR, 0), 255),
+        [0x7B, 0x40, 0x1C, 255]
+    );
+
+    // Box -> Box CHANGECG fast path also preserves $BBGGRR without swapping R/B.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "msk".into(),
+            "$1B2F5C".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+        ],
+    );
+    let msk = vm.scene.get("msk").expect("msk updated");
+    assert_eq!(
+        crate::text::tcolor(msk.int(Prop::COLOR, 0), 255),
+        [0x5C, 0x2F, 0x1B, 255]
+    );
+}

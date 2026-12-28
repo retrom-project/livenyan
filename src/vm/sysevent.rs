@@ -192,7 +192,7 @@ impl Vm {
 
     /// Eventos de sistema de LiveNovel incrustados en el texto ({CREATECG ...} etc.).
     /// CREATECG/CHANGECG crean imágenes y películas LiveCinema; otros eventos se registran.
-    /// Argumentos observados de CREATECG: [nombre, fuente ("$RRGGBB" = color sólido), efecto,
+    /// Argumentos observados de CREATECG: [nombre, fuente ("$BBGGRR" = color sólido TColor), efecto,
     /// "#n", alineación H (L/C/R), alineación V (T/C/B), ?, ?, tiempo ms, ?, ?, "", ?, ?, ?, alfa].
     /// Solo nombre, fuente, alineación y alfa se usan; el resto **sin verificar** (H7).
     pub(crate) fn system_text_event(&mut self, boxname: &str, name: &str, args: &[String]) {
@@ -302,11 +302,15 @@ impl Vm {
                     .and_then(|h| u32::from_str_radix(h, 16).ok());
                 // Posiciones: CREATECG [0]=nombre [1]=fuente/$color [2]=efecto (NORMAL/WAIT...)
                 // [3]=#capa [4]=alin. H [5]=alin. V [8]=tiempo ms [15]=alfa (solo forma de 16 args).
-                // CHANGECG [0]=nombre [1]=fuente/$color [2]=efecto [4]=tiempo ms.
+                // CHANGECG [0]=nombre [1]=fuente/$color [2]=efecto [4]=tiempo ms [11]=alfa (forma de 12 args).
                 // El resto **sin verificar** (H7): no se usa.
                 let num = |i: usize| args.get(i).and_then(|a| a.trim().parse::<f64>().ok());
                 let alpha = if name == "CREATECG" && args.len() >= 16 {
                     num(15)
+                        .filter(|a| (0.0..=255.0).contains(a))
+                        .map(|a| a as i64)
+                } else if name == "CHANGECG" && args.len() >= 12 {
+                    num(11)
                         .filter(|a| (0.0..=255.0).contains(a))
                         .map(|a| a as i64)
                 } else {
@@ -341,8 +345,13 @@ impl Vm {
                 {
                     match color {
                         Some(c) => {
-                            let tc = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-                            self.scene.set(&obj, Prop::COLOR, Value::Int(tc as i64));
+                            self.scene.set(&obj, Prop::COLOR, Value::Int(c as i64));
+                            if let Some(a) = alpha {
+                                self.scene
+                                    .motions
+                                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                            }
                         }
                         None => {
                             let (sw, sh) = (self.opts.screen.0 as i64, self.opts.screen.1 as i64);
@@ -374,6 +383,12 @@ impl Vm {
                                     let (mw, mh) = (movie.width as i64, movie.height as i64);
                                     self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
                                     realign_cg(self, mw, mh);
+                                    if let Some(a) = alpha {
+                                        self.scene
+                                            .motions
+                                            .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                        self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                                    }
                                     self.start_lcm_movie(&obj, movie);
                                     log::debug!(
                                         "CHANGECG {obj:?}: started LiveCinema image timeline"
@@ -394,6 +409,12 @@ impl Vm {
                             if let Some((iw, ih)) = self.slider_asset_size(src) {
                                 realign_cg(self, iw as i64, ih as i64);
                             }
+                            if let Some(a) = alpha {
+                                self.scene
+                                    .motions
+                                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                            }
                             self.watch_anim(&obj, src);
                         }
                     }
@@ -401,12 +422,34 @@ impl Vm {
                     return;
                 }
                 // CHANGECG que cambia de imagen a color (o al revés): se recrea el objeto y se
-                // conserva su posición/prioridad/padre; el fundido va sobre el nuevo.
+                // conserva su posición/prioridad/padre/alineación; el fundido va sobre el nuevo.
+                let prev_kind = self.scene.get(&obj).map(|o| o.kind);
+                let prev_alpha = if name == "CHANGECG" {
+                    self.scene
+                        .motions
+                        .iter()
+                        .rev()
+                        .find(|m| m.obj == obj && m.prop == Prop::ALPHA)
+                        .map(|m| m.to.round() as i64)
+                        .or_else(|| {
+                            self.scene
+                                .get(&obj)
+                                .and_then(|o| o.get(Prop::ALPHA))
+                                .map(Value::as_int)
+                        })
+                } else {
+                    None
+                };
+                let keep_props: &[u8] = if name == "CHANGECG" {
+                    &[Prop::PRIORITY, Prop::PARENT, Prop::LEFT, Prop::TOP, Prop::TAG]
+                } else {
+                    &[Prop::PRIORITY, Prop::PARENT]
+                };
                 let keep: Vec<(u8, Value)> = self
                     .scene
                     .get(&obj)
                     .map(|o| {
-                        [Prop::PRIORITY, Prop::PARENT]
+                        keep_props
                             .iter()
                             .filter_map(|p| o.get(*p).map(|v| (*p, v.clone())))
                             .collect()
@@ -419,7 +462,7 @@ impl Vm {
                 if let Some(priority) = cg_priority(name, args) {
                     props.insert(Prop::PRIORITY, Value::Int(priority));
                 }
-                let target_alpha = alpha.unwrap_or(255);
+                let target_alpha = alpha.or(prev_alpha).unwrap_or(255).clamp(0, 255);
                 props.insert(
                     Prop::ALPHA,
                     Value::Int(if time > 0.0 { 0 } else { target_alpha }),
@@ -427,10 +470,16 @@ impl Vm {
                 let mut movie = None;
                 let kind = match color {
                     Some(c) => {
-                        let tc = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-                        props.insert(Prop::COLOR, Value::Int(tc as i64));
+                        props.insert(Prop::COLOR, Value::Int(c as i64));
+                        props.insert(Prop::LEFT, Value::Int(0));
+                        props.insert(Prop::TOP, Value::Int(0));
                         props.insert(Prop::WIDTH, Value::Int(sw));
                         props.insert(Prop::HEIGHT, Value::Int(sh));
+                        if name == "CREATECG" {
+                            let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                            let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
+                            props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
+                        }
                         Kind::Box
                     }
                     None => {
@@ -457,10 +506,42 @@ impl Vm {
                             log::warn!("{name}: image not found: {src:?}");
                         }
                         let (iw, ih) = size.map(|(w, h)| (w as i64, h as i64)).unwrap_or((sw, sh));
-                        let x = cg_position(args.get(4), sw, iw, "C", "R");
-                        let y = cg_position(args.get(5), sh, ih, "C", "B");
-                        let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
-                        let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
+                        let (x, y) = if name == "CREATECG" {
+                            let x = cg_position(args.get(4), sw, iw, "C", "R");
+                            let y = cg_position(args.get(5), sh, ih, "C", "B");
+                            let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                            let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
+                            props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
+                            (x, y)
+                        } else {
+                            let prev_left = props.get(&Prop::LEFT).map(Value::as_int).unwrap_or(0);
+                            let prev_top = props.get(&Prop::TOP).map(Value::as_int).unwrap_or(0);
+                            let align_tag = props
+                                .get(&Prop::TAG)
+                                .map(Value::as_str)
+                                .unwrap_or_default();
+                            if let Some((ax, ay)) = align_tag.split_once(',') {
+                                let ax = ax.trim();
+                                let ay = ay.trim();
+                                let x = if matches!(ax, "L" | "C" | "R") {
+                                    cg_position(Some(&ax.to_string()), sw, iw, "C", "R")
+                                } else if prev_kind == Some(Kind::Box) {
+                                    ax.parse::<i64>().unwrap_or(prev_left)
+                                } else {
+                                    prev_left
+                                };
+                                let y = if matches!(ay, "T" | "C" | "B") {
+                                    cg_position(Some(&ay.to_string()), sh, ih, "C", "B")
+                                } else if prev_kind == Some(Kind::Box) {
+                                    ay.parse::<i64>().unwrap_or(prev_top)
+                                } else {
+                                    prev_top
+                                };
+                                (x, y)
+                            } else {
+                                (prev_left, prev_top)
+                            }
+                        };
                         props.insert(Prop::SOURCE, Value::Str(src.clone()));
                         props.insert(Prop::LEFT, Value::Int(x));
                         props.insert(Prop::TOP, Value::Int(y));
@@ -468,7 +549,6 @@ impl Vm {
                         props.insert(Prop::ORIGHEIGHT, Value::Int(ih));
                         props.insert(Prop::WIDTH, Value::Int(iw));
                         props.insert(Prop::HEIGHT, Value::Int(ih));
-                        props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
                         Kind::Image
                     }
                 };
@@ -490,6 +570,9 @@ impl Vm {
                     o.is_cinema_component = true;
                     o.layer_type = crate::scene::LayerType::Cinema as u8;
                 }
+                self.scene
+                    .motions
+                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
                 if time > 0.0 {
                     self.scene.add_motion(Motion {
                         name: None,
