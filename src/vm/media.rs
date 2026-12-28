@@ -70,7 +70,7 @@ impl Vm {
         }
     }
 
-    pub(super) fn expand_system_event_arg(&self, raw: &str) -> String {
+    pub(super) fn expand_system_event_arg(&mut self, raw: &str) -> String {
         if let Some(expr) = raw.strip_prefix('?')
             && !expr.is_empty()
         {
@@ -79,6 +79,9 @@ impl Vm {
                 return val.as_str();
             }
             if let Some(val) = self.system_var(&var_name) {
+                return val.as_str();
+            }
+            if let Some(val) = crate::lsb::expr::eval_calc_expression(&var_name, self) {
                 return val.as_str();
             }
             return var_name;
@@ -723,9 +726,10 @@ impl Vm {
                 if let Some(sys) = raw.strip_prefix('\x01') {
                     let mut it = sys.split("\r\n");
                     let name = it.next().unwrap_or("").to_string();
-                    let args: Vec<String> = it
-                        .map(|x| self.expand_system_event_arg(x))
-                        .collect();
+                    let mut args = Vec::new();
+                    for x in it {
+                        args.push(self.expand_system_event_arg(x));
+                    }
                     self.system_text_event(&n, &name, &args);
                     continue;
                 }

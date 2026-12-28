@@ -129,25 +129,40 @@ fn db_bool(value: &Value) -> bool {
     value.truthy()
 }
 
-/// LiveMaker TSV text fields encode line breaks as literal `\n`, while Windows
-/// asset paths inside TSV tables use single backslashes (e.g. `グラフィック\...`).
+/// LiveMaker TSV text fields encode line breaks as literal `\n` and escaped
+/// backslashes as `\\`, while single-backslash Windows asset paths inside TSV
+/// tables (e.g. `グラフィック\new.gal`) must preserve `\n` verbatim.
 fn unescape_tsv_cell(cell: &str) -> String {
-    if !cell.contains("\\n") {
+    if !cell.contains('\\') {
         return cell.to_string();
     }
     let lower = cell.to_ascii_lowercase();
     let looks_like_asset_path = [
-        ".gal", ".ogg", ".wav", ".mp3", ".lcm", ".lmt", ".lsb", ".lpm", ".imp", ".wmv", ".png",
-        ".bmp", ".txt",
-        ".tsv",
+        ".gal", ".ogg", ".wav", ".mp3", ".mid", ".midi", ".lcm", ".lmt", ".lsb", ".lpm", ".imp",
+        ".wmv", ".avi", ".mpg", ".mpeg", ".mp4", ".png", ".bmp", ".jpg", ".jpeg", ".txt", ".tsv",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext));
-    if looks_like_asset_path {
-        cell.to_string()
-    } else {
-        cell.replace("\\n", "\n")
+    let mut out = String::with_capacity(cell.len());
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some('n') if !looks_like_asset_path => {
+                    chars.next();
+                    out.push('\n');
+                }
+                _ => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
     }
+    out
 }
 
 impl Db {
@@ -700,6 +715,27 @@ mod tests {
         assert_eq!(
             db.tables["notice"].get(0, "画像"),
             Value::Str("グラフィック\\new.gal".into())
+        );
+    }
+
+    #[test]
+    fn load_tsv_collapses_escaped_double_backslashes_in_paths_and_text() {
+        let mut db = Db::default();
+        db.load_tsv(
+            "enshuthu",
+            "id\tse\tanim\tnote\r\n1\tサウンド\\\\SE2\\\\new.ogg\tグラフィック\\\\UI\\\\waza10.lcm\tfoo\\\\nbar\\nbaz\r\n",
+        );
+        assert_eq!(
+            db.tables["enshuthu"].get(0, "se"),
+            Value::Str("サウンド\\SE2\\new.ogg".into())
+        );
+        assert_eq!(
+            db.tables["enshuthu"].get(0, "anim"),
+            Value::Str("グラフィック\\UI\\waza10.lcm".into())
+        );
+        assert_eq!(
+            db.tables["enshuthu"].get(0, "note"),
+            Value::Str("foo\\nbar\nbaz".into())
         );
     }
 }

@@ -788,6 +788,27 @@ fn tokenize_calc(src: &str) -> Option<Vec<CalcTok>> {
                 i += 1;
                 tokens.push(CalcTok::Str(s));
             }
+            '\'' => {
+                i += 1;
+                let mut s = String::new();
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            s.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    s.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+                tokens.push(CalcTok::Str(s));
+            }
             '$' => {
                 i += 1;
                 let start = i;
@@ -846,6 +867,7 @@ fn tokenize_calc(src: &str) -> Option<Vec<CalcTok>> {
                                 | '&'
                                 | '|'
                                 | '"'
+                                | '\''
                         )
                     {
                         break;
@@ -891,16 +913,23 @@ impl<'a> CalcParser<'a> {
             let mut ok_lvalue = true;
             while self.peek() == Some(&CalcTok::LBracket) {
                 self.pos += 1;
-                let Some(idx) = self.parse_or() else {
-                    ok_lvalue = false;
-                    break;
-                };
-                if self.peek() != Some(&CalcTok::RBracket) {
+                loop {
+                    let Some(idx) = self.parse_or() else {
+                        ok_lvalue = false;
+                        break;
+                    };
+                    indices.push(idx.as_int().max(0) as usize);
+                    if self.peek() == Some(&CalcTok::Comma) {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !ok_lvalue || self.peek() != Some(&CalcTok::RBracket) {
                     ok_lvalue = false;
                     break;
                 }
                 self.pos += 1;
-                indices.push(idx.as_int().max(0) as usize);
             }
             if ok_lvalue && self.peek() == Some(&CalcTok::Eq) {
                 self.pos += 1;
@@ -1122,15 +1151,22 @@ impl<'a> CalcParser<'a> {
                 let mut val = self.env.get_var(&name);
                 while self.peek() == Some(&CalcTok::LBracket) {
                     self.pos += 1;
-                    let idx = self.parse_or()?.as_int().max(0) as usize;
+                    loop {
+                        let idx = self.parse_or()?.as_int().max(0) as usize;
+                        val = match val {
+                            Value::Array(items) => items.get(idx).cloned().unwrap_or_default(),
+                            _ => Value::Empty,
+                        };
+                        if self.peek() == Some(&CalcTok::Comma) {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     if self.peek() != Some(&CalcTok::RBracket) {
                         return None;
                     }
                     self.pos += 1;
-                    val = match val {
-                        Value::Array(items) => items.get(idx).cloned().unwrap_or_default(),
-                        _ => Value::Empty,
-                    };
                 }
                 Some(val)
             }
@@ -1139,7 +1175,7 @@ impl<'a> CalcParser<'a> {
     }
 }
 
-fn eval_calc_expression(source: &str, env: &mut dyn Env) -> Option<Value> {
+pub(crate) fn eval_calc_expression(source: &str, env: &mut dyn Env) -> Option<Value> {
     let toks = tokenize_calc(source)?;
     if toks.is_empty() {
         return Some(Value::Empty);
@@ -2129,5 +2165,45 @@ mod tests {
         assert_eq!(eval(&len_expr, &mut env), Value::Int(30));
 
         crate::util::set_text_encoding(prev);
+    }
+
+    #[test]
+    fn calc_parser_handles_multidim_and_nested_comma_subscripts() {
+        let mut env = E(HashMap::new());
+        // party[2, 1] == 3
+        let mut party = Value::Empty;
+        set_nested_array(&mut party, &[2, 1], Value::Int(3));
+        env.0.insert("パーティ管理".into(), party);
+        // table[3, 4] == "グラフィック\\UI\\p1.gal"
+        let mut table = Value::Empty;
+        set_nested_array(
+            &mut table,
+            &[3, 4],
+            Value::Str("グラフィック\\UI\\p1.gal".into()),
+        );
+        // mixed 3D: table[1, 2][3] == "deep"
+        set_nested_array(&mut table, &[1, 2, 3], Value::Str("deep".into()));
+        env.0.insert("戦闘汎用".into(), table);
+
+        assert_eq!(
+            eval_calc_expression("パーティ管理[2, 1]", &mut env),
+            Some(Value::Int(3))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[パーティ管理[2,1],4]", &mut env),
+            Some(Value::Str("グラフィック\\UI\\p1.gal".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1,2][3]", &mut env),
+            Some(Value::Str("deep".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1, 2] = 'ok'", &mut env),
+            Some(Value::Str("ok".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1, 2]", &mut env),
+            Some(Value::Str("ok".into()))
+        );
     }
 }

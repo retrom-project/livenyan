@@ -24,7 +24,7 @@ impl Vm {
             .unwrap_or_default();
         let src_lower = src.to_ascii_lowercase();
         let is_motion_src = src_lower.ends_with(".lcm") || src_lower.ends_with(".lmt");
-        let movie = if kind == CmdType::Cinema || is_motion_src {
+        let movie = if (kind == CmdType::Cinema && !src.is_empty()) || is_motion_src {
             match self.load_lcm_movie(&src) {
                 Ok(Some(movie)) => Some(movie),
                 Ok(None) => {
@@ -132,7 +132,7 @@ impl Vm {
             }
         }
         self.clear_clock(&name);
-        if kind == CmdType::Cinema && movie.is_none() {
+        if kind == CmdType::Cinema && movie.is_none() && !src.is_empty() {
             // Sin pista de imagen LiveCinema compatible, queda el placeholder temporizado.
             let d = props
                 .get(&Prop::DURATION)

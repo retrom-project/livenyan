@@ -4737,3 +4737,72 @@ fn createcg_and_changecg_parse_bbggrr_tcolor_without_swapping_rb() {
         [0x5C, 0x2F, 0x1B, 255]
     );
 }
+
+#[test]
+fn expand_system_event_arg_evaluates_nested_2d_array_expression() {
+    let mut vm = fixture_vm();
+    // パーティ管理[2, 1] = 3
+    let mut party_row2 = vec![Value::Empty; 2];
+    party_row2[1] = Value::Int(3);
+    let mut party = vec![Value::Empty; 3];
+    party[2] = Value::Array(party_row2);
+    vm.assign("パーティ管理", Value::Array(party));
+
+    // 戦闘汎用[3, 4] = "グラフィック\\UI\\status_p1.gal"
+    let mut row3 = vec![Value::Empty; 5];
+    row3[4] = Value::Str("グラフィック\\UI\\status_p1.gal".into());
+    let mut table = vec![Value::Empty; 4];
+    table[3] = Value::Array(row3);
+    vm.assign("戦闘汎用", Value::Array(table));
+
+    assert_eq!(
+        vm.expand_system_event_arg("?戦闘汎用[パーティ管理[2,1],4]"),
+        "グラフィック\\UI\\status_p1.gal"
+    );
+    // Undefined variable in ? expression resolves to empty string, not raw expr text.
+    assert_eq!(vm.expand_system_event_arg("?未定義配列[0,0]"), "");
+}
+
+#[test]
+fn empty_cinema_source_produces_no_warning_or_placeholder_deadline() {
+    use crate::lsb::{Command, Field, LiveParser, OpeData, Param, op};
+
+    let mut vm = fixture_vm();
+    vm.warned.clear();
+    let str_expr = |s: &str| LiveParser {
+        entries: vec![OpeData {
+            op: op::TO,
+            name: "____arg".into(),
+            func: None,
+            operands: vec![Param::Str(s.into())],
+        }],
+    };
+    let cmd = Command {
+        kind: CmdType::Cinema as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components",
+            Field::Props(vec![
+                (Prop::NAME, str_expr("サムネイル1")),
+                (Prop::SOURCE, str_expr("")),
+            ]),
+        )],
+    };
+    vm.step_obj_new(CmdType::Cinema, &cmd);
+    assert!(
+        vm.scene.get("サムネイル1").is_some(),
+        "empty Cinema container should still be created"
+    );
+    assert!(
+        vm.warned.is_empty(),
+        "empty Cinema source must produce 0 warnings, got {:?}",
+        vm.warned
+    );
+    assert!(
+        !vm.effect_busy("サムネイル1"),
+        "empty Cinema must not arm a timed placeholder deadline"
+    );
+}
