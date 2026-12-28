@@ -5355,3 +5355,253 @@ fn idle_scope3_clock_ticks_do_not_churn_statussavedata_until_flush_or_exit() {
 
     crate::save::clear_virtual_save_store();
 }
+
+#[test]
+fn plain_image_overlay_and_createcg_allow_left_click_advance_while_modal_backdrop_blocks() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(400)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(200)),
+            (Prop::PRIORITY, Value::Int(500)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    // 1. CREATECG must create CG overlays with IGNOREMOUSE=1 (matching native LiveNovel イベント.lsb).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "logo".into(),
+            "000000".into(),
+            "".into(),
+            "0".into(),
+            "L".into(),
+            "T".into(),
+            "255".into(),
+            "1000".into(),
+        ],
+    );
+    assert_eq!(
+        vm.scene.get("logo").and_then(|o| o.get(Prop::IGNOREMOUSE)),
+        Some(&Value::Int(1)),
+        "CREATECG must default IGNOREMOUSE=1"
+    );
+
+    // 2. Plain handlerless Kind::Image with IGNOREMOUSE=0 above a waiting Message box STILL allows left-click advance.
+    vm.scene.create(
+        "splash_cg",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(900)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 300.0, false);
+    assert!(
+        !vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "plain handlerless IGNOREMOUSE=0 Kind::Image above waiting Message must still allow left-click advance"
+    );
+
+    // 3. Active modal backdrop (Kind::Box IGNOREMOUSE=0) above Message STILL blocks left-click advance (D4).
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("C".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("D".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 200.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 500.0, false);
+    assert!(
+        vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "Kind::Box modal backdrop above waiting Message must block left-click advance"
+    );
+}
+
+#[test]
+fn modal_dialog_box_shield_blocks_rclick_and_lclick_leak_to_suspended_menu_and_backdrop() {
+    let mut vm = fixture_vm();
+    // Underlying system menu backdrop with ONRBTNDOWN (PRIORITY=10000)
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    // Suspended save menu (RCLICKSCRAP=1, IGNOREMOUSE=1) child of メニュー背景
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("メニュー背景".into())),
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["1. --".into()],
+        values: vec!["1. --".into()],
+        var: "選択値".into(),
+    });
+    // Underlying gameplay PrevMenu (PRIORITY=500)
+    vm.scene.create(
+        "下層メニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PRIORITY, Value::Int(500)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONSELECT, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.prevmenus.insert(
+        "下層メニュー".into(),
+        PrevMenu {
+            buttons: vec![PmButton {
+                x: 10,
+                y: 10,
+                w: 100,
+                h: 40,
+                src: "b.gal".into(),
+                src_selected: String::new(),
+                src_disabled: String::new(),
+                name: "btn".into(),
+                group: 0,
+            }],
+            hover: None,
+        },
+    );
+    // Modal save-confirm shield above everything (PRIORITY=10999, IGNOREMOUSE=0, no handlers)
+    vm.scene.create(
+        "セーブメモ土台",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10999)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    // Child OK button of セーブメモ土台
+    vm.scene.create(
+        "セーブメモOK",
+        Kind::Button,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("セーブメモ土台".into())),
+            (Prop::LEFT, Value::Int(300)),
+            (Prop::TOP, Value::Int(350)),
+            (Prop::WIDTH, Value::Int(80)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::PRIORITY, Value::Int(1)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+
+    // 1. Right-clicking outside dialog must NOT close セーブメニュー and must NOT trigger メニュー背景 ONRBTNDOWN!
+    vm.queue.clear();
+    vm.set_mouse_button(true, true);
+    vm.click_at(50.0, 50.0, true);
+    assert!(
+        vm.scene.get("セーブメニュー").is_some_and(|o| o.visible()),
+        "right-click over セーブメモ土台 must NOT scrap suspended セーブメニュー"
+    );
+    assert!(
+        vm.queue.is_empty(),
+        "right-click over セーブメモ土台 must NOT tunnel to メニュー背景 ONRBTNDOWN"
+    );
+    assert_eq!(
+        vm.system_var("@RClick"),
+        Some(Value::Bool(false)),
+        "blocked right-click must clear @RClick"
+    );
+
+    // 2. Left-clicking over underlying PrevMenu position (50, 25) must NOT hit 下層メニュー!
+    vm.set_mouse_button(false, true);
+    vm.click_at(50.0, 25.0, false);
+    assert!(
+        vm.queue.is_empty(),
+        "left-click over セーブメモ土台 must NOT tunnel to underlying PrevMenu"
+    );
+
+    // 3. Left-clicking child セーブメモOK button (340, 365) MUST still dispatch!
+    vm.set_mouse_button(false, true);
+    vm.click_at(340.0, 365.0, false);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブメモOK" && ev.prop == Prop::ONLBTNUP),
+        "child button above セーブメモ土台 must still receive clicks"
+    );
+}

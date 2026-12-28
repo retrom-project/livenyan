@@ -445,7 +445,14 @@ impl Vm {
                     None
                 };
                 let keep_props: &[u8] = if name == "CHANGECG" {
-                    &[Prop::PRIORITY, Prop::PARENT, Prop::LEFT, Prop::TOP, Prop::TAG]
+                    &[
+                        Prop::PRIORITY,
+                        Prop::PARENT,
+                        Prop::LEFT,
+                        Prop::TOP,
+                        Prop::TAG,
+                        Prop::IGNOREMOUSE,
+                    ]
                 } else {
                     &[Prop::PRIORITY, Prop::PARENT]
                 };
@@ -463,6 +470,9 @@ impl Vm {
                 let mut props: HashMap<u8, Value> = HashMap::new();
                 props.insert(Prop::NAME, Value::Str(obj.clone()));
                 props.extend(keep);
+                // Native LiveNovel CREATECG creates ImgNew/Cinema/BoxNew with IGNOREMOUSE=1,
+                // and CHANGECG preserves the prior IGNOREMOUSE (defaulting to 1).
+                props.entry(Prop::IGNOREMOUSE).or_insert(Value::Int(1));
                 if let Some(priority) = cg_priority(name, args) {
                     props.insert(Prop::PRIORITY, Value::Int(priority));
                 }
