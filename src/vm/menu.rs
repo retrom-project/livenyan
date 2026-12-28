@@ -306,8 +306,38 @@ impl Vm {
         let font_size = renderer.size_for_cell_height(font_height.max(1.0) as f32);
         choices
             .iter()
-            .map(|choice| renderer.measure_text_width(choice, font_size))
+            .map(|choice| renderer.measure_text_width_styled(choice, font_size, font_style))
             .reduce(f32::max)
+    }
+
+    pub(crate) fn menu_border_vertical_inset(&self, props: &HashMap<u8, Value>) -> i64 {
+        let border_height = |prop| {
+            props
+                .get(&prop)
+                .map(Value::as_str)
+                .and_then(|source| menu_image_size(&self.assets, &source))
+                .map(|(_, height)| height as i64)
+                .unwrap_or(0)
+        };
+        let top_inset = [
+            Prop::BORDERSOURCETL,
+            Prop::BORDERSOURCETC,
+            Prop::BORDERSOURCETR,
+        ]
+        .into_iter()
+        .map(border_height)
+        .max()
+        .unwrap_or(0);
+        let bottom_inset = [
+            Prop::BORDERSOURCEBL,
+            Prop::BORDERSOURCEBC,
+            Prop::BORDERSOURCEBR,
+        ]
+        .into_iter()
+        .map(border_height)
+        .max()
+        .unwrap_or(0);
+        top_inset + bottom_inset
     }
 
     pub(crate) fn menu_intrinsic_width(
@@ -1067,5 +1097,50 @@ mod tests {
             Some(&Value::Str("ロードする".into()))
         );
         vm.set_text_hook(None);
+    }
+
+    #[test]
+    fn menu_intrinsic_width_honors_bold_fontstyle() {
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&path).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                screen: (950, 720),
+                cinema_ms: 1000.0,
+                text_cps: 30.0,
+                lookahead: 0,
+                trace: false,
+                trace_conds: false,
+                pick: None,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.set_menu_font_override(crate::text::find_font(None, 0));
+        let choices = vec!["01. Save Slot Preview".into()];
+        let regular_props = HashMap::from([
+            (Prop::FONTHEIGHT, Value::Int(18)),
+            (Prop::MARGINX, Value::Int(16)),
+            (Prop::FONTSTYLE, Value::Int(0)),
+        ]);
+        let bold_props = HashMap::from([
+            (Prop::FONTHEIGHT, Value::Int(18)),
+            (Prop::MARGINX, Value::Int(16)),
+            (Prop::FONTSTYLE, Value::Int(1)),
+        ]);
+        let w_regular = vm
+            .menu_intrinsic_width(&regular_props, &choices, 1)
+            .expect("regular width");
+        let w_bold = vm
+            .menu_intrinsic_width(&bold_props, &choices, 1)
+            .expect("bold width");
+        assert!(
+            w_bold >= w_regular + 20.0,
+            "FONTSTYLE=1 bold must widen measured menu width (regular={w_regular}, bold={w_bold})"
+        );
     }
 }

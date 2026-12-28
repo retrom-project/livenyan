@@ -137,10 +137,12 @@ pub(crate) fn native_menu_size(
     font_height: f64,
     line_space: f64,
     margin_y: i64,
+    border_vertical_inset: i64,
 ) -> (i64, i64) {
     let width = (screen_width as f64 * 0.6).round() as i64;
-    let height =
-        choice_count as i64 * menu_line_height(font_height, line_space) + 2 * margin_y.max(0);
+    let height = choice_count as i64 * menu_line_height(font_height, line_space)
+        + 2 * margin_y.max(0)
+        + border_vertical_inset.max(0);
     (width, height)
 }
 

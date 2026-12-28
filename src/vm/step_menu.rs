@@ -141,12 +141,14 @@ impl Vm {
                 .map(Value::as_f64)
                 .unwrap_or(0.0);
             let margin_y = props.get(&Prop::MARGINY).map(Value::as_int).unwrap_or(0);
+            let border_v = self.menu_border_vertical_inset(&props);
             let (_, menu_height) = crate::scene::native_menu_size(
                 visible_rows,
                 self.opts.screen.0,
                 font_height,
                 line_space,
                 margin_y,
+                border_v,
             );
             self.scene.set(name, Prop::HEIGHT, Value::Int(menu_height));
             self.scene
@@ -217,12 +219,14 @@ impl Vm {
         )
         .len();
         self.set_menu_intrinsic_width(&mut props, &choices, visible_rows);
+        let border_v = self.menu_border_vertical_inset(&props);
         let (_, menu_height) = crate::scene::native_menu_size(
             visible_rows,
             self.opts.screen.0,
             font_height,
             line_space,
             margin_y,
+            border_v,
         );
         props.entry(Prop::HEIGHT).or_insert(Value::Int(menu_height));
         props

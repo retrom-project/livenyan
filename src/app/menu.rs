@@ -16,6 +16,18 @@ pub(super) fn menu_geometry_with_width(
     lh: u32,
     measured_width: Option<f32>,
 ) -> (FRect, Vec<FRect>) {
+    menu_geometry_with_insets(choices, menu, lw, lh, measured_width, 0.0, 0.0)
+}
+
+pub(super) fn menu_geometry_with_insets(
+    choices: &[String],
+    menu: Option<&Obj>,
+    lw: u32,
+    lh: u32,
+    measured_width: Option<f32>,
+    top_inset: f32,
+    bottom_inset: f32,
+) -> (FRect, Vec<FRect>) {
     let font_height = menu
         .and_then(|o| o.get(Prop::FONTHEIGHT))
         .map(|v| v.as_f64())
@@ -26,8 +38,15 @@ pub(super) fn menu_geometry_with_width(
         .map(|v| v.as_f64())
         .unwrap_or(0.0);
     let margin_y = menu.map(|o| o.int(Prop::MARGINY, 0)).unwrap_or(0).max(0) as f32;
-    let (default_w, default_h) =
-        native_menu_size(choices.len(), lw, font_height, line_space, margin_y as i64);
+    let border_v = (top_inset.max(0.0) + bottom_inset.max(0.0)).round() as i64;
+    let (default_w, default_h) = native_menu_size(
+        choices.len(),
+        lw,
+        font_height,
+        line_space,
+        margin_y as i64,
+        border_v,
+    );
     let width = menu
         .and_then(|o| o.get(Prop::WIDTH).map(Value::as_int))
         .filter(|width| *width > 0)
@@ -49,10 +68,18 @@ pub(super) fn menu_geometry_with_width(
         .unwrap_or(default_y) as f32;
     let frame = FRect::new(x, y, width, height);
     let row_height = menu_line_height(font_height, line_space) as f32;
+    let row_top = y + top_inset.max(0.0) + margin_y;
     let rows = (0..choices.len())
-        .map(|i| FRect::new(x, y + margin_y + i as f32 * row_height, width, row_height))
+        .map(|i| FRect::new(x, row_top + i as f32 * row_height, width, row_height))
         .collect();
     (frame, rows)
+}
+
+fn app_menu_item_text_height(font_height: f64, outline: bool, row_h: f32) -> u32 {
+    let base = font_height.ceil().max(1.0) as u32;
+    let ideal = if outline { base.saturating_add(2) } else { base };
+    let cap = (row_h.ceil() as u32).max(1);
+    ideal.min(cap).max(1)
 }
 
 pub(super) fn menu_content_rows(
@@ -309,7 +336,7 @@ pub(super) fn draw_menu(
         })
     });
     let check_width = check_cell.map(|(width, _)| width as f32).unwrap_or(0.0);
-    let left_inset = border_left + check_width;
+    let left_inset = border_left;
     let scrollbar_key = if visible_choices.len() < choices.len() {
         menu.map(|object| object.str(Prop::SCROLLSOURCE))
             .filter(|source| !source.is_empty())
@@ -333,6 +360,10 @@ pub(super) fn draw_menu(
         .map(|v| v.as_f64())
         .filter(|v| *v > 0.0)
         .unwrap_or(24.0);
+    let line_space = menu
+        .and_then(|o| o.get(Prop::LINESPACE))
+        .map(|v| v.as_f64())
+        .unwrap_or(0.0);
     let margin_x = menu.map(|o| o.int(Prop::MARGINX, 0)).unwrap_or(0).max(0) as u32;
     let halign = menu
         .map(|o| o.int(Prop::HALIGN, 0).clamp(0, 2) as u8)
@@ -405,7 +436,7 @@ pub(super) fn draw_menu(
             .or(font.as_deref_mut())?;
         choices
             .iter()
-            .map(|choice| renderer.measure_text_width(choice, font_size))
+            .map(|choice| renderer.measure_text_width_styled(choice, font_size, font_style))
             .reduce(f32::max)
     });
     let natural_width = measured_text_width.map(|text_width| {
@@ -420,7 +451,15 @@ pub(super) fn draw_menu(
             + font_height as f32 * 0.5)
             .min((lw as f32 - left_inset - right_inset).max(1.0))
     });
-    let (frame, rows) = menu_geometry_with_width(visible_choices, menu, lw, lh, natural_width);
+    let (frame, rows) = menu_geometry_with_insets(
+        visible_choices,
+        menu,
+        lw,
+        lh,
+        natural_width,
+        top_inset,
+        bottom_inset,
+    );
     let (frame, content_rows) = menu_content_rows(
         frame,
         &rows,
@@ -428,7 +467,7 @@ pub(super) fn draw_menu(
         right_inset + scrollbar_width + scrollbar_gap,
         top_inset,
         bottom_inset,
-        font_height as f32,
+        menu_line_height(font_height, line_space) as f32,
     );
     let style = vec![
         frame.w as i64,
@@ -437,7 +476,9 @@ pub(super) fn draw_menu(
         (right_inset * 100.0).round() as i64,
         (top_inset * 100.0).round() as i64,
         (bottom_inset * 100.0).round() as i64,
+        (check_width * 100.0).round() as i64,
         (font_height * 100.0).round() as i64,
+        font_style as i64,
         margin_x as i64,
         halign as i64,
         normal,
@@ -466,7 +507,9 @@ pub(super) fn draw_menu(
                 visible_choices,
                 &content_rows,
                 margin_x,
+                check_width,
                 font_height,
+                font_style,
                 normal,
                 hover,
                 visible_sel,
@@ -485,7 +528,9 @@ pub(super) fn draw_menu(
                 visible_choices,
                 &content_rows,
                 margin_x,
+                check_width,
                 font_height,
+                font_style,
                 normal,
                 hover,
                 visible_sel,
@@ -526,21 +571,23 @@ pub(super) fn draw_menu(
         let _ = canvas.fill_rect(*row);
     }
     if let Some(cache) = &mut gfx.menu {
-        for (row, texture) in content_rows.iter().zip(&mut cache.textures) {
+        for (index, (row, texture)) in content_rows.iter().zip(&mut cache.textures).enumerate() {
             if let Some(texture) = texture {
                 texture.set_alpha_mod(alpha);
                 let query = texture.query();
+                let outline = if index == visible_sel {
+                    hover_border
+                } else {
+                    border
+                };
+                let text_x = row.x + margin_x as f32 + check_width;
+                let text_w = (row.w - margin_x as f32 * 2.0 - check_width).max(0.0);
+                let draw_h = app_menu_item_text_height(font_height, outline, row.h) as f32;
+                let draw_y = row.y + ((row.h - draw_h) / 2.0).max(0.0);
                 let _ = canvas.copy(
                     texture,
                     None,
-                    FRect::new(
-                        row.x + margin_x as f32,
-                        row.y,
-                        (row.w - margin_x as f32 * 2.0)
-                            .max(0.0)
-                            .min(query.width as f32),
-                        row.h,
-                    ),
+                    FRect::new(text_x, draw_y, text_w.min(query.width as f32), draw_h),
                 );
             }
         }
@@ -561,7 +608,7 @@ pub(super) fn draw_menu(
                 texture,
                 sdl3::rect::Rect::new((frame * cell_width) as i32, 0, cell_width, cell_height),
                 FRect::new(
-                    row.x - check_width,
+                    row.x + margin_x as f32,
                     row.y + (row.h - cell_height as f32) / 2.0,
                     cell_width as f32,
                     cell_height as f32,
@@ -646,7 +693,9 @@ fn render_menu_textures(
     choices: &[String],
     rows: &[FRect],
     margin_x: u32,
+    check_width: f32,
     font_height: f64,
+    font_style: u8,
     normal: i64,
     hover: i64,
     sel: usize,
@@ -669,19 +718,18 @@ fn render_menu_textures(
                 .collect();
             let hovered = i == sel;
             let color = tcolor(if hovered { hover } else { normal }, 255);
-            let text_w = (row.w as u32)
-                .saturating_sub(margin_x.saturating_mul(2))
-                .max(1);
+            let text_w = ((row.w - margin_x as f32 * 2.0 - check_width).floor() as u32).max(1);
+            let outline = if hovered { hover_border } else { border };
+            let logical_text_h = app_menu_item_text_height(font_height, outline, row.h);
             let font_size = font.size_for_cell_height(font_height as f32);
             let raster = outline_raster(
                 font.is_pixel_font(),
                 text_scale,
                 font_size,
                 text_w,
-                row.h as u32,
+                logical_text_h,
                 filter,
             );
-            let outline = if hovered { hover_border } else { border };
             let outline_color = tcolor(
                 if hovered {
                     hover_border_color
@@ -690,17 +738,20 @@ fn render_menu_textures(
                 },
                 255,
             );
-            let img = font.render_aligned_with_images(
+            let img = font.render_styled(
                 &items,
                 raster.w,
                 raster.h,
                 raster.px,
+                0.0,
                 color,
+                font_style,
                 false,
                 [0, 0, 0, 0],
                 outline,
                 outline_color,
                 halign,
+                0,
                 &std::collections::HashMap::new(),
             );
             upload(tc, img.w, img.h, &img.rgba, raster.filter)

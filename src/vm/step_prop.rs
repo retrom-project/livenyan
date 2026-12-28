@@ -207,6 +207,7 @@ impl Vm {
                 Prop::TEXT
                     | Prop::FONTHEIGHT
                     | Prop::FONTNAME
+                    | Prop::FONTSTYLE
                     | Prop::FONTBORDER
                     | Prop::LINESPACE
                     | Prop::MARGINX
@@ -214,6 +215,14 @@ impl Vm {
                     | Prop::ROWCOUNT
                     | Prop::SCROLLSOURCE
                     | Prop::CHECKSOURCE
+                    | Prop::BORDERSOURCETL
+                    | Prop::BORDERSOURCETC
+                    | Prop::BORDERSOURCETR
+                    | Prop::BORDERSOURCECL
+                    | Prop::BORDERSOURCECR
+                    | Prop::BORDERSOURCEBL
+                    | Prop::BORDERSOURCEBC
+                    | Prop::BORDERSOURCEBR
             ) {
                 self.sync_menu_from_props(obj);
             }
