@@ -454,7 +454,7 @@ fn draw_caption_text<B: RenderBackend>(
         } else {
             measured_width
                 .filter(|w| *w > 0)
-                .map(|w| w.saturating_add(4).min(lw.max(1)))
+                .map(|w| w.saturating_add(4).min(4096))
                 .unwrap_or_else(|| lw.saturating_sub(x.max(0.0) as u32).max(1))
         },
         if height > 0 {

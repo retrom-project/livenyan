@@ -5710,3 +5710,59 @@ fn cgcaption_metrics_and_prevmenu_recreation_clear_stale_hidden_items() {
         "recreating PrevMenu in place must clear stale hidden flags from previous menu phase"
     );
 }
+
+#[test]
+fn idle_events_fire_for_ui_overlays_during_event_wait_without_message_reentrancy() {
+    let mut vm = fixture_vm();
+    // Simulate an ONLBTNUP handler (like save screen 0000227A.lsb) parked on WaitUntil.
+    vm.state = State::WaitUntil {
+        until: f64::INFINITY,
+        skippable: false,
+    };
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.saved_state = Some(State::Running);
+        frame.event_prop = Some(Prop::ONLBTNUP);
+    }
+    vm.scene.create(
+        "セーブ土台",
+        Kind::Image,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("0000227A.lsc:00002280".into())),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("アイドル時.lsb".into())),
+        ]),
+    );
+
+    vm.queue.clear();
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブ土台" && ev.prop == Prop::ONIDLE),
+        "UI overlay ONIDLE (e.g. save-screen marquee scroll) must fire while parent event handler waits"
+    );
+    assert!(
+        !vm.queue
+            .iter()
+            .any(|ev| ev.obj == "メッセージボックス" && ev.prop == Prop::ONIDLE),
+        "underlying Message ONIDLE must NOT fire while a parent event handler is waiting"
+    );
+
+    // When an ONIDLE frame is already active, fire_idle_events must not re-enter.
+    vm.queue.clear();
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.event_prop = Some(Prop::ONIDLE);
+    }
+    vm.fire_idle_events();
+    assert!(
+        vm.queue.is_empty(),
+        "fire_idle_events must not re-enter while an ONIDLE frame is already on the stack"
+    );
+}

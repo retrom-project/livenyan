@@ -1765,12 +1765,19 @@ impl Vm {
 
     /// ONIDLE de objetos visibles (cajas de mensaje `アイドル時.lsb`, relojes,
     /// fondos reactivos y bucles de interfaz basados en eventos).
-    /// Solo si no hay evento anidado ya en curso y, para cajas de mensaje, no está tipeando.
+    /// Se permite durante `WaitUntil` dentro de manejadores de evento (p. ej. pantallas
+    /// modales de guardado que animan marquesinas vía `ONIDLE`), evitando reentrancia
+    /// de `ONIDLE` y sin disparar `ONIDLE` de cajas `Kind::Message` mientras corre un
+    /// evento padre.
     fn fire_idle_events(&mut self) {
         if matches!(self.state, State::Ended)
             || self.menu_is_modal()
-            || self.frames.iter().any(|f| f.saved_state.is_some())
+            || self.frames.iter().any(|f| f.event_prop == Some(Prop::ONIDLE))
         {
+            return;
+        }
+        let in_event_frame = self.frames.iter().any(|f| f.saved_state.is_some());
+        if in_event_frame && !matches!(self.state, State::WaitUntil { .. }) {
             return;
         }
         let names: Vec<String> = self
@@ -1779,6 +1786,7 @@ impl Vm {
             .into_iter()
             .filter(|o| {
                 self.scene.effective_visible(o)
+                    && !(in_event_frame && o.kind == Kind::Message)
                     && o.get(Prop::ONIDLE)
                         .is_some_and(|v| !v.as_str().trim().is_empty())
             })

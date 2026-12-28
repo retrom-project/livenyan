@@ -1013,18 +1013,52 @@ fn is_fixed_pitch_cjk_family(family: &str) -> bool {
     ) || norm.contains("等幅")
 }
 
-/// Converts a Windows GDI EM-square height (`CreateFont(-FONTHEIGHT)`) to `ab_glyph`'s
-/// `PxScale` convention, which scales `height_unscaled() = ascent - descent` rather than
-/// `units_per_em()`. For Ume Gothic (`h/upm = 1.0`) this is a 1.0x no-op; for Noto Sans CJK
-/// (`h/upm = 1.448`) it restores full 1.0x EM parity with Win32 GDI.
-fn em_to_ab_glyph_scale(font: &ab_glyph::FontArc, em_px: f32) -> f32 {
+/// Typical Win32 GDI cell-to-EM ratio (`(usWinAscent + usWinDescent) / unitsPerEm`)
+/// for Windows CJK UI/game fonts under LiveMaker's positive `FONTHEIGHT` cell height.
+/// Outline fonts with an oversized `hhea` ratio (such as Noto Sans CJK at 1.448) are
+/// normalized against this ratio rather than 1.0x EM so glyph width/height match Win32 GDI
+/// without inflating CJK strings ~18–20% or wrapping compact badges.
+const WIN32_CJK_CELL_RATIO: f32 = 1.16;
+
+/// Effective EM square height in pixels for an outline font requested at LiveMaker
+/// `FONTHEIGHT = cell_px`.
+fn outline_effective_em_px(font: &ab_glyph::FontArc, cell_px: f32) -> f32 {
     use ab_glyph::Font;
     match font.units_per_em() {
         Some(upm) if upm > 0.0 => {
             let h = font.height_unscaled();
-            if h > 0.0 { em_px * (h / upm) } else { em_px }
+            if h > 0.0 {
+                let ratio = (h / upm).min(WIN32_CJK_CELL_RATIO);
+                cell_px / ratio
+            } else {
+                cell_px
+            }
         }
-        _ => em_px,
+        _ => cell_px,
+    }
+}
+
+/// Converts a LiveMaker `FONTHEIGHT` (`cell_px`) to `ab_glyph`'s `PxScale` convention,
+/// which scales `height_unscaled() = ascent - descent` rather than `units_per_em()`.
+/// Compact fonts (`h/upm <= WIN32_CJK_CELL_RATIO`, e.g. Ume Gothic 1.0) remain 1.0x;
+/// oversized Pan-CJK fonts (Noto Sans CJK `h/upm = 1.448`) normalize to `WIN32_CJK_CELL_RATIO`.
+fn em_to_ab_glyph_scale(font: &ab_glyph::FontArc, cell_px: f32) -> f32 {
+    use ab_glyph::Font;
+    match font.units_per_em() {
+        Some(upm) if upm > 0.0 => {
+            let h = font.height_unscaled();
+            if h > 0.0 {
+                let ratio = h / upm;
+                if ratio > WIN32_CJK_CELL_RATIO {
+                    cell_px * (ratio / WIN32_CJK_CELL_RATIO)
+                } else {
+                    cell_px
+                }
+            } else {
+                cell_px
+            }
+        }
+        _ => cell_px,
     }
 }
 
@@ -1170,6 +1204,17 @@ impl TextRenderer {
 
     pub fn is_pixel_font(&self) -> bool {
         matches!(self.backend, FontBackend::Pixel { .. })
+    }
+
+    fn bold_extra_advance(&self, px: f32) -> f32 {
+        // Fixed-pitch CJK families (MS Gothic / MS Mincho) keep strict 0.5/1.0 em cells under
+        // Win32 FW_BOLD without widening per-character advance; proportional fonts keep subtle
+        // synthetic bold advance padding.
+        if self.monospace_halfwidth {
+            0.0
+        } else {
+            bold_extra_advance(px)
+        }
     }
 
     fn baked_style(&self) -> u8 {
@@ -1370,7 +1415,7 @@ impl TextRenderer {
     ) -> f32 {
         let synth_style = font_style & !self.baked_style();
         let bold_extra = if (synth_style & STYLE_BOLD) != 0 {
-            bold_extra_advance(px)
+            self.bold_extra_advance(px)
         } else {
             0.0
         };
@@ -1533,7 +1578,7 @@ impl TextRenderer {
                 }
                 TextItem::Char(text) => {
                     let bold_extra = if ((cur_style & !baked_style) & STYLE_BOLD) != 0 {
-                        bold_extra_advance(px)
+                        self.bold_extra_advance(px)
                     } else {
                         0.0
                     };
@@ -1551,7 +1596,7 @@ impl TextRenderer {
                 }
                 TextItem::Ruby { base, ruby } => {
                     let bold_extra = if ((cur_style & !baked_style) & STYLE_BOLD) != 0 {
-                        bold_extra_advance(px)
+                        self.bold_extra_advance(px)
                     } else {
                         0.0
                     };
@@ -1654,8 +1699,8 @@ impl TextRenderer {
                 use ab_glyph::{Font, ScaleFont};
                 let scale = em_to_ab_glyph_scale(font, px);
                 let sf = font.as_scaled(scale);
-                // Clamp Noto CJK's oversized hhea ascent (1.16*em) to match GDI CJK baseline.
-                let ascent = sf.ascent().min(px * 0.88);
+                // Clamp Noto CJK's oversized hhea ascent to match Win32 GDI CJK baseline.
+                let ascent = sf.ascent().min(px * 0.80);
                 let line_h = px.max(1.0);
                 (ascent, line_h)
             }
@@ -1676,14 +1721,14 @@ impl TextRenderer {
         match &self.backend {
             FontBackend::Outline { primary: font, .. } => {
                 let scale = em_to_ab_glyph_scale(font, ruby_px);
-                font.as_scaled(scale).ascent().min(ruby_px * 0.88)
+                font.as_scaled(scale).ascent().min(ruby_px * 0.80)
             }
             FontBackend::Pixel {
                 font,
                 fallback: Some((primary, _)),
             } if (ruby_px - f32::from(font.cell_height)).abs() > 2.0 => {
                 let scale = em_to_ab_glyph_scale(primary, ruby_px);
-                primary.as_scaled(scale).ascent().min(ruby_px * 0.88)
+                primary.as_scaled(scale).ascent().min(ruby_px * 0.80)
             }
             FontBackend::Pixel { font, .. } => {
                 let scale = if font.cell_height > 0 {
@@ -1718,10 +1763,11 @@ impl TextRenderer {
             (primary, primary.glyph_id(c))
         };
         let scale = em_to_ab_glyph_scale(font, px);
+        let eff_em = outline_effective_em_px(font, px);
         let sf = font.as_scaled(scale);
         let orig_advance = sf.h_advance(id);
         let (px_scale, advance, x_shift) = if monospace_halfwidth
-            && let Some(target_adv) = fixed_pitch_target_advance(c, px)
+            && let Some(target_adv) = fixed_pitch_target_advance(c, eff_em)
         {
             if orig_advance > target_adv && orig_advance > 0.0 {
                 let sx = scale * (target_adv / orig_advance);
@@ -2384,7 +2430,7 @@ const STYLE_UNDERLINE: u8 = 4;
 const STYLE_STRIKEOUT: u8 = 8;
 
 fn bold_extra_advance(px: f32) -> f32 {
-    if px >= 12.0 { 1.0 } else { 0.5 }
+    if px >= 16.0 { 1.0 } else { 0.5 }
 }
 
 /// CJK kinsoku (行頭禁則文字): characters that should not start a wrapped line.
@@ -3642,10 +3688,20 @@ mod tests {
     #[test]
     fn em_scale_parity_eliminates_hhea_oversize_shrink() {
         // Noto Sans CJK metrics: unitsPerEm = 1000, hhea ascender = 1160, descender = -288
-        // (height_unscaled = 1448). Without EM-to-PxScale conversion, 18px shrinks to 12.43px.
+        // (height_unscaled = 1448). Normalizing to WIN32_CJK_CELL_RATIO (1.16) restores Win32
+        // CJK cell metrics (~15.52px EM at 18px) without oversizing by +20% or shrinking to 12.4px.
         let bytes = minimal_ttf_with_metrics(
             "NotoLikeCJK",
-            &[('あ', 1000), ('漢', 1000), ('-', 347), ('W', 947)],
+            &[
+                ('あ', 1000),
+                ('漢', 1000),
+                ('-', 347),
+                ('W', 947),
+                ('N', 755),
+                ('e', 562),
+                ('w', 804),
+                ('!', 302),
+            ],
             1160,
             -288,
         );
@@ -3653,16 +3709,24 @@ mod tests {
         let mut renderer = TextRenderer::from_font_arc(arc, None, "NotoLikeCJK".into());
 
         let px = 18.0;
+        let expected_em = px / super::WIN32_CJK_CELL_RATIO;
         let adv_kana = renderer.glyph('あ', px).advance;
         assert!(
-            (adv_kana - 18.0).abs() < 0.05,
-            "fullwidth glyph advance at 18px EM must be 18.0px (got {adv_kana})"
+            (adv_kana - expected_em).abs() < 0.05,
+            "fullwidth glyph advance at 18px cell must match Win32 CJK cell ratio ({expected_em:.2}px, got {adv_kana})"
         );
         let (ascent, line_h) = renderer.line_metrics(px);
         assert_eq!(line_h, 18.0);
         assert!(
-            ascent <= 18.0 * 0.88 + 0.01,
-            "line_metrics ascent must stay clamped to <= 0.88 * em_px (got {ascent})"
+            ascent <= 18.0 * 0.80 + 0.01,
+            "line_metrics ascent must stay clamped to <= 0.80 * px (got {ascent})"
+        );
+
+        // Compact bold badge "New!!" at 14px must fit single-line inside a 38px clip box.
+        let new_badge_w = renderer.measure_text_width_raw_styled("New!!", 14.0, super::STYLE_BOLD);
+        assert!(
+            new_badge_w <= 38.0,
+            "bold 'New!!' @ 14px must fit within 38px without wrapping (got {new_badge_w:.2}px)"
         );
     }
 
@@ -3688,15 +3752,39 @@ mod tests {
         let mut ms_pgothic = TextRenderer::load_family("ＭＳ Ｐゴシック", &catalog, None).unwrap();
 
         let px = 18.0;
-        // Fixed-pitch CJK families quantize halfwidth ASCII to 0.5*px and fullwidth CJK to 1.0*px.
-        assert!((ms_gothic.glyph('-', px).advance - 9.0).abs() < 0.05);
-        assert!((ms_gothic.glyph('W', px).advance - 9.0).abs() < 0.05);
-        assert!((ms_gothic.glyph('漢', px).advance - 18.0).abs() < 0.05);
-        assert!((ms_gothic.measure_text_width("----", px) - 36.0).abs() < 0.05);
-        assert!((ms_mincho.glyph('-', px).advance - 9.0).abs() < 0.05);
-        assert!((ms_mincho.glyph('漢', px).advance - 18.0).abs() < 0.05);
+        let full = px / super::WIN32_CJK_CELL_RATIO;
+        let half = full * 0.5;
+        // Fixed-pitch CJK families quantize halfwidth ASCII to 0.5*eff_em and fullwidth CJK to 1.0*eff_em.
+        assert!((ms_gothic.glyph('-', px).advance - half).abs() < 0.05);
+        assert!((ms_gothic.glyph('W', px).advance - half).abs() < 0.05);
+        assert!((ms_gothic.glyph('漢', px).advance - full).abs() < 0.05);
+        assert!((ms_gothic.measure_text_width("----", px) - half * 4.0).abs() < 0.05);
+        // Synthetic bold on fixed-pitch must NOT bloat advance width per character.
+        assert!(
+            (ms_gothic.measure_text_width_raw_styled("----", px, super::STYLE_BOLD) - half * 4.0)
+                .abs()
+                < 0.05
+        );
+        assert!((ms_mincho.glyph('-', px).advance - half).abs() < 0.05);
+        assert!((ms_mincho.glyph('漢', px).advance - full).abs() < 0.05);
 
-        // Proportional family keeps proportional advances (not forced to 0.5*px).
+        // 53-char bold monospace Save slot line @ 18px stays ~411px (matching Wine ~421px -> ~64% box).
+        let save_line = "-".repeat(53);
+        let save_w = ms_gothic.measure_text_width_raw_styled(&save_line, 18.0, super::STYLE_BOLD);
+        assert!(
+            (395.0..=435.0).contains(&save_w),
+            "53-char bold monospace save line @ 18px should match Wine ~421px (got {save_w:.1}px)"
+        );
+
+        // 13.5-em timeline date line @ 20px widens 120+w tooltip past 345px (all 5 ticks fit inside).
+        let tip_w = 120.0
+            + ms_mincho.measure_text_width_raw_styled("漢漢漢漢漢漢漢漢漢---------", 20.0, 0);
+        assert!(
+            tip_w >= 346.0,
+            "13.5-em tooltip width must fit 240px tick bar at LEFT=105 (got {tip_w:.1}px)"
+        );
+
+        // Proportional family keeps proportional advances (not forced to 0.5*eff_em).
         let prop_dash = ms_pgothic.glyph('-', px).advance;
         let prop_w = ms_pgothic.glyph('W', px).advance;
         assert!(
