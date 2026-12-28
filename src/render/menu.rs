@@ -22,6 +22,18 @@ pub(crate) fn menu_geometry_with_width(
     lh: u32,
     measured_width: Option<f32>,
 ) -> (Rect, Vec<Rect>) {
+    menu_geometry_with_insets(choices, menu, lw, lh, measured_width, 0.0, 0.0)
+}
+
+pub(crate) fn menu_geometry_with_insets(
+    choices: &[String],
+    menu: Option<&Obj>,
+    lw: u32,
+    lh: u32,
+    measured_width: Option<f32>,
+    top_inset: f32,
+    bottom_inset: f32,
+) -> (Rect, Vec<Rect>) {
     let font_height = menu
         .and_then(|o| o.get(Prop::FONTHEIGHT))
         .map(|v| v.as_f64())
@@ -32,8 +44,15 @@ pub(crate) fn menu_geometry_with_width(
         .map(|v| v.as_f64())
         .unwrap_or(0.0);
     let margin_y = menu.map(|o| o.int(Prop::MARGINY, 0)).unwrap_or(0).max(0) as f32;
-    let (default_w, default_h) =
-        native_menu_size(choices.len(), lw, font_height, line_space, margin_y as i64);
+    let border_v = (top_inset.max(0.0) + bottom_inset.max(0.0)).round() as i64;
+    let (default_w, default_h) = native_menu_size(
+        choices.len(),
+        lw,
+        font_height,
+        line_space,
+        margin_y as i64,
+        border_v,
+    );
     let width = menu
         .and_then(|o| o.get(Prop::WIDTH).map(Value::as_int))
         .filter(|width| *width > 0)
@@ -55,10 +74,36 @@ pub(crate) fn menu_geometry_with_width(
         .unwrap_or(default_y) as f32;
     let frame = Rect::new(x, y, width, height);
     let row_height = menu_line_height(font_height, line_space) as f32;
+    let row_top = y + top_inset.max(0.0) + margin_y;
     let rows = (0..choices.len())
-        .map(|i| Rect::new(x, y + margin_y + i as f32 * row_height, width, row_height))
+        .map(|i| Rect::new(x, row_top + i as f32 * row_height, width, row_height))
         .collect();
     (frame, rows)
+}
+
+pub(crate) fn menu_row_text_bounds(row: Rect, margin_x: u32, check_width: f32) -> (f32, f32) {
+    let margin = margin_x as f32;
+    let check = check_width.max(0.0);
+    let text_x = row.x + margin + check;
+    let text_w = (row.w - margin * 2.0 - check).max(0.0);
+    (text_x, text_w)
+}
+
+pub(crate) fn menu_row_check_pos(row: Rect, margin_x: u32, cell_height: u32) -> (f32, f32) {
+    let check_x = row.x + margin_x as f32;
+    let check_y = row.y + (row.h - cell_height as f32) / 2.0;
+    (check_x, check_y)
+}
+
+pub(crate) fn menu_item_text_height(font_height: f64, outline: bool, row_h: f32) -> u32 {
+    let base = font_height.ceil().max(1.0) as u32;
+    let ideal = if outline { base.saturating_add(2) } else { base };
+    let cap = (row_h.ceil() as u32).max(1);
+    ideal.min(cap).max(1)
+}
+
+pub(crate) fn menu_row_text_y(row: Rect, draw_h: f32) -> f32 {
+    row.y + ((row.h - draw_h) / 2.0).max(0.0)
 }
 
 pub(crate) fn menu_content_rows(
@@ -311,7 +356,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         })
     });
     let check_width = check_cell.map(|(width, _)| width as f32).unwrap_or(0.0);
-    let left_inset = border_left + check_width;
+    let left_inset = border_left;
     let scrollbar_key = if visible_choices.len() < choices.len() {
         menu.map(|object| object.str(Prop::SCROLLSOURCE))
             .filter(|source| !source.is_empty())
@@ -335,6 +380,10 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         .map(|v| v.as_f64())
         .filter(|v| *v > 0.0)
         .unwrap_or(24.0);
+    let line_space = menu
+        .and_then(|o| o.get(Prop::LINESPACE))
+        .map(|v| v.as_f64())
+        .unwrap_or(0.0);
     let margin_x = menu.map(|o| o.int(Prop::MARGINX, 0)).unwrap_or(0).max(0) as u32;
     let halign = menu
         .map(|o| o.int(Prop::HALIGN, 0).clamp(0, 2) as u8)
@@ -395,7 +444,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
             .or(font.as_deref_mut())?;
         choices
             .iter()
-            .map(|choice| renderer.measure_text_width(choice, font_size))
+            .map(|choice| renderer.measure_text_width_styled(choice, font_size, font_style))
             .reduce(f32::max)
     });
     let natural_width = measured_text_width.map(|text_width| {
@@ -410,7 +459,15 @@ pub(crate) fn draw_menu<B: RenderBackend>(
             + font_height as f32 * 0.5)
             .min((lw as f32 - left_inset - right_inset).max(1.0))
     });
-    let (frame, rows) = menu_geometry_with_width(visible_choices, menu, lw, lh, natural_width);
+    let (frame, rows) = menu_geometry_with_insets(
+        visible_choices,
+        menu,
+        lw,
+        lh,
+        natural_width,
+        top_inset,
+        bottom_inset,
+    );
     let (frame, content_rows) = menu_content_rows(
         frame,
         &rows,
@@ -418,7 +475,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         right_inset + scrollbar_width + scrollbar_gap,
         top_inset,
         bottom_inset,
-        font_height as f32,
+        menu_line_height(font_height, line_space) as f32,
     );
     let style = vec![
         frame.w as i64,
@@ -427,7 +484,9 @@ pub(crate) fn draw_menu<B: RenderBackend>(
         (right_inset * 100.0).round() as i64,
         (top_inset * 100.0).round() as i64,
         (bottom_inset * 100.0).round() as i64,
+        (check_width * 100.0).round() as i64,
         (font_height * 100.0).round() as i64,
+        font_style as i64,
         margin_x as i64,
         halign as i64,
         normal,
@@ -460,7 +519,9 @@ pub(crate) fn draw_menu<B: RenderBackend>(
                 visible_choices,
                 &content_rows,
                 margin_x,
+                check_width,
                 font_height,
+                font_style,
                 normal,
                 hover,
                 visible_sel,
@@ -552,16 +613,14 @@ pub(crate) fn draw_menu<B: RenderBackend>(
     if let Some(cache) = &gfx.menu {
         for (row, texture) in content_rows.iter().zip(&cache.textures) {
             if let Some(texture) = texture {
-                let (tw, _) = backend.texture_size(texture);
+                let (tw, th) = backend.texture_size(texture);
+                let (text_x, text_w) = menu_row_text_bounds(*row, margin_x, check_width);
+                let draw_h = (th as f32).min(row.h);
+                let draw_y = menu_row_text_y(*row, draw_h);
                 backend.blit(
                     texture,
                     None,
-                    Rect::new(
-                        row.x + margin_x as f32,
-                        row.y,
-                        (row.w - margin_x as f32 * 2.0).max(0.0).min(tw as f32),
-                        row.h,
-                    ),
+                    Rect::new(text_x, draw_y, text_w.min(tw as f32), draw_h),
                     alpha,
                     [255, 255, 255],
                     Blend::Blend,
@@ -579,6 +638,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
                 continue;
             }
             let frame_idx = u32::from(index == visible_sel);
+            let (check_x, check_y) = menu_row_check_pos(*row, margin_x, cell_height);
             backend.blit(
                 texture,
                 Some(Rect::new(
@@ -587,12 +647,7 @@ pub(crate) fn draw_menu<B: RenderBackend>(
                     cell_width as f32,
                     cell_height as f32,
                 )),
-                Rect::new(
-                    row.x - check_width,
-                    row.y + (row.h - cell_height as f32) / 2.0,
-                    cell_width as f32,
-                    cell_height as f32,
-                ),
+                Rect::new(check_x, check_y, cell_width as f32, cell_height as f32),
                 alpha,
                 [255, 255, 255],
                 Blend::Blend,
@@ -677,7 +732,9 @@ fn render_menu_textures<B: RenderBackend>(
     choices: &[String],
     rows: &[Rect],
     margin_x: u32,
+    check_width: f32,
     font_height: f64,
+    font_style: u8,
     normal: i64,
     hover: i64,
     sel: usize,
@@ -699,12 +756,11 @@ fn render_menu_textures<B: RenderBackend>(
                 .collect();
             let hovered = i == sel;
             let color = tcolor(if hovered { hover } else { normal }, 255);
-            let text_w = (row.w as u32)
-                .saturating_sub(margin_x.saturating_mul(2))
-                .max(1);
-            let text_h = (row.h as u32).max(1);
-            let font_size = font.size_for_cell_height(font_height as f32);
+            let (_, raw_text_w) = menu_row_text_bounds(*row, margin_x, check_width);
+            let text_w = (raw_text_w.floor() as u32).max(1);
             let outline = if hovered { hover_border } else { border };
+            let text_h = menu_item_text_height(font_height, outline, row.h);
+            let font_size = font.size_for_cell_height(font_height as f32);
             let outline_color = tcolor(
                 if hovered {
                     hover_border_color
@@ -713,17 +769,20 @@ fn render_menu_textures<B: RenderBackend>(
                 },
                 255,
             );
-            let img = font.render_aligned_with_images(
+            let img = font.render_styled(
                 &items,
                 text_w,
                 text_h,
                 font_size,
+                0.0,
                 color,
+                font_style,
                 false,
                 [0, 0, 0, 0],
                 outline,
                 outline_color,
                 halign,
+                0,
                 &std::collections::HashMap::new(),
             );
             backend.create_texture(img.w, img.h, &img.rgba, filter).ok()
@@ -895,5 +954,136 @@ fn draw_menu_border<B: RenderBackend>(
                 backend.blit(texture, None, rect, alpha, [255, 255, 255], Blend::Blend);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        menu_content_rows, menu_geometry_with_insets, menu_item_text_height, menu_row_check_pos,
+        menu_row_text_bounds, menu_row_text_y,
+    };
+    use crate::lsb::{Prop, expr::Value};
+    use crate::render::Rect;
+    use crate::scene::{Kind, Scene, menu_line_height, native_menu_size};
+    use std::collections::HashMap;
+
+    #[test]
+    fn native_menu_size_includes_vertical_border_insets_without_squashing_or_shifting() {
+        // Large 73+73=146px border Save menu (10 rows, font 18, line_space 8, margin_y 8):
+        let (_, save_h) = native_menu_size(10, 950, 18.0, 8.0, 8, 146);
+        assert_eq!(save_h, 422, "10 * (18+8) + 2*8 + 146 == 422");
+
+        let save_choices: Vec<String> = (1..=10).map(|i| format!("{i:02}. ----")).collect();
+        let mut scene = Scene::default();
+        scene.create(
+            "save",
+            Kind::Menu,
+            HashMap::from([
+                (Prop::FONTHEIGHT, Value::Int(18)),
+                (Prop::LINESPACE, Value::Int(8)),
+                (Prop::MARGINY, Value::Int(8)),
+                (Prop::HEIGHT, Value::Int(save_h)),
+            ]),
+        );
+        let (frame, rows) =
+            menu_geometry_with_insets(&save_choices, scene.get("save"), 950, 720, None, 73.0, 73.0);
+        let (frame, content_rows) = menu_content_rows(
+            frame,
+            &rows,
+            73.0,
+            73.0,
+            73.0,
+            73.0,
+            menu_line_height(18.0, 8.0) as f32,
+        );
+        assert_eq!(frame.h, 422.0);
+        assert_eq!(content_rows.len(), 10);
+        assert_eq!(content_rows[0].y, frame.y + 73.0 + 8.0);
+        assert_eq!(content_rows[0].h, 26.0, "LINESPACE=8 must not be squashed");
+        assert!(content_rows[9].y + content_rows[9].h <= frame.y + frame.h - 73.0);
+
+        // 2-choice popup with 30+30=60px border centered vertically on 720p screen:
+        let (_, choice_h) = native_menu_size(2, 1280, 26.0, 6.0, 0, 60);
+        assert_eq!(choice_h, 124, "2 * (26+6) + 0 + 60 == 124");
+        let centered_top = (720 - choice_h) / 2;
+        assert_eq!(centered_top, 298);
+        scene.create(
+            "choice",
+            Kind::Menu,
+            HashMap::from([
+                (Prop::FONTHEIGHT, Value::Int(26)),
+                (Prop::LINESPACE, Value::Int(6)),
+                (Prop::MARGINY, Value::Int(0)),
+                (Prop::TOP, Value::Int(centered_top)),
+                (Prop::HEIGHT, Value::Int(choice_h)),
+            ]),
+        );
+        let two = vec!["Option A".into(), "Option B".into()];
+        let (c_frame, c_rows) =
+            menu_geometry_with_insets(&two, scene.get("choice"), 1280, 720, None, 30.0, 30.0);
+        let (c_frame, c_content) = menu_content_rows(
+            c_frame,
+            &c_rows,
+            32.0,
+            32.0,
+            30.0,
+            30.0,
+            menu_line_height(26.0, 6.0) as f32,
+        );
+        assert_eq!(c_frame.y, 298.0);
+        assert_eq!(c_frame.h, 124.0, "choice frame must not expand downward");
+        assert_eq!(c_content[0].y, 328.0);
+        assert_eq!(c_content[0].h, 32.0);
+        assert_eq!(c_content[1].y + c_content[1].h, 392.0);
+    }
+
+    #[test]
+    fn checksource_inset_places_badge_inside_margin_x_immediately_before_text() {
+        let frame = Rect::new(100.0, 50.0, 500.0, 200.0);
+        let border_left = 20.0;
+        let margin_x = 16u32;
+        let check_width = 25.0;
+        let row = Rect::new(frame.x + border_left, 70.0, frame.w - border_left * 2.0, 26.0);
+
+        let (check_x, check_y) = menu_row_check_pos(row, margin_x, 9);
+        let (text_x, text_w) = menu_row_text_bounds(row, margin_x, check_width);
+
+        assert_eq!(
+            check_x,
+            frame.x + border_left + margin_x as f32,
+            "New/check icon must sit inside margin_x, not flush on border_left"
+        );
+        assert_eq!(
+            text_x,
+            check_x + check_width,
+            "item text must start immediately after the check badge"
+        );
+        assert_eq!(
+            text_w,
+            row.w - margin_x as f32 * 2.0 - check_width,
+            "check_width must be deducted once from available text width"
+        );
+        assert!((check_y - (70.0 + (26.0 - 9.0) / 2.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn menu_text_is_vertically_centered_in_row_aligned_with_check_icon() {
+        // System/Config menu: font_height=18, line_space=30 => row.h=48, checkmark=22x20.
+        let row = Rect::new(100.0, 309.0, 300.0, 48.0);
+        let text_h = menu_item_text_height(18.0, false, row.h);
+        assert_eq!(text_h, 18);
+        let text_y = menu_row_text_y(row, text_h as f32);
+        let (_, check_y) = menu_row_check_pos(row, 16, 20);
+        assert_eq!(text_y, 309.0 + 15.0, "text must center vertically in row.h");
+        assert_eq!(check_y, 309.0 + 14.0, "checkmark centers vertically in row.h");
+        assert!(
+            (text_y + text_h as f32 / 2.0 - (check_y + 10.0)).abs() < 0.01,
+            "text vertical center must match checkmark vertical center"
+        );
+
+        // Outline enabled adds +2px room when line_space permits, clamped to row.h when tight.
+        assert_eq!(menu_item_text_height(18.0, true, 48.0), 20);
+        assert_eq!(menu_item_text_height(18.0, true, 18.0), 18);
     }
 }

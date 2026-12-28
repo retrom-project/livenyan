@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {SAVE_FORMAT, SaveStore, isSlotSave, savePath} from "./save-store.mjs";
+import {SAVE_FORMAT, STATUS_SAVE_PATH, SaveStore, isSlotSave, isStatusSave, savePath} from "./save-store.mjs";
 
 test("SaveStore keeps global-only writes out of progress until a slot is saved", () => {
   const store = new SaveStore("sha256:test");
@@ -61,4 +61,38 @@ test("SaveStore suppresses progress/revision bump for boot-time auto-init slot w
   const restored = new SaveStore("sha256:boot", exported.snapshot);
   restored.write("slots/gamesavedata150", new Uint8Array([4, 5, 6]), {allowProgress: false});
   assert.deepEqual(restored.status(), {progress: true, revision: "0", changed: false});
+});
+
+test("SaveStore stages silent status writes without bumping revision while explicit flushes and slots sync", () => {
+  assert.equal(isStatusSave(STATUS_SAVE_PATH), true);
+  assert.equal(isStatusSave("slots/gamesavedata0"), false);
+
+  const store = new SaveStore("sha256:status");
+  store.write("slots/gamesavedata0", new Uint8Array([1, 2, 3]));
+  const firstExport = store.export();
+  assert.equal(firstExport.screenshotUnchanged, false);
+  store.acknowledge(firstExport.revision);
+  assert.deepEqual(store.status(), {progress: true, revision: "1", changed: false});
+
+  // Staged global status write (triggerSync: false) updates files without background PUT churn.
+  store.write(STATUS_SAVE_PATH, new Uint8Array([10, 20]), {triggerSync: false});
+  assert.deepEqual(store.status(), {progress: true, revision: "1", changed: false});
+  const stagedExport = store.export();
+  const stagedEntry = stagedExport.snapshot.files.find((f) => f.path === STATUS_SAVE_PATH);
+  assert.ok(stagedEntry);
+  assert.equal(stagedEntry.data, btoa(String.fromCharCode(10, 20)));
+  assert.equal(stagedExport.screenshotUnchanged, true);
+
+  // Explicit global flush (pause/exit/export) bumps revision with screenshotUnchanged=true.
+  store.write(STATUS_SAVE_PATH, new Uint8Array([10, 21]));
+  assert.deepEqual(store.status(), {progress: true, revision: "2", changed: true});
+  const globalExport = store.export();
+  assert.equal(globalExport.screenshotUnchanged, true);
+  store.acknowledge(globalExport.revision);
+  assert.deepEqual(store.status(), {progress: true, revision: "2", changed: false});
+
+  // Genuine slot save bumps both revision and slotRevision (screenshotUnchanged=false).
+  store.write("slots/gamesavedata1", new Uint8Array([9, 9]));
+  assert.deepEqual(store.status(), {progress: true, revision: "3", changed: true});
+  assert.equal(store.export().screenshotUnchanged, false);
 });

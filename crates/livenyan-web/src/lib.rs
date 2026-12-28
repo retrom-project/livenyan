@@ -445,6 +445,16 @@ mod wasm_api {
             self.session.render_audio(out);
         }
 
+        #[wasm_bindgen(js_name = takeSoundfontRequest)]
+        pub fn take_soundfont_request(&mut self) -> bool {
+            self.session.take_soundfont_request()
+        }
+
+        #[wasm_bindgen(js_name = setSoundfont)]
+        pub fn set_soundfont(&mut self, bytes: Option<Vec<u8>>) {
+            self.session.set_soundfont(bytes.as_deref());
+        }
+
         #[wasm_bindgen(js_name = takeVideoCommands)]
         pub fn take_video_commands(&mut self) -> js_sys::Array {
             let out = js_sys::Array::new();

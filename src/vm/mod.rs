@@ -297,6 +297,29 @@ pub(crate) fn resolve_system_sound(
     None
 }
 
+/// Resolves a `CREATECG`/`CHANGECG` graphic asset path with native LiveNovel `グラフィック\`
+/// prefix fallback (`ノベルシステム\メッセージボックス\イベント.lsb`).
+pub(crate) fn resolve_system_cg(
+    data: &crate::archive::GameData,
+    source: &str,
+) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    if let Some(found) = data.resolve(source, crate::assets::IMAGE_EXTS) {
+        return Some(found);
+    }
+    let trimmed = source.trim_start_matches(['\\', '/']);
+    if !trimmed.starts_with("グラフィック\\")
+        && !trimmed.starts_with("グラフィック/")
+        && let Some(found) =
+            data.resolve(&format!("グラフィック\\{trimmed}"), crate::assets::IMAGE_EXTS)
+    {
+        return Some(found);
+    }
+    None
+}
+
 impl CinemaPlayback {
     pub fn playhead_ms(&self, now: f64) -> f64 {
         let eff_now = self.paused_at.unwrap_or(now);
@@ -337,6 +360,7 @@ pub struct ObjEvent {
     pub prop: u8,
     pub script: String,
     pub params: Vec<Value>,
+    pub auto_scrap_sender: bool,
 }
 
 pub struct Options {
@@ -827,6 +851,12 @@ impl Vm {
         }
     }
 
+    fn menu_exists(&self, name: &str) -> bool {
+        self.scene
+            .get(name)
+            .is_some_and(|object| object.kind == Kind::Menu)
+    }
+
     fn menu_still_modal(&self, name: &str) -> bool {
         self.scene
             .get(name)
@@ -844,8 +874,9 @@ impl Vm {
         self.state = menu;
     }
 
-    /// Si hay un menú modal vivo, vuelve a ser el estado. Si el estado apunta a
-    /// uno que ya no está, sigue el script.
+    /// Si hay un menú modal visible, vuelve a ser el estado. Conserva en `modal_menus`
+    /// menús vivos pero temporalmente ocultos (`VISIBLE = false`) para restaurarlos
+    /// cuando vuelvan a mostrarse, y elimina solo menús borrados o cerrados con `MenuClose`.
     fn reapply_modal_menu(&mut self) {
         let names: Vec<String> = self
             .modal_menus
@@ -857,7 +888,7 @@ impl Vm {
             .collect();
         let live: Vec<String> = names
             .into_iter()
-            .filter(|name| self.menu_still_modal(name))
+            .filter(|name| self.menu_exists(name))
             .collect();
         self.modal_menus.retain(|state| match state {
             State::Menu { name, .. } => live.iter().any(|kept| kept == name),
@@ -866,7 +897,13 @@ impl Vm {
         if !matches!(self.state, State::Running | State::Menu { .. }) {
             return;
         }
-        if let Some(menu) = self.modal_menus.last().cloned() {
+        let top_visible = self
+            .modal_menus
+            .iter()
+            .rev()
+            .find(|state| matches!(state, State::Menu { name, .. } if self.menu_still_modal(name)))
+            .cloned();
+        if let Some(menu) = top_visible {
             self.state = menu;
             return;
         }
@@ -915,24 +952,26 @@ impl Vm {
         })
     }
 
-    /// Menú que debe recibir el clic: el estado modal, o el que quedó abierto
-    /// mientras un `Flip`/`Wait` usa el estado.
+    /// Menú que debe recibir el clic: el estado modal visible, o el más alto visible
+    /// en `modal_menus` mientras un `Flip`/`Wait` usa el estado.
     pub fn modal_menu(&self) -> Option<(String, Vec<String>)> {
-        let (name, choices) = match &self.state {
-            State::Menu { name, choices, .. } => (name.clone(), choices.clone()),
-            _ => match self.modal_menus.last() {
-                Some(State::Menu { name, choices, .. }) => (name.clone(), choices.clone()),
-                _ => return None,
-            },
-        };
-        self.menu_still_modal(&name).then_some((name, choices))
+        match self.current_modal_menu() {
+            Some(State::Menu { name, choices, .. }) => Some((name, choices)),
+            _ => None,
+        }
     }
 
     fn current_modal_menu(&self) -> Option<State> {
-        match &self.state {
-            menu @ State::Menu { .. } => Some(menu.clone()),
-            _ => self.modal_menus.last().cloned(),
+        if let State::Menu { name, .. } = &self.state
+            && self.menu_still_modal(name)
+        {
+            return Some(self.state.clone());
         }
+        self.modal_menus
+            .iter()
+            .rev()
+            .find(|state| matches!(state, State::Menu { name, .. } if self.menu_still_modal(name)))
+            .cloned()
     }
 
     pub fn new(assets: Arc<Assets>, entry: &str, opts: Options) -> Result<Self, String> {
@@ -1724,13 +1763,54 @@ impl Vm {
         })
     }
 
+    /// Inspects whether the VM is currently parked in `State::Running` on a
+    /// condition `CmdType::Wait` (`Time <= 0`, non-literal `Calc` that evaluates
+    /// to true). Returns `Some(true)` when `StopEvent == 0` (events allowed),
+    /// `Some(false)` when `StopEvent != 0` (events stopped), or `None` otherwise.
+    fn cond_wait_allows_events(&mut self) -> Option<bool> {
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let (script, pc) = self.frames.last().map(|f| (f.script.clone(), f.pc))?;
+        let cmd = script.commands.get(pc)?;
+        if CmdType::from(cmd.kind) != CmdType::Wait {
+            return None;
+        }
+        let calc = cmd.expr("Calc");
+        if !calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none()) {
+            return None;
+        }
+        if !self.eval_bool(calc, true) {
+            return None;
+        }
+        if self.eval(cmd.expr("Time")).as_f64() > 0.0 {
+            return None;
+        }
+        Some(!self.eval_bool(cmd.expr("StopEvent"), false))
+    }
+
     /// ONIDLE de objetos visibles (cajas de mensaje `アイドル時.lsb`, relojes,
     /// fondos reactivos y bucles de interfaz basados en eventos).
-    /// Solo si no hay evento anidado ya en curso y, para cajas de mensaje, no está tipeando.
+    /// Se permite durante `WaitUntil` o un `Wait` condicional con `Time == 0` y
+    /// `StopEvent == 0` dentro de manejadores de evento (p. ej. pantallas modales
+    /// de guardado que animan marquesinas vía `ONIDLE`), evitando reentrancia de
+    /// `ONIDLE` y sin disparar `ONIDLE` de cajas `Kind::Message` mientras corre
+    /// un evento padre.
     fn fire_idle_events(&mut self) {
         if matches!(self.state, State::Ended)
             || self.menu_is_modal()
-            || self.frames.iter().any(|f| f.saved_state.is_some())
+            || self.frames.iter().any(|f| f.event_prop == Some(Prop::ONIDLE))
+        {
+            return;
+        }
+        let cond_wait = self.cond_wait_allows_events();
+        if cond_wait == Some(false) {
+            return;
+        }
+        let in_event_frame = self.frames.iter().any(|f| f.saved_state.is_some());
+        if in_event_frame
+            && !matches!(self.state, State::WaitUntil { .. })
+            && cond_wait != Some(true)
         {
             return;
         }
@@ -1740,16 +1820,18 @@ impl Vm {
             .into_iter()
             .filter(|o| {
                 self.scene.effective_visible(o)
+                    && !(in_event_frame && o.kind == Kind::Message)
                     && o.get(Prop::ONIDLE)
                         .is_some_and(|v| !v.as_str().trim().is_empty())
             })
             .map(|o| o.name.clone())
             .collect();
+        let ctrl_held = self.pressed_keys.contains(&17) || self.effective_skip();
         for name in names {
             let typing = self
                 .play_of(&name)
                 .is_some_and(|p| p.pos < p.cur.len() && !p.waiting_click);
-            if typing {
+            if typing && !ctrl_held {
                 continue;
             }
             if self
@@ -1780,6 +1862,7 @@ impl Vm {
             prop,
             script,
             params,
+            auto_scrap_sender: false,
         });
         true
     }
@@ -1890,9 +1973,11 @@ impl Vm {
     }
 
     fn event_runs_during_menu(&self, event: &ObjEvent) -> bool {
-        matches!(event.prop, Prop::ONOPENING | Prop::ONSELECT)
-            || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
-                && self.modal_menu_tree_contains(&event.obj))
+        matches!(
+            event.prop,
+            Prop::ONOPENING | Prop::ONSELECT | Prop::ONCLOSING | Prop::ONCLOSED
+        ) || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
+            && self.modal_menu_tree_contains(&event.obj))
     }
 
     fn promote_menu_event(&mut self) -> bool {
@@ -1929,14 +2014,34 @@ impl Vm {
         {
             return;
         }
+        let cond_wait = self.cond_wait_allows_events();
+        if !allow_nested && cond_wait == Some(false) {
+            return;
+        }
         // Un manejador a la vez: si ya hay uno activo, esperar a que termine
+        // (salvo en WaitUntil o en un Wait condicional con Time == 0 y StopEvent == 0).
         if !allow_nested
             && self.frames.iter().any(|f| f.saved_state.is_some())
             && matches!(self.state, State::Running)
+            && cond_wait != Some(true)
         {
             return;
         }
-        if let Some(ev) = self.queue.pop_front() {
+        let in_idle_frame = self.frames.iter().any(|f| f.event_prop == Some(Prop::ONIDLE));
+        let ev = if in_idle_frame {
+            self.queue
+                .iter()
+                .position(|e| {
+                    e.prop != Prop::ONIDLE
+                        && !(matches!(self.state, State::Menu { .. })
+                            && menu_blocking
+                            && !self.event_runs_during_menu(e))
+                })
+                .and_then(|idx| self.queue.remove(idx))
+        } else {
+            self.queue.pop_front()
+        };
+        if let Some(ev) = ev {
             log::debug!(
                 "event dispatch {}.{} -> {} (depth {})",
                 ev.obj,
@@ -1953,15 +2058,16 @@ impl Vm {
                     ev.script
                 );
             }
-            let auto_scrap_sender = match ev.prop {
-                Prop::ONSELECT => self.component_auto_scrap(&ev.obj),
-                Prop::ONRBTNUP => self
-                    .scene
-                    .get(&ev.obj)
-                    .is_some_and(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)),
-                Prop::ONCLOSING => self.component_auto_scrap(&ev.obj),
-                _ => false,
-            };
+            let auto_scrap_sender = ev.auto_scrap_sender
+                || match ev.prop {
+                    Prop::ONSELECT => self.component_auto_scrap(&ev.obj),
+                    Prop::ONRBTNUP => self
+                        .scene
+                        .get(&ev.obj)
+                        .is_some_and(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)),
+                    Prop::ONCLOSING => self.component_auto_scrap(&ev.obj),
+                    _ => false,
+                };
             let saved = std::mem::replace(&mut self.state, State::Running);
             if !self.goto_script(&ev.script, 0, true, String::new(), ev.params) {
                 self.state = saved;
@@ -1979,12 +2085,27 @@ impl Vm {
         }
     }
 
+    pub(crate) fn ctrl_skip_blocked(&self) -> bool {
+        self.menu_is_modal()
+            || self.lookup("CTRLスキップON").is_some_and(|v| !v.truthy())
+            || self.lookup("テキスト停止").is_some_and(Value::truthy)
+    }
+
+    pub(crate) fn effective_skip(&self) -> bool {
+        self.skip
+            && !self.ctrl_skip_blocked()
+            && (self.pressed_keys.contains(&17) || !self.skip_blocked_by_disabled_menu_item())
+    }
+
     /// Avanza un frame: reloj, animaciones, texto, eventos y ejecución
     /// cooperativa (un While/Wait 0 cede el resto del frame).
     pub fn update(&mut self, now: f64, budget: usize) -> usize {
         self.now = now;
         self.scene.update(now);
-        if self.skip && self.skip_blocked_by_disabled_menu_item() {
+        if self.skip
+            && !self.pressed_keys.contains(&17)
+            && self.skip_blocked_by_disabled_menu_item()
+        {
             log::debug!("ignoring skip input while a visible PrevMenu skip item is disabled");
             self.skip = false;
         }
@@ -2005,7 +2126,7 @@ impl Vm {
         self.update_plays();
         if let State::WaitUntil { until, skippable } = self.state {
             // StopEvent 0: el skip de teclado no corta esta espera (step_wait).
-            if now >= until || (self.skip && skippable) {
+            if now >= until || (self.effective_skip() && skippable) {
                 self.state = State::Running;
                 self.finish_flip_wait();
                 self.reapply_modal_menu();
@@ -2035,7 +2156,11 @@ impl Vm {
             }
             self.step();
             n += 1;
-            if !self.queue.is_empty() && self.frames.iter().all(|f| f.saved_state.is_none()) {
+            if !self.yielded
+                && !self.queue.is_empty()
+                && (self.frames.iter().all(|f| f.saved_state.is_none())
+                    || self.cond_wait_allows_events() == Some(true))
+            {
                 self.dispatch_events();
             }
         }
@@ -2063,8 +2188,8 @@ impl Vm {
         self.update_plays();
         if self.status_dirty
             && crate::save::has_virtual_save_store()
+            && matches!(self.state, State::Ended)
             && self.is_idle_for_status_flush()
-            && (matches!(self.state, State::Ended) || now - self.last_status_flush_ms >= 5000.0)
         {
             self.flush_status();
         }
@@ -2572,12 +2697,18 @@ impl Vm {
             let onselect = f.event_prop == Some(Prop::ONSELECT);
             let idle = f.event_prop == Some(Prop::ONIDLE);
             let sender = f.sender.clone();
+            let mut scrap_now = f.auto_scrap_sender;
             if f.event_prop == Some(Prop::ONCLOSING)
                 && let Some(name) = f.sender.as_deref()
+                && self.fire(name, Prop::ONCLOSED, vec![])
+                && f.auto_scrap_sender
             {
-                self.fire(name, Prop::ONCLOSED, vec![]);
+                if let Some(ev) = self.queue.back_mut() {
+                    ev.auto_scrap_sender = true;
+                }
+                scrap_now = false;
             }
-            if f.auto_scrap_sender
+            if scrap_now
                 && let Some(name) = f.sender.as_deref()
             {
                 self.scrap_component(name);
@@ -2645,6 +2776,8 @@ impl Vm {
     fn forget_deleted_component(&mut self, name: &str) {
         self.edit_cursors.remove(name);
         self.timers.remove(name);
+        self.queue
+            .retain(|ev| !(ev.obj == name && ev.prop == Prop::ONIDLE));
         self.enabled.retain(|(object, _), _| object != name);
         self.visible.retain(|(object, _), _| object != name);
         self.selected.retain(|(object, _), _| object != name);
@@ -2677,9 +2810,9 @@ impl Vm {
         }
     }
 
-    /// Measures a `Caption` object's rendered `(width, height)` using the active font and
-    /// `prepare_display_text`, and caches the result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp`
-    /// and click hit-testing (`pointer_box`) stay pixel-accurate immediately after creation/edit.
+    /// Measures a `Caption` or `CGCaption` object's rendered `(width, height)` and caches the
+    /// result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp` and click hit-testing stay pixel-accurate
+    /// immediately after creation/edit.
     pub(crate) fn sync_caption_metrics(&mut self, name: &str) {
         let Some(o) = self.scene.get(name) else {
             return;
@@ -2688,6 +2821,35 @@ impl Vm {
             return;
         }
         let raw_text = o.str(Prop::TEXT);
+        let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+        let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+        let is_cg_caption = o.layer_type == crate::scene::LayerType::CgLabel as u8
+            || (glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty());
+        if is_cg_caption && glyph_w > 0 && glyph_h > 0 {
+            let line_space = o.int(Prop::LINESPACE, 0).max(0);
+            let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+            let max_chars = if normalized.is_empty() {
+                0i64
+            } else {
+                normalized
+                    .split('\n')
+                    .map(|line| line.chars().count() as i64)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let line_count = if normalized.is_empty() {
+                1i64
+            } else {
+                normalized.split('\n').count().max(1) as i64
+            };
+            let measured_w = max_chars * glyph_w;
+            let measured_h = line_count * glyph_h + (line_count - 1).max(0) * line_space;
+            if let Some(obj) = self.scene.get_mut(name) {
+                obj.props.insert(Prop::ORIGWIDTH, Value::Int(measured_w));
+                obj.props.insert(Prop::ORIGHEIGHT, Value::Int(measured_h));
+            }
+            return;
+        }
         let family = o.str(Prop::FONTNAME);
         let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f32;
         let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
@@ -2786,10 +2948,21 @@ impl Vm {
         if let Some(o) = self.scene.get(obj) {
             if matches!(p, Prop::WIDTH | Prop::ORIGWIDTH) {
                 if o.kind == Kind::Caption {
-                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int).filter(|&w| w > 0) {
-                        return Value::Int(ow);
+                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int) {
+                        return Value::Int(ow.max(0));
                     }
                     let raw = o.str(Prop::TEXT);
+                    let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+                    let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+                    if glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty() {
+                        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+                        let max_chars = norm
+                            .split('\n')
+                            .map(|line| line.chars().count() as i64)
+                            .max()
+                            .unwrap_or(0);
+                        return Value::Int(max_chars * glyph_w);
+                    }
                     let text = crate::text::prepare_display_text(&raw);
                     let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f64;
                     let max_w = text
@@ -2800,9 +2973,7 @@ impl Vm {
                                 .sum::<f64>()
                         })
                         .fold(0.0f64, f64::max);
-                    if max_w > 0.0 {
-                        return Value::Int(max_w.ceil() as i64);
-                    }
+                    return Value::Int(max_w.ceil() as i64);
                 }
                 let src = o.str(Prop::SOURCE);
                 if let Some((w, _)) = self.slider_asset_size(&src) {
@@ -2810,13 +2981,20 @@ impl Vm {
                 }
             } else if matches!(p, Prop::HEIGHT | Prop::ORIGHEIGHT) {
                 if o.kind == Kind::Caption {
-                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int).filter(|&h| h > 0) {
-                        return Value::Int(oh);
+                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int) {
+                        return Value::Int(oh.max(0));
                     }
                     let raw = o.str(Prop::TEXT);
+                    let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+                    let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+                    let linespace = o.int(Prop::LINESPACE, 0).max(0);
+                    if glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty() {
+                        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+                        let lines = norm.split('\n').count().max(1) as i64;
+                        return Value::Int(lines * glyph_h + (lines - 1).max(0) * linespace);
+                    }
                     let text = crate::text::prepare_display_text(&raw);
                     let font_h = o.int(Prop::FONTHEIGHT, 24).max(1);
-                    let linespace = o.int(Prop::LINESPACE, 0);
                     let lines = text.lines().count().max(1) as i64;
                     return Value::Int(lines * (font_h + linespace));
                 }

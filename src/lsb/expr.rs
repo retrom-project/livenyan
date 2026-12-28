@@ -283,7 +283,7 @@ pub fn eval(lp: &LiveParser, env: &mut dyn Env) -> Value {
             op::SMALL => Value::Bool(cmp(&a, &b).is_lt()),
             op::EBIG => Value::Bool(cmp(&a, &b).is_ge()),
             op::ESMALL => Value::Bool(cmp(&a, &b).is_le()),
-            op::COMBOSTR => Value::Str(a.as_str() + &b.as_str()),
+            op::COMBOSTR => Value::Str(concat_legacy_strings(&a.as_str(), &b.as_str())),
             op::DIMTO => {
                 if let Some(Param::Var(arr_var)) = e.operands.first()
                     && !arr_var.starts_with("____")
@@ -339,6 +339,99 @@ fn chars(s: &str) -> Vec<char> {
 /// Lead byte CP932 / Shift_JIS (pares de 2 bytes). **fuente primaria** calc.html FixStr/Copy.
 fn is_sjis_lead(b: u8) -> bool {
     (0x81..=0x9f).contains(&b) || (0xe0..=0xfc).contains(&b)
+}
+
+fn is_active_dbcs_lead(b: u8) -> bool {
+    match crate::util::text_encoding() {
+        crate::util::TextEncoding::Gbk => (0x81..=0xfe).contains(&b),
+        crate::util::TextEncoding::Auto
+        | crate::util::TextEncoding::Sjis
+        | crate::util::TextEncoding::Utf8 => is_sjis_lead(b),
+    }
+}
+
+fn is_active_dbcs_trail(b: u8) -> bool {
+    match crate::util::text_encoding() {
+        crate::util::TextEncoding::Gbk => (0x40..=0xfe).contains(&b) && b != 0x7f,
+        crate::util::TextEncoding::Auto
+        | crate::util::TextEncoding::Sjis
+        | crate::util::TextEncoding::Utf8 => {
+            (0x40..=0x7e).contains(&b) || (0x80..=0xfc).contains(&b)
+        }
+    }
+}
+
+fn raw_trail_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp <= 0xff {
+        Some(cp as u8)
+    } else if ('\u{FF61}'..='\u{FF9F}').contains(&c)
+        && !matches!(crate::util::text_encoding(), crate::util::TextEncoding::Gbk)
+    {
+        // Inverse of single-byte CP932 halfwidth katakana (0xA1..=0xDF), allowing a lead byte
+        // from Chr() followed by Chr(0xA1..=0xDF) to recombine into its 2-byte Shift-JIS char.
+        Some((cp - 0xFF61 + 0xA1) as u8)
+    } else {
+        None
+    }
+}
+
+/// Delphi/LiveMaker ANSI `Chr(n)` for single bytes (`0..=255`).
+/// ASCII (`0..=0x7F`) maps directly; single-byte Shift-JIS halfwidth katakana (`0xA1..=0xDF`)
+/// decodes to `U+FF61..=U+FF9F`; DBCS lead bytes (`0x81..=0x9F`, `0xE0..=0xFC` in CP932, or
+/// `0x81..=0xFE` in GBK) stay as raw byte codepoints (`U+0081..=U+00FE`) so concatenating with
+/// the following trail byte via `++` decodes the complete 2-byte character in `concat_legacy_strings`.
+fn chr_legacy_byte(n: i64) -> String {
+    let Ok(code) = u32::try_from(n) else {
+        return String::new();
+    };
+    if code <= 0x7f {
+        return char::from_u32(code).map(String::from).unwrap_or_default();
+    }
+    if code <= 0xff {
+        let b = code as u8;
+        if !matches!(crate::util::text_encoding(), crate::util::TextEncoding::Gbk)
+            && (0xa1..=0xdf).contains(&b)
+        {
+            return cp932(&[b]);
+        }
+        return char::from(b).to_string();
+    }
+    char::from_u32(code).map(String::from).unwrap_or_default()
+}
+
+/// Concatenates two strings (`++`), decoding any pending single DBCS lead byte at the end of `a`
+/// combined with a trail byte at the start of `b` (as produced by LiveNovel `■関数.lsb` `文字列計算`
+/// looping `@Result = @Result ++ Chr(__ss[__i])`).
+fn concat_legacy_strings(a: &str, b: &str) -> String {
+    if let Some(last_a) = a.chars().next_back()
+        && let Some(first_b) = b.chars().next()
+    {
+        let cp_a = last_a as u32;
+        if cp_a >= 0x80
+            && cp_a <= 0xff
+            && is_active_dbcs_lead(cp_a as u8)
+            && let Some(b2) = raw_trail_byte(first_b)
+            && is_active_dbcs_trail(b2)
+        {
+            let pair = [cp_a as u8, b2];
+            let decoded = match crate::util::text_encoding() {
+                crate::util::TextEncoding::Gbk => encoding_rs::GBK.decode(&pair).0.into_owned(),
+                _ => encoding_rs::SHIFT_JIS.decode(&pair).0.into_owned(),
+            };
+            let prefix = &a[..a.len() - last_a.len_utf8()];
+            let suffix = &b[first_b.len_utf8()..];
+            let mut out = String::with_capacity(prefix.len() + decoded.len() + suffix.len());
+            out.push_str(prefix);
+            out.push_str(&decoded);
+            out.push_str(suffix);
+            return out;
+        }
+    }
+    let mut out = String::with_capacity(a.len() + b.len());
+    out.push_str(a);
+    out.push_str(b);
+    out
 }
 
 /// Returns `true` when `s` cannot be losslessly encoded in the active legacy single/double-byte
@@ -788,6 +881,27 @@ fn tokenize_calc(src: &str) -> Option<Vec<CalcTok>> {
                 i += 1;
                 tokens.push(CalcTok::Str(s));
             }
+            '\'' => {
+                i += 1;
+                let mut s = String::new();
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            s.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    s.push(chars[i]);
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+                tokens.push(CalcTok::Str(s));
+            }
             '$' => {
                 i += 1;
                 let start = i;
@@ -846,6 +960,7 @@ fn tokenize_calc(src: &str) -> Option<Vec<CalcTok>> {
                                 | '&'
                                 | '|'
                                 | '"'
+                                | '\''
                         )
                     {
                         break;
@@ -891,16 +1006,23 @@ impl<'a> CalcParser<'a> {
             let mut ok_lvalue = true;
             while self.peek() == Some(&CalcTok::LBracket) {
                 self.pos += 1;
-                let Some(idx) = self.parse_or() else {
-                    ok_lvalue = false;
-                    break;
-                };
-                if self.peek() != Some(&CalcTok::RBracket) {
+                loop {
+                    let Some(idx) = self.parse_or() else {
+                        ok_lvalue = false;
+                        break;
+                    };
+                    indices.push(idx.as_int().max(0) as usize);
+                    if self.peek() == Some(&CalcTok::Comma) {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if !ok_lvalue || self.peek() != Some(&CalcTok::RBracket) {
                     ok_lvalue = false;
                     break;
                 }
                 self.pos += 1;
-                indices.push(idx.as_int().max(0) as usize);
             }
             if ok_lvalue && self.peek() == Some(&CalcTok::Eq) {
                 self.pos += 1;
@@ -979,7 +1101,7 @@ impl<'a> CalcParser<'a> {
             self.pos += 1;
             let rhs = self.parse_mul()?;
             lhs = match op_tok {
-                CalcTok::PlusPlus => Value::Str(lhs.as_str() + &rhs.as_str()),
+                CalcTok::PlusPlus => Value::Str(concat_legacy_strings(&lhs.as_str(), &rhs.as_str())),
                 CalcTok::Plus => {
                     let ln = numeric_value(&lhs);
                     let rn = numeric_value(&rhs);
@@ -1122,15 +1244,22 @@ impl<'a> CalcParser<'a> {
                 let mut val = self.env.get_var(&name);
                 while self.peek() == Some(&CalcTok::LBracket) {
                     self.pos += 1;
-                    let idx = self.parse_or()?.as_int().max(0) as usize;
+                    loop {
+                        let idx = self.parse_or()?.as_int().max(0) as usize;
+                        val = match val {
+                            Value::Array(items) => items.get(idx).cloned().unwrap_or_default(),
+                            _ => Value::Empty,
+                        };
+                        if self.peek() == Some(&CalcTok::Comma) {
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
                     if self.peek() != Some(&CalcTok::RBracket) {
                         return None;
                     }
                     self.pos += 1;
-                    val = match val {
-                        Value::Array(items) => items.get(idx).cloned().unwrap_or_default(),
-                        _ => Value::Empty,
-                    };
                 }
                 Some(val)
             }
@@ -1139,7 +1268,7 @@ impl<'a> CalcParser<'a> {
     }
 }
 
-fn eval_calc_expression(source: &str, env: &mut dyn Env) -> Option<Value> {
+pub(crate) fn eval_calc_expression(source: &str, env: &mut dyn Env) -> Option<Value> {
     let toks = tokenize_calc(source)?;
     if toks.is_empty() {
         return Some(Value::Empty);
@@ -1291,11 +1420,7 @@ fn call_func(f: u8, a: &[Value], raw: &[Param], env: &mut dyn Env) -> Value {
         Func::HANTOZEN => Value::Str(han_to_zen(&s(0))),
         Func::ENCODEDATE => Value::Float(encode_date_delphi(n(0), n(1), n(2))),
         Func::ENCODETIME => Value::Float(encode_time_delphi(n(0), n(1), n(2), n(3))),
-        Func::CHR => Value::Str(
-            char::from_u32(n(0) as u32)
-                .map(String::from)
-                .unwrap_or_default(),
-        ),
+        Func::CHR => Value::Str(chr_legacy_byte(n(0))),
         // Delphi IsDelimiter(Delimiters, S, Index): ¿S[Index] (base 1) está en Delimiters?
         Func::ISDELIMITER => {
             let c = chars(&s(1));
@@ -2129,5 +2254,97 @@ mod tests {
         assert_eq!(eval(&len_expr, &mut env), Value::Int(30));
 
         crate::util::set_text_encoding(prev);
+    }
+
+    #[test]
+    fn calc_parser_handles_multidim_and_nested_comma_subscripts() {
+        let mut env = E(HashMap::new());
+        // party[2, 1] == 3
+        let mut party = Value::Empty;
+        set_nested_array(&mut party, &[2, 1], Value::Int(3));
+        env.0.insert("パーティ管理".into(), party);
+        // table[3, 4] == "グラフィック\\UI\\p1.gal"
+        let mut table = Value::Empty;
+        set_nested_array(
+            &mut table,
+            &[3, 4],
+            Value::Str("グラフィック\\UI\\p1.gal".into()),
+        );
+        // mixed 3D: table[1, 2][3] == "deep"
+        set_nested_array(&mut table, &[1, 2, 3], Value::Str("deep".into()));
+        env.0.insert("戦闘汎用".into(), table);
+
+        assert_eq!(
+            eval_calc_expression("パーティ管理[2, 1]", &mut env),
+            Some(Value::Int(3))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[パーティ管理[2,1],4]", &mut env),
+            Some(Value::Str("グラフィック\\UI\\p1.gal".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1,2][3]", &mut env),
+            Some(Value::Str("deep".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1, 2] = 'ok'", &mut env),
+            Some(Value::Str("ok".into()))
+        );
+        assert_eq!(
+            eval_calc_expression("戦闘汎用[1, 2]", &mut env),
+            Some(Value::Str("ok".into()))
+        );
+    }
+
+    #[test]
+    fn chr_and_combostr_decode_cp932_multibyte_sequences_for_calc() {
+        let mut env = E(HashMap::new());
+        // CP932 bytes for "戦闘_HP[前衛キャラ番号]":
+        // '戦'=[144,237], '闘'=[147,172 (0xAC halfwidth-kana range!)], 'ー'=[129,91 (0x5B ASCII '[')]
+        let bytes = encoding_rs::SHIFT_JIS.encode("戦闘_HP[前衛キャラ番号]").0;
+        let mut rebuilt = Value::Str(String::new());
+        for &b in bytes.as_ref() {
+            let chr_lp = LiveParser {
+                entries: vec![od(
+                    op::FUNC,
+                    "____c",
+                    Some(Func::CHR),
+                    vec![Param::Int(i32::from(b))],
+                )],
+            };
+            let ch = eval(&chr_lp, &mut env);
+            let cat_lp = LiveParser {
+                entries: vec![od(
+                    op::COMBOSTR,
+                    "____r",
+                    None,
+                    vec![Param::Str(rebuilt.as_str()), Param::Str(ch.as_str())],
+                )],
+            };
+            rebuilt = eval(&cat_lp, &mut env);
+        }
+        assert_eq!(rebuilt, Value::Str("戦闘_HP[前衛キャラ番号]".into()));
+
+        // Also test Shift-JIS char with ASCII trail byte ('ー' = 0x81, 0x5B) and standalone halfwidth kana.
+        let dash = concat_legacy_strings(&chr_legacy_byte(0x81), &chr_legacy_byte(0x5b));
+        assert_eq!(dash, "ー");
+        assert_eq!(chr_legacy_byte(0xac), "ｬ");
+
+        // Verify Calc() evaluates the decoded expression against array state.
+        env.0.insert("前衛キャラ番号".into(), Value::Int(1));
+        env.0.insert(
+            "戦闘_HP".into(),
+            Value::Array(vec![Value::Int(0), Value::Int(345)]),
+        );
+        let calc_lp = LiveParser {
+            entries: vec![od(
+                op::FUNC,
+                "r",
+                Some(Func::CALC),
+                vec![Param::Str(format!("@Result = {}", rebuilt.as_str()))],
+            )],
+        };
+        assert_eq!(eval(&calc_lp, &mut env), Value::Int(345));
+        assert_eq!(env.0["@Result"], Value::Int(345));
     }
 }

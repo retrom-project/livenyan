@@ -24,7 +24,7 @@ impl Vm {
             .unwrap_or_default();
         let src_lower = src.to_ascii_lowercase();
         let is_motion_src = src_lower.ends_with(".lcm") || src_lower.ends_with(".lmt");
-        let movie = if kind == CmdType::Cinema || is_motion_src {
+        let movie = if (kind == CmdType::Cinema && !src.is_empty()) || is_motion_src {
             match self.load_lcm_movie(&src) {
                 Ok(Some(movie)) => Some(movie),
                 Ok(None) => {
@@ -132,14 +132,17 @@ impl Vm {
             }
         }
         self.clear_clock(&name);
-        if kind == CmdType::Cinema && movie.is_none() {
+        if kind == CmdType::Cinema && movie.is_none() && !src.is_empty() {
             // Sin pista de imagen LiveCinema compatible, queda el placeholder temporizado.
             let d = props
                 .get(&Prop::DURATION)
                 .map(|v| v.as_f64())
                 .filter(|d| *d > 0.0)
                 .unwrap_or(self.opts.cinema_ms);
-            self.set_cinema_deadline(&name, self.now + if self.skip { 0.0 } else { d });
+            self.set_cinema_deadline(
+                &name,
+                self.now + if self.effective_skip() { 0.0 } else { d },
+            );
             self.warn(
                 "unimpl:cmd Cinema (timed placeholder, no video decode)",
                 "Cinema: video not decoded; timed placeholder",
@@ -257,6 +260,7 @@ impl Vm {
                 .entry(Prop::HEIGHT)
                 .or_insert(Value::Int(movie.height as i64));
         } else if !src.is_empty()
+            && kind != CmdType::CGCaption
             && let Some((w, h)) = self.slider_asset_size(&src)
         {
             props.entry(Prop::ORIGWIDTH).or_insert(Value::Int(w as i64));
@@ -277,7 +281,7 @@ impl Vm {
                 obj.is_cinema_component = true;
             }
         }
-        if kind == CmdType::Caption {
+        if matches!(kind, CmdType::Caption | CmdType::CGCaption) {
             self.sync_caption_metrics(&name);
         }
         // Después de create: ObjDel deja el slot en Gone y watch_anim no

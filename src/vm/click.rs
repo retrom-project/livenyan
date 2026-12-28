@@ -521,13 +521,200 @@ impl Vm {
         );
     }
 
+    fn root_ancestor(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        for _ in 0..64 {
+            let Some(parent) = self
+                .scene
+                .get(&current)
+                .map(|object| object.str(Prop::PARENT))
+            else {
+                break;
+            };
+            if parent.is_empty() || self.scene.get(&parent).is_none() {
+                break;
+            }
+            current = parent;
+        }
+        current
+    }
+
+    fn object_has_mouse_handler(object: &crate::scene::Obj) -> bool {
+        const MOUSE_HANDLER_PROPS: [u8; 6] = [
+            Prop::ONLBTNUP,
+            Prop::ONLBTNDOWN,
+            Prop::ONRBTNUP,
+            Prop::ONRBTNDOWN,
+            Prop::ONSELECT,
+            Prop::ONNOTIFY,
+        ];
+        MOUSE_HANDLER_PROPS.iter().any(|prop| {
+            object
+                .get(*prop)
+                .is_some_and(|value| !value.as_str().trim().is_empty())
+        })
+    }
+
+    fn is_modal_menu_subtree(&self, name: &str) -> bool {
+        let root = self.root_ancestor(name);
+        let active_match = matches!(&self.state, State::Menu { name: menu, .. }
+            if self.scene.get(menu).is_some() && self.root_ancestor(menu) == root);
+        active_match
+            || self.modal_menus.iter().any(|state| {
+                matches!(state, State::Menu { name: menu, .. }
+                    if self.scene.get(menu).is_some() && self.root_ancestor(menu) == root)
+            })
+    }
+
+    /// Returns the z-index in `order` of the topmost visible mouse-opaque `Kind::Box` modal
+    /// shield covering `(x, y)` (e.g. `メニュー背景`, `セーブメモ土台`, `ダイアログ土台`).
+    /// Objects drawn strictly beneath this shield must not receive clicks or right-clicks.
+    fn modal_shield_z_at(
+        &self,
+        order: &[String],
+        x: f64,
+        y: f64,
+        hit: crate::scene::MouseHit,
+    ) -> Option<usize> {
+        order.iter().enumerate().rev().find_map(|(z, name)| {
+            let object = self.scene.get(name)?;
+            if object.kind != Kind::Box
+                || object.ignores_mouse(hit)
+                || !self.scene.effective_visible(object)
+            {
+                return None;
+            }
+            let (width, height) = pointer_box(self, object);
+            let (ox, oy, w, h) = self.scene.placed_rect(object, width, height);
+            (w > 0.0 && h > 0.0 && x >= ox && y >= oy && x < ox + w && y < oy + h).then_some(z)
+        })
+    }
+
+    fn overlay_blocks_message_click(&self, spots: &[HitSpot]) -> bool {
+        let order: Vec<&str> = self
+            .scene
+            .draw_order()
+            .into_iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        let waiting: Vec<(&crate::scene::Obj, usize, String)> = self
+            .scene
+            .live()
+            .filter(|object| {
+                object.kind == Kind::Message
+                    && self.message_box_accepts_click(object)
+                    && object
+                        .play
+                        .as_ref()
+                        .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
+            })
+            .filter_map(|object| {
+                let msg_z = order.iter().position(|&n| n == object.name)?;
+                Some((object, msg_z, self.root_ancestor(&object.name)))
+            })
+            .collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        // Only interactive overlays (mouse handlers, modal menu subtrees, or Box/Menu/Button/
+        // Edit/Slider modal shields) block left-clicking through to advance a waiting Message box.
+        // Plain decorative Kind::Image splashes/CGs without click handlers do NOT block advance.
+        for spot in spots {
+            if spot.ignores {
+                continue;
+            }
+            let Some(object) = self.scene.get(&spot.name) else {
+                continue;
+            };
+            if object.kind == Kind::Message {
+                continue;
+            }
+            let is_blocking_overlay = Self::object_has_mouse_handler(object)
+                || matches!(
+                    object.kind,
+                    Kind::Box | Kind::Menu | Kind::Button | Kind::Edit | Kind::Slider
+                )
+                || self.is_modal_menu_subtree(&object.name);
+            if !is_blocking_overlay {
+                continue;
+            }
+            let Some(spot_z) = order.iter().position(|&n| n == spot.name) else {
+                continue;
+            };
+            let spot_root = self.root_ancestor(&spot.name);
+            if waiting
+                .iter()
+                .all(|(_, msg_z, msg_root)| spot_z > *msg_z && spot_root != *msg_root)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn close_rclick_menu(&mut self, name: &str, x: f64, y: f64, kind: &str) {
+        self.modal_menus
+            .retain(|state| !matches!(state, State::Menu { name: existing, .. } if existing == name));
+        for frame in &mut self.frames {
+            if matches!(&frame.saved_state, Some(State::Menu { name: existing, .. }) if existing == name)
+            {
+                frame.saved_state = Some(State::Running);
+            }
+        }
+        self.scene.set(name, Prop::REVERSE, Value::Bool(true));
+        self.scene.set(name, Prop::VISIBLE, Value::Bool(false));
+        if self.fire(name, Prop::ONCLOSING, vec![]) {
+            if let Some(ev) = self.queue.back_mut() {
+                ev.auto_scrap_sender = true;
+            }
+            self.log_click(x, y, true, name, kind, "ONCLOSING", false, "");
+        } else if self.fire(name, Prop::ONCLOSED, vec![]) {
+            if let Some(ev) = self.queue.back_mut() {
+                ev.auto_scrap_sender = true;
+            }
+            self.log_click(x, y, true, name, kind, "ONCLOSED", false, "");
+        } else {
+            self.log_click(x, y, true, name, kind, "scrap", false, "");
+            self.scrap_component(name);
+            return;
+        }
+        self.reapply_modal_menu();
+    }
+
     /// Clic (izquierdo o derecho) en coordenadas lógicas: manejadores de objeto o avance.
     pub fn click_at(&mut self, x: f64, y: f64, right: bool) {
+        let mouse_hit = if right {
+            crate::scene::MouseHit::Right
+        } else {
+            crate::scene::MouseHit::Left
+        };
+        let order: Vec<String> = self
+            .scene
+            .draw_order()
+            .into_iter()
+            .map(|o| o.name.clone())
+            .collect();
+        let z_index = |name: &str| order.iter().position(|n| n == name).unwrap_or(0);
+        let shield_z = self.modal_shield_z_at(&order, x, y, mouse_hit);
+        let mut shield_blocked = false;
+
         if right {
             let modal_menu = match &self.state {
                 State::Menu { name, .. } => Some(name.clone()),
                 _ => None,
-            };
+            }
+            .filter(|name| {
+                let eligible = self.scene.get(name).is_some_and(|o| {
+                    self.scene.effective_visible(o)
+                        && !o.ignores_mouse(crate::scene::MouseHit::Right)
+                        && o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)
+                });
+                if eligible && shield_z.is_some_and(|sz| z_index(name) < sz) {
+                    shield_blocked = true;
+                    return false;
+                }
+                eligible
+            });
             let menu = modal_menu.or_else(|| {
                 self.scene
                     .draw_order()
@@ -536,23 +723,23 @@ impl Vm {
                     .find(|o| {
                         if o.kind != Kind::Menu
                             || !self.scene.effective_visible(o)
+                            || o.ignores_mouse(crate::scene::MouseHit::Right)
                             || !o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)
                         {
                             return false;
                         }
                         let (width, height) = pointer_box(self, o);
                         let (left, top, width, height) = self.scene.placed_rect(o, width, height);
-                        x >= left && y >= top && x < left + width && y < top + height
+                        let inside = x >= left && y >= top && x < left + width && y < top + height;
+                        if inside && shield_z.is_some_and(|sz| z_index(&o.name) < sz) {
+                            shield_blocked = true;
+                            return false;
+                        }
+                        inside
                     })
-                    .filter(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy))
                     .map(|o| o.name.clone())
             });
-            if let Some(name) = menu
-                && self
-                    .scene
-                    .get(&name)
-                    .is_some_and(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy))
-            {
+            if let Some(name) = menu {
                 if matches!(&self.state, State::Menu { name: active, .. } if active == &name) {
                     self.state = State::Running;
                 }
@@ -562,9 +749,9 @@ impl Vm {
                     .map(|object| object.str(Prop::ONRBTNUP))
                     .unwrap_or_default();
                 let kind = self.object_kind_name(&name);
+                self.mouse_right_click = false;
                 if next.trim().is_empty() {
-                    self.log_click(x, y, true, &name, kind, "scrap", false, "");
-                    self.scrap_component(&name);
+                    self.close_rclick_menu(&name, x, y, kind);
                 } else if self.fire(&name, Prop::ONRBTNUP, vec![]) {
                     self.log_click(
                         x,
@@ -577,14 +764,16 @@ impl Vm {
                         &format!("script={next}"),
                     );
                 } else {
-                    self.log_click(x, y, true, &name, kind, "scrap", false, "");
-                    self.scrap_component(&name);
+                    self.close_rclick_menu(&name, x, y, kind);
                 }
                 return;
             }
-        } else {
-            if self.begin_slider_drag(x, y) {
-                let name = self.slider_focus.clone().unwrap_or_else(|| "slider".into());
+        } else if self.begin_slider_drag(x, y) {
+            let name = self.slider_focus.clone().unwrap_or_else(|| "slider".into());
+            if shield_z.is_some_and(|sz| z_index(&name) < sz) {
+                self.end_slider_drag();
+                shield_blocked = true;
+            } else {
                 let kind = self.object_kind_name(&name);
                 self.log_click(x, y, false, &name, kind, "drag", false, "");
                 return;
@@ -602,29 +791,31 @@ impl Vm {
         };
         let menu_hit = (!right)
             .then(|| self.prevmenu_hit_for_click(x, y))
-            .flatten();
+            .flatten()
+            .filter(|(name, _)| {
+                if shield_z.is_some_and(|sz| z_index(name) < sz) {
+                    shield_blocked = true;
+                    return false;
+                }
+                true
+            });
         let menu_key = menu_hit.as_ref().and_then(|(name, _)| {
             self.scene
                 .get(name)
                 .map(|o| (o.int(Prop::PRIORITY, 0), o.seq))
         });
-        let mouse_hit = if right {
-            crate::scene::MouseHit::Right
-        } else {
-            crate::scene::MouseHit::Left
-        };
         let object_hit = self
             .scene
             .hit_handler_with(x, y, props, mouse_hit, |object| pointer_box(self, object))
+            .filter(|o| {
+                if shield_z.is_some_and(|sz| z_index(&o.name) < sz) {
+                    shield_blocked = true;
+                    return false;
+                }
+                true
+            })
             .map(|o| (o.name.clone(), (o.int(Prop::PRIORITY, 0), o.seq)));
         if !right {
-            let order: Vec<String> = self
-                .scene
-                .draw_order()
-                .into_iter()
-                .map(|o| o.name.clone())
-                .collect();
-            let z_index = |name: &str| order.iter().position(|n| n == name).unwrap_or(0);
             let edit_hit = self
                 .scene
                 .draw_order()
@@ -634,6 +825,7 @@ impl Vm {
                     if o.kind != Kind::Edit
                         || o.ignores_mouse(crate::scene::MouseHit::Left)
                         || !self.scene.effective_visible(o)
+                        || shield_z.is_some_and(|sz| z_index(&o.name) < sz)
                     {
                         return false;
                     }
@@ -688,7 +880,8 @@ impl Vm {
             log::debug!("PrevMenu {n}: selected button {i} group {group}");
             // Grupo distinto de 0: el motor alterna SELECTED antes del ONSELECT
             // (docs/livenovel/option3.html: オート y スキップ son toggles, grupo -1).
-            let selected = if group != 0 {
+            // Los botones de acción momentánea (group == 0) no quedan enclavados como selected.
+            if group != 0 {
                 let name_key = (n.clone(), MenuItemKey::Name(bname.clone()));
                 let next = !self.selected.get(&name_key).copied().unwrap_or(false);
                 if group > 0 {
@@ -706,14 +899,11 @@ impl Vm {
                             .insert((n.clone(), MenuItemKey::Name(name)), false);
                     }
                 }
-                next
-            } else {
-                true
-            };
-            self.selected
-                .insert((n.clone(), MenuItemKey::Index(i as i64)), selected);
-            self.selected
-                .insert((n.clone(), MenuItemKey::Name(bname.clone())), selected);
+                self.selected
+                    .insert((n.clone(), MenuItemKey::Index(i as i64)), next);
+                self.selected
+                    .insert((n.clone(), MenuItemKey::Name(bname.clone())), next);
+            }
             self.assign("@SelStr", Value::Str(bname.clone()));
             let p = vec![Value::Str(bname.clone()), Value::Int(i as i64)];
             let on_select = self
@@ -863,15 +1053,28 @@ impl Vm {
             }
             return;
         }
+        let spots = self.objects_under_pointer(x, y, mouse_hit, props);
+        if shield_blocked {
+            if right {
+                self.mouse_right_click = false;
+            } else {
+                self.mouse_left_click = false;
+            }
+            self.log_unhandled_click(x, y, right, &spots);
+            return;
+        }
+        if !right && self.overlay_blocks_message_click(&spots) {
+            self.mouse_left_click = false;
+            self.log_unhandled_click(x, y, right, &spots);
+            return;
+        }
         if !right && self.idle_handles_page_click() {
-            let spots = self.objects_under_pointer(x, y, mouse_hit, props);
             self.log_unhandled_click(x, y, right, &spots);
             return;
         }
         if !right && self.wants_click() {
             self.mouse_left_click = false;
         }
-        let spots = self.objects_under_pointer(x, y, mouse_hit, props);
         self.log_unhandled_click(x, y, right, &spots);
         if !right {
             self.click();

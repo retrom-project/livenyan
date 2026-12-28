@@ -203,8 +203,8 @@ impl Vm {
         }
     }
 
-    /// Imagen a dibujar. Un ítem deshabilitado se muestra igual
-    /// (`docs/livenovel/selimg.html`, 無効時の画像) y no acepta el ratón.
+    /// Imagen a dibujar. Un ítem deshabilitado sin `無効時の画像` (`src_disabled`)
+    /// no se dibuja (`docs/livenovel/selimg.html`) y no acepta el ratón.
     pub fn prevmenu_button_image<'a>(
         &self,
         menu: &str,
@@ -213,11 +213,7 @@ impl Vm {
         hover: bool,
     ) -> &'a str {
         if !self.prevmenu_item_enabled(menu, index, &button.name) {
-            return if button.src_disabled.is_empty() {
-                button.src.as_str()
-            } else {
-                button.src_disabled.as_str()
-            };
+            return button.src_disabled.as_str();
         }
         if (self.prevmenu_item_selected(menu, index, &button.name) || hover)
             && !button.src_selected.is_empty()
@@ -262,6 +258,9 @@ impl Vm {
     }
 
     pub(crate) fn skip_blocked_by_disabled_menu_item(&self) -> bool {
+        if self.pressed_keys.contains(&17) {
+            return false;
+        }
         self.prevmenus.iter().any(|(menu_name, menu)| {
             let Some(object) = self.scene.get(menu_name) else {
                 return false;
@@ -307,8 +306,38 @@ impl Vm {
         let font_size = renderer.size_for_cell_height(font_height.max(1.0) as f32);
         choices
             .iter()
-            .map(|choice| renderer.measure_text_width(choice, font_size))
+            .map(|choice| renderer.measure_text_width_styled(choice, font_size, font_style))
             .reduce(f32::max)
+    }
+
+    pub(crate) fn menu_border_vertical_inset(&self, props: &HashMap<u8, Value>) -> i64 {
+        let border_height = |prop| {
+            props
+                .get(&prop)
+                .map(Value::as_str)
+                .and_then(|source| menu_image_size(&self.assets, &source))
+                .map(|(_, height)| height as i64)
+                .unwrap_or(0)
+        };
+        let top_inset = [
+            Prop::BORDERSOURCETL,
+            Prop::BORDERSOURCETC,
+            Prop::BORDERSOURCETR,
+        ]
+        .into_iter()
+        .map(border_height)
+        .max()
+        .unwrap_or(0);
+        let bottom_inset = [
+            Prop::BORDERSOURCEBL,
+            Prop::BORDERSOURCEBC,
+            Prop::BORDERSOURCEBR,
+        ]
+        .into_iter()
+        .map(border_height)
+        .max()
+        .unwrap_or(0);
+        top_inset + bottom_inset
     }
 
     pub(crate) fn menu_intrinsic_width(
@@ -431,6 +460,12 @@ impl Vm {
     /// coinciden con el tamaño de su imagen son tamaño y la posición son unk15/unk16; si no,
     /// son la posición (**no confirmado**, H22; los números van a debug).
     pub(crate) fn load_prevmenu(&mut self, name: &str, src: &str) {
+        // Recreating a PrevMenu in place (without a prior ObjDel) must reset stale per-item
+        // visibility/enabled/selection flags from any previous PrevMenu of the same name.
+        self.visible.retain(|(obj, _), _| obj != name);
+        self.enabled.retain(|(obj, _), _| obj != name);
+        self.selected.retain(|(obj, _), _| obj != name);
+        self.checked.retain(|(obj, _), _| obj != name);
         let data = self.assets.data().clone();
         let Some(file) = data.resolve(src, &[".lpm"]) else {
             log::warn!("PrevMenu {name}: {src:?} not found");
@@ -977,6 +1012,29 @@ mod tests {
             vm.prevmenu_button_image("menu", 0, &skip, true),
             "skip-on.gal"
         );
+        // Disabled button with empty src_disabled returns "" (hidden per selimg.html).
+        let locked = PmButton {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            src: "chapter3.gal".into(),
+            src_selected: "chapter3-on.gal".into(),
+            src_disabled: String::new(),
+            name: "second".into(),
+            group: 0,
+        };
+        vm.call_engine(
+            Func::SETENABLED,
+            &[
+                Value::Str("menu".into()),
+                Value::Str("second".into()),
+                Value::Bool(false),
+            ],
+            &[],
+        );
+        assert_eq!(vm.prevmenu_button_image("menu", 1, &locked, true), "");
+        assert_eq!(vm.prevmenu_button_image("menu", 1, &locked, false), "");
     }
 
     #[test]
@@ -1045,5 +1103,50 @@ mod tests {
             Some(&Value::Str("ロードする".into()))
         );
         vm.set_text_hook(None);
+    }
+
+    #[test]
+    fn menu_intrinsic_width_honors_bold_fontstyle() {
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = GameData::open(&path).unwrap();
+        let assets = Arc::new(Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            Options {
+                screen: (950, 720),
+                cinema_ms: 1000.0,
+                text_cps: 30.0,
+                lookahead: 0,
+                trace: false,
+                trace_conds: false,
+                pick: None,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.set_menu_font_override(crate::text::find_font(None, 0));
+        let choices = vec!["01. Save Slot Preview".into()];
+        let regular_props = HashMap::from([
+            (Prop::FONTHEIGHT, Value::Int(18)),
+            (Prop::MARGINX, Value::Int(16)),
+            (Prop::FONTSTYLE, Value::Int(0)),
+        ]);
+        let bold_props = HashMap::from([
+            (Prop::FONTHEIGHT, Value::Int(18)),
+            (Prop::MARGINX, Value::Int(16)),
+            (Prop::FONTSTYLE, Value::Int(1)),
+        ]);
+        let w_regular = vm
+            .menu_intrinsic_width(&regular_props, &choices, 1)
+            .expect("regular width");
+        let w_bold = vm
+            .menu_intrinsic_width(&bold_props, &choices, 1)
+            .expect("bold width");
+        assert!(
+            w_bold >= w_regular + 20.0,
+            "FONTSTYLE=1 bold must widen measured menu width (regular={w_regular}, bold={w_bold})"
+        );
     }
 }

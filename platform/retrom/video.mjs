@@ -489,7 +489,12 @@ export function createVideoManager({
     };
     entry.onVideoError = () => {
       if (closed || entry.disposed) return;
-      finishEntry(entry, new Error(`LIVENYAN_VIDEO_DECODE_ERROR:${entry.output}`));
+      const mediaError = entry.video.error;
+      const details = [];
+      if (mediaError?.code != null) details.push(`code=${mediaError.code}`);
+      if (mediaError?.message) details.push(`message=${mediaError.message}`);
+      const suffix = details.length > 0 ? ` (${details.join(", ")})` : "";
+      finishEntry(entry, new Error(`LIVENYAN_VIDEO_DECODE_ERROR:${entry.output}${suffix}`));
     };
 
     video.addEventListener("loadeddata", entry.onLoadedData);

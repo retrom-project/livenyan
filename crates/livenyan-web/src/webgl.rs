@@ -38,12 +38,16 @@ precision highp float;
 uniform sampler2D u_tex;
 uniform float u_use_tex;
 uniform vec4 u_color;
+uniform float u_brightness;
 in vec2 v_uv;
 out vec4 out_color;
 void main() {
     if (u_use_tex > 0.5) {
         vec4 tex = texture(u_tex, v_uv);
-        out_color = vec4(tex.rgb * u_color.rgb, tex.a * u_color.a);
+        out_color = vec4(
+            clamp(tex.rgb * u_color.rgb + vec3(u_brightness), 0.0, 1.0),
+            tex.a * u_color.a
+        );
     } else {
         out_color = u_color;
     }
@@ -68,7 +72,9 @@ pub struct WebGl2Backend {
     u_rot: WebGlUniformLocation,
     u_use_tex: WebGlUniformLocation,
     u_color: WebGlUniformLocation,
+    u_brightness: WebGlUniformLocation,
     u_tex: WebGlUniformLocation,
+    brightness: f32,
     width: u32,
     height: u32,
     external_videos: HashMap<u32, GlTexture>,
@@ -143,6 +149,9 @@ impl WebGl2Backend {
         let u_color = gl
             .get_uniform_location(&program, "u_color")
             .ok_or("missing u_color")?;
+        let u_brightness = gl
+            .get_uniform_location(&program, "u_brightness")
+            .ok_or("missing u_brightness")?;
         let u_tex = gl
             .get_uniform_location(&program, "u_tex")
             .ok_or("missing u_tex")?;
@@ -166,6 +175,7 @@ impl WebGl2Backend {
 
         gl.use_program(Some(&program));
         gl.uniform1i(Some(&u_tex), 0);
+        gl.uniform1f(Some(&u_brightness), 0.0);
         gl.uniform2f(Some(&u_viewport), w as f32, h as f32);
         gl.viewport(0, 0, w as i32, h as i32);
         gl.pixel_storei(Gl::UNPACK_ALIGNMENT, 1);
@@ -182,7 +192,9 @@ impl WebGl2Backend {
             u_rot,
             u_use_tex,
             u_color,
+            u_brightness,
             u_tex,
+            brightness: 0.0,
             width: w,
             height: h,
             external_videos: HashMap::new(),
@@ -350,6 +362,7 @@ impl WebGl2Backend {
             .uniform2f(Some(&self.u_pivot), pivot_xy[0], pivot_xy[1]);
         self.gl.uniform2f(Some(&self.u_rot), cos_a, sin_a);
         self.gl.uniform1f(Some(&self.u_use_tex), 1.0);
+        self.gl.uniform1f(Some(&self.u_brightness), self.brightness);
         self.gl.uniform4f(
             Some(&self.u_color),
             f32::from(color_mod[0]) / 255.0,
@@ -720,6 +733,14 @@ impl RenderBackend for WebGl2Backend {
                 self.gl.disable(Gl::SCISSOR_TEST);
             }
         }
+    }
+
+    fn set_brightness(&mut self, brightness: f32) {
+        self.brightness = if brightness.is_finite() {
+            brightness.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
     }
 
     fn read_pixels(&mut self, w: u32, h: u32) -> Option<Vec<u8>> {

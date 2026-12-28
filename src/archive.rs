@@ -496,9 +496,30 @@ pub struct GameData {
 }
 
 pub fn normalize(name: &str) -> String {
-    name.replace('/', "\\")
-        .trim_start_matches(".\\")
-        .to_lowercase()
+    let mut collapsed = String::with_capacity(name.len());
+    let mut prev_sep = false;
+    for ch in name.chars() {
+        if ch == '/' || ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+    let mut trimmed = collapsed.as_str();
+    loop {
+        if let Some(rest) = trimmed.strip_prefix(".\\") {
+            trimmed = rest;
+        } else if let Some(rest) = trimmed.strip_prefix('\\') {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    trimmed.to_lowercase()
 }
 
 fn is_retrom_metadata_path(path: &str) -> bool {
@@ -1423,6 +1444,17 @@ mod tests {
         let (_, entries) = parse_directory(&vf_bytes).unwrap();
         crate::util::set_text_encoding(prev);
         assert_eq!(entries[0].name, jp_name);
+    }
+
+    #[test]
+    fn normalize_collapses_repeated_separators_and_leading_slashes() {
+        assert_eq!(
+            normalize("サウンド\\\\SE2\\\\ビュン.ogg"),
+            "サウンド\\se2\\ビュン.ogg"
+        );
+        assert_eq!(normalize("a///b\\\\\\c"), "a\\b\\c");
+        assert_eq!(normalize("\\.\\./dir\\\\file.gal"), "dir\\file.gal");
+        assert_eq!(normalize("..\\parent\\\\file.gal"), "..\\parent\\file.gal");
     }
 }
 

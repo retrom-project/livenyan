@@ -171,7 +171,8 @@ impl Vm {
             wipe,
             super::wipe::WP_WHITE | super::wipe::WP_BLACK | super::wipe::WP_FLASH
         );
-        if t > 0.0 && !self.skip && wipe != 0 && !color_overlay {
+        let effective_skip = self.effective_skip();
+        if t > 0.0 && !effective_skip && wipe != 0 && !color_overlay {
             self.wipe_fade = Some(super::wipe::WipeFade {
                 started_at: self.now,
                 dur_ms: t,
@@ -181,7 +182,7 @@ impl Vm {
         } else {
             self.wipe_fade = None;
         }
-        let defer = t > 0.0 && !self.skip;
+        let defer = t > 0.0 && !effective_skip;
         if defer {
             self.flip_plan = Some(plan);
             self.state = State::WaitUntil {
@@ -216,8 +217,8 @@ impl Vm {
                     | crate::scene::Kind::Movie
             )
         };
+        let keep = self.scene.message_ui_names();
         let mut fresh: Vec<String> = if targets.is_empty() {
-            let keep = self.scene.message_ui_names();
             self.scene
                 .live()
                 .filter(|object| {
@@ -230,13 +231,15 @@ impl Vm {
                 .collect()
         } else {
             self.scene
-                .names()
-                .into_iter()
-                .filter(|name| {
-                    self.scene.born(name) == frame
-                        && !self.scene.was_presented(name)
-                        && (stay || !flip_specified(&self.scene, name, targets))
+                .live()
+                .filter(|object| {
+                    is_visual(object.kind)
+                        && self.scene.born(&object.name) == frame
+                        && !self.scene.was_presented(&object.name)
+                        && !keep.contains(&object.name)
+                        && (stay || !flip_specified(&self.scene, &object.name, targets))
                 })
+                .map(|object| object.name.clone())
                 .collect()
         };
         // Same-cohort ancestors of freshly created objects (e.g. a menu background
@@ -587,13 +590,17 @@ impl Vm {
         }
         // Fallback line count estimation when no font renderer is loaded
         let mut lines = 1i64;
+        let mut ruby_extra = 0.0f64;
+        let mut line_has_ruby = false;
         let mut cur_w = 0.0f64;
         let step = f64::from(font_h + line_space).max(1.0);
+        let ruby_headroom = (f64::from(font_h) * 0.45).round().max(8.0);
         for item in &items {
             match item {
                 TextItem::Newline => {
                     lines += 1;
                     cur_w = 0.0;
+                    line_has_ruby = false;
                 }
                 TextItem::Char(s) => {
                     let prepared = crate::text::prepare_display_text(s);
@@ -604,19 +611,46 @@ impl Vm {
                         if c == '\n' {
                             lines += 1;
                             cur_w = 0.0;
+                            line_has_ruby = false;
                             continue;
                         }
                         let cw = f64::from(font_h) * super::caption_char_width(c);
                         if cur_w + cw > f64::from(width) && cur_w > 0.0 {
                             lines += 1;
                             cur_w = 0.0;
+                            line_has_ruby = false;
                         }
                         cur_w += cw;
+                    }
+                }
+                TextItem::Ruby { base, ruby } => {
+                    let prepared_base = crate::text::prepare_display_text(base);
+                    let base_w: f64 = prepared_base
+                        .chars()
+                        .filter(|&c| c != '\r' && c != '\n')
+                        .map(|c| f64::from(font_h) * super::caption_char_width(c))
+                        .sum();
+                    let ruby_px = (f64::from(font_h) * 0.43).round().max(8.0);
+                    let ruby_w: f64 = ruby
+                        .chars()
+                        .filter(|&c| c != '\r' && c != '\n')
+                        .map(|c| ruby_px * super::caption_char_width(c))
+                        .sum();
+                    let span_w = base_w.max(ruby_w);
+                    if cur_w + span_w > f64::from(width) && cur_w > 0.0 {
+                        lines += 1;
+                        cur_w = 0.0;
+                        line_has_ruby = false;
+                    }
+                    cur_w += span_w;
+                    if !ruby.is_empty() && !line_has_ruby {
+                        ruby_extra += ruby_headroom;
+                        line_has_ruby = true;
                     }
                 }
                 _ => {}
             }
         }
-        (lines as f64 * step).ceil() as i64
+        (lines as f64 * step + ruby_extra).ceil() as i64
     }
 }

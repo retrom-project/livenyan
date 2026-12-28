@@ -207,6 +207,7 @@ impl Vm {
                 Prop::TEXT
                     | Prop::FONTHEIGHT
                     | Prop::FONTNAME
+                    | Prop::FONTSTYLE
                     | Prop::FONTBORDER
                     | Prop::LINESPACE
                     | Prop::MARGINX
@@ -214,6 +215,14 @@ impl Vm {
                     | Prop::ROWCOUNT
                     | Prop::SCROLLSOURCE
                     | Prop::CHECKSOURCE
+                    | Prop::BORDERSOURCETL
+                    | Prop::BORDERSOURCETC
+                    | Prop::BORDERSOURCETR
+                    | Prop::BORDERSOURCECL
+                    | Prop::BORDERSOURCECR
+                    | Prop::BORDERSOURCEBL
+                    | Prop::BORDERSOURCEBC
+                    | Prop::BORDERSOURCEBR
             ) {
                 self.sync_menu_from_props(obj);
             }
@@ -222,7 +231,15 @@ impl Vm {
             && kind == Kind::Caption
             && matches!(
                 p,
-                Prop::TEXT | Prop::FONTHEIGHT | Prop::FONTSTYLE | Prop::FONTNAME | Prop::LINESPACE
+                Prop::TEXT
+                    | Prop::FONTHEIGHT
+                    | Prop::FONTSTYLE
+                    | Prop::FONTNAME
+                    | Prop::LINESPACE
+                    | Prop::GLYPHWIDTH
+                    | Prop::GLYPHHEIGHT
+                    | Prop::MAPTEXT
+                    | Prop::SOURCE
             )
         {
             self.sync_caption_metrics(obj);
@@ -232,6 +249,9 @@ impl Vm {
         }
         if ok && show {
             self.scene.unmark_back(obj);
+        }
+        if ok && p == Prop::VISIBLE && !self.modal_menus.is_empty() {
+            self.reapply_modal_menu();
         }
         if ok && kind == Kind::Message && clear_text_pause {
             self.cancel_pending_pause_notify(obj);

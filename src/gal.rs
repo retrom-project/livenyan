@@ -483,13 +483,6 @@ fn read_gale_frame(r: &mut Rd, info: &Info, ver: u32, prev: &[Frame]) -> R<Frame
     let hdr_start = r.p;
     r.take(13)?;
     let mut raw_hdr: Vec<u8> = r.d[hdr_start..hdr_start + 13].to_vec();
-    // Bytes 0..4: máscara de transparencia en orden B,G,R (igual que el framebuffer
-    // 24bpp). Layer/GaleX TransColor usa TColor 0x00BBGGRR (R en el byte bajo).
-    // Normalizar aquí para que [`apply_key`] compare RGB de forma uniforme.
-    // **experimento:** btn.gal del novel system (matte RGB 236,94,96; cabecera `60 5e ec`).
-    if raw_hdr.len() >= 3 {
-        raw_hdr.swap(0, 2);
-    }
     let layer_count = r.usize()?;
     if layer_count < 1 {
         return err("invalid frame (no layers)");
@@ -499,6 +492,13 @@ fn read_gale_frame(r: &mut Rd, info: &Info, ver: u32, prev: &[Frame]) -> R<Frame
     let bpp = r.i32()? as u32;
     if ![1, 4, 8, 16, 24, 32].contains(&bpp) {
         return err(format!("unsupported bpp {bpp}"));
+    }
+    // Bytes 0..4: para 16/24/32bpp es máscara de transparencia en orden B,G,R (igual que el
+    // framebuffer 24bpp). Layer/GaleX TransColor usa TColor 0x00BBGGRR (R en el byte bajo).
+    // Para bpp <= 8 (paleta indexada) es un índice 0..255 en el byte 0 y no se debe permutar.
+    // **experimento:** btn.gal del novel system (matte RGB 236,94,96; cabecera `60 5e ec`).
+    if bpp > 8 && raw_hdr.len() >= 3 {
+        raw_hdr.swap(0, 2);
     }
     let mut palette = Vec::new();
     if bpp <= 8 {
@@ -1743,6 +1743,72 @@ mod tests {
         let img = decode(&d).unwrap();
         assert_eq!(img.rgba[3], 0, "matching RGB(218,2,5) matte must become transparent");
         assert_eq!(&img.rgba[4..8], &[0, 112, 192, 255], "foreground pixel must stay opaque");
+    }
+
+    #[test]
+    fn gale106_4bpp_and_8bpp_palette_index_colorkey_is_transparent() {
+        use std::io::Write;
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let base = std::fs::read(dir.join("render2/pic.gal")).unwrap();
+        let hs = u32::from_le_bytes(base[7..11].try_into().unwrap()) as usize;
+
+        let build_paletted = |bpp: u32, key_idx: u8, row_bytes: &[u8]| -> Vec<u8> {
+            let mut hdr = base[11..11 + hs].to_vec();
+            hdr[0x04..0x08].copy_from_slice(&2u32.to_le_bytes()); // w = 2
+            hdr[0x08..0x0C].copy_from_slice(&1u32.to_le_bytes()); // h = 1
+            hdr[0x0C..0x10].copy_from_slice(&bpp.to_le_bytes()); // bpp
+            hdr[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // 1 frame
+            hdr[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes()); // block_w = 0 (unblocked)
+            hdr[0x20..0x24].copy_from_slice(&0u32.to_le_bytes()); // block_h = 0
+
+            let mut f = Vec::new();
+            f.extend(0u32.to_le_bytes()); // empty frame name
+            // raw_hdr[0..4] = palette index key_idx in LE u32, remaining 9 bytes zero
+            f.extend([key_idx, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            f.extend(1u32.to_le_bytes()); // layer_count = 1
+            f.extend(2u32.to_le_bytes()); // w = 2
+            f.extend(1u32.to_le_bytes()); // h = 1
+            f.extend(bpp.to_le_bytes());
+            // Palette: index 0 = white (B=255,G=255,R=255,0), index 1 = black (0,0,0,0), rest black
+            let pal_entries = 1usize << bpp;
+            for i in 0..pal_entries {
+                if i == 0 {
+                    f.extend([255u8, 255, 255, 0]);
+                } else {
+                    f.extend([0u8, 0, 0, 0]);
+                }
+            }
+            // Layer header: left=0, top=0, visible=1, trans=-1, alpha=255, alpha_on=0, name=""
+            f.extend(0i32.to_le_bytes());
+            f.extend(0i32.to_le_bytes());
+            f.push(1);
+            f.extend((-1i32).to_le_bytes());
+            f.extend(255i32.to_le_bytes());
+            f.push(0);
+            f.extend(0u32.to_le_bytes());
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            z.write_all(row_bytes).unwrap();
+            let z = z.finish().unwrap();
+            f.extend((z.len() as u32).to_le_bytes());
+            f.extend(&z);
+            f.extend(0u32.to_le_bytes()); // no alpha
+
+            let mut d = b"Gale106".to_vec();
+            d.extend((hs as u32).to_le_bytes());
+            d.extend(&hdr);
+            d.extend(&f);
+            d
+        };
+
+        // 4bpp: pixel 0 = index 0 (high nibble), pixel 1 = index 1 (low nibble); 4-byte aligned stride.
+        let img4 = decode(&build_paletted(4, 1, &[0x01, 0x00, 0x00, 0x00])).unwrap();
+        assert_eq!(&img4.rgba[0..4], &[255, 255, 255, 255], "4bpp foreground index 0 stays opaque");
+        assert_eq!(img4.rgba[7], 0, "4bpp keyed palette index 1 must be transparent");
+
+        // 8bpp: pixel 0 = index 0, pixel 1 = index 1; 4-byte aligned stride.
+        let img8 = decode(&build_paletted(8, 1, &[0x00, 0x01, 0x00, 0x00])).unwrap();
+        assert_eq!(&img8.rgba[0..4], &[255, 255, 255, 255], "8bpp foreground index 0 stays opaque");
+        assert_eq!(img8.rgba[7], 0, "8bpp keyed palette index 1 must be transparent");
     }
 
     #[test]

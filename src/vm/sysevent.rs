@@ -1,5 +1,4 @@
-use super::{Event, Vm, resolve_system_sound, volume_gain};
-use crate::assets::IMAGE_EXTS;
+use super::{Event, Vm, resolve_system_cg, resolve_system_sound, volume_gain};
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
 use crate::scene::{Kind, Motion};
@@ -44,7 +43,56 @@ fn cg_priority(name: &str, args: &[String]) -> Option<i64> {
     None
 }
 
+/// Returns `true` when `system_text_event` delegates `name` to the message box's `ONNOTIFY`
+/// handler (`イベント.lsb`). Delegated events must receive raw unexpanded arguments because
+/// LiveNovel's own `■関数.lsb` (`文字列計算`) decodes `#ddd` and `?#ddd` escapes itself.
+pub(super) fn system_event_delegates_to_onnotify(name: &str) -> bool {
+    !matches!(
+        name,
+        "PAUSE"
+            | "TEXTCLEAR"
+            | "WAITPLAY"
+            | "PLAYMOVIE"
+            | "STOPMOVIE"
+            | "CREATECG"
+            | "CHANGECG"
+            | "DELETECG"
+            | "PLAYSND"
+            | "STOPSND"
+            | "TEXTSPD"
+            | "TXSPF"
+            | "TXSPN"
+            | "TXSPS"
+            | "SYSMENUON"
+            | "WAIT"
+            | "OPENURL"
+            | "WALLPAPER"
+            | "WAITFOR"
+            | "QUAKE"
+            | "STOPQUAKE"
+            | "QUAKESTOP"
+            | "CHGVOL"
+            | ""
+    )
+}
+
 impl Vm {
+    fn load_system_cg_movie(&self, src: &str) -> Result<Option<(String, crate::lcm::Movie)>, String> {
+        if let Some(movie) = self.load_lcm_movie(src)? {
+            return Ok(Some((src.to_string(), movie)));
+        }
+        let trimmed = src.trim_start_matches(['\\', '/']);
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("グラフィック\\")
+            && !trimmed.starts_with("グラフィック/")
+        {
+            let prefixed = format!("グラフィック\\{trimmed}");
+            if let Some(movie) = self.load_lcm_movie(&prefixed)? {
+                return Ok(Some((prefixed, movie)));
+            }
+        }
+        Ok(None)
+    }
     /// Nombre del componente que el sistema LiveNovel usa para `{PLAYMOVIE archivo.wmv}`.
     const TEXT_MOVIE: &'static str = "ムービー";
 
@@ -192,18 +240,20 @@ impl Vm {
 
     /// Eventos de sistema de LiveNovel incrustados en el texto ({CREATECG ...} etc.).
     /// CREATECG/CHANGECG crean imágenes y películas LiveCinema; otros eventos se registran.
-    /// Argumentos observados de CREATECG: [nombre, fuente ("$RRGGBB" = color sólido), efecto,
+    /// Argumentos observados de CREATECG: [nombre, fuente ("$BBGGRR" = color sólido TColor), efecto,
     /// "#n", alineación H (L/C/R), alineación V (T/C/B), ?, ?, tiempo ms, ?, ?, "", ?, ?, ?, alfa].
     /// Solo nombre, fuente, alineación y alfa se usan; el resto **sin verificar** (H7).
     pub(crate) fn system_text_event(&mut self, boxname: &str, name: &str, args: &[String]) {
         log::debug!("system text event on {boxname}: {name} args {args:?}");
         match name {
             "PAUSE" => {
-                if let Some(playback) = self.play_mut(boxname) {
-                    playback.waiting_click = true;
-                }
-                if let Some(obj) = self.scene.get_mut(boxname) {
-                    obj.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
+                if !self.effective_skip() {
+                    if let Some(playback) = self.play_mut(boxname) {
+                        playback.waiting_click = true;
+                    }
+                    if let Some(obj) = self.scene.get_mut(boxname) {
+                        obj.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
+                    }
                 }
                 // El ImgNew del cursor lee CARETX/CARETY en ONNOTIFY.
                 self.sync_message_text_prop(boxname);
@@ -265,7 +315,9 @@ impl Vm {
                 }
                 // Solo si el objeto es nuevo (sin LEFT/TOP aún).
                 self.apply_playmovie_placement(&target, args);
-                if args.get(4).is_some_and(|mode| mode == "WAIT") && !self.skip && !self.opts.trace
+                if args.get(4).is_some_and(|mode| mode == "WAIT")
+                    && !self.effective_skip()
+                    && !self.opts.trace
                 {
                     let deadline = self.now + 3_600_000.0;
                     if let Some(playback) = self.play_mut(boxname) {
@@ -302,11 +354,15 @@ impl Vm {
                     .and_then(|h| u32::from_str_radix(h, 16).ok());
                 // Posiciones: CREATECG [0]=nombre [1]=fuente/$color [2]=efecto (NORMAL/WAIT...)
                 // [3]=#capa [4]=alin. H [5]=alin. V [8]=tiempo ms [15]=alfa (solo forma de 16 args).
-                // CHANGECG [0]=nombre [1]=fuente/$color [2]=efecto [4]=tiempo ms.
+                // CHANGECG [0]=nombre [1]=fuente/$color [2]=efecto [4]=tiempo ms [11]=alfa (forma de 12 args).
                 // El resto **sin verificar** (H7): no se usa.
                 let num = |i: usize| args.get(i).and_then(|a| a.trim().parse::<f64>().ok());
                 let alpha = if name == "CREATECG" && args.len() >= 16 {
                     num(15)
+                        .filter(|a| (0.0..=255.0).contains(a))
+                        .map(|a| a as i64)
+                } else if name == "CHANGECG" && args.len() >= 12 {
+                    num(11)
                         .filter(|a| (0.0..=255.0).contains(a))
                         .map(|a| a as i64)
                 } else {
@@ -315,7 +371,7 @@ impl Vm {
                 let time = if name == "CREATECG" { num(8) } else { num(4) }
                     .unwrap_or(0.0)
                     .max(0.0);
-                let time = if self.skip || self.opts.trace {
+                let time = if self.effective_skip() || self.opts.trace {
                     0.0
                 } else {
                     time
@@ -341,8 +397,13 @@ impl Vm {
                 {
                     match color {
                         Some(c) => {
-                            let tc = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-                            self.scene.set(&obj, Prop::COLOR, Value::Int(tc as i64));
+                            self.scene.set(&obj, Prop::COLOR, Value::Int(c as i64));
+                            if let Some(a) = alpha {
+                                self.scene
+                                    .motions
+                                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                            }
                         }
                         None => {
                             let (sw, sh) = (self.opts.screen.0 as i64, self.opts.screen.1 as i64);
@@ -369,11 +430,17 @@ impl Vm {
                                     }
                                 }
                             };
-                            match self.load_lcm_movie(src) {
-                                Ok(Some(movie)) => {
+                            match self.load_system_cg_movie(src) {
+                                Ok(Some((movie_src, movie))) => {
                                     let (mw, mh) = (movie.width as i64, movie.height as i64);
-                                    self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
+                                    self.scene.set(&obj, Prop::SOURCE, Value::Str(movie_src));
                                     realign_cg(self, mw, mh);
+                                    if let Some(a) = alpha {
+                                        self.scene
+                                            .motions
+                                            .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                        self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                                    }
                                     self.start_lcm_movie(&obj, movie);
                                     log::debug!(
                                         "CHANGECG {obj:?}: started LiveCinema image timeline"
@@ -387,26 +454,64 @@ impl Vm {
                                 Ok(None) => {}
                             }
                             self.clear_clock(&obj);
-                            if let Some(r) = self.assets.data().resolve(src, IMAGE_EXTS) {
-                                self.assets.request(&r);
+                            let resolved = resolve_system_cg(self.assets.data(), src);
+                            let effective_src = resolved.as_deref().unwrap_or(src);
+                            if let Some(r) = &resolved {
+                                self.assets.request(r);
                             }
-                            self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
-                            if let Some((iw, ih)) = self.slider_asset_size(src) {
+                            self.scene
+                                .set(&obj, Prop::SOURCE, Value::Str(effective_src.to_string()));
+                            if let Some((iw, ih)) = self.slider_asset_size(effective_src) {
                                 realign_cg(self, iw as i64, ih as i64);
                             }
-                            self.watch_anim(&obj, src);
+                            if let Some(a) = alpha {
+                                self.scene
+                                    .motions
+                                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
+                                self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
+                            }
+                            self.watch_anim(&obj, effective_src);
                         }
                     }
                     log::debug!("CHANGECG {obj:?} -> {src:?}");
                     return;
                 }
                 // CHANGECG que cambia de imagen a color (o al revés): se recrea el objeto y se
-                // conserva su posición/prioridad/padre; el fundido va sobre el nuevo.
+                // conserva su posición/prioridad/padre/alineación; el fundido va sobre el nuevo.
+                let prev_kind = self.scene.get(&obj).map(|o| o.kind);
+                let prev_alpha = if name == "CHANGECG" {
+                    self.scene
+                        .motions
+                        .iter()
+                        .rev()
+                        .find(|m| m.obj == obj && m.prop == Prop::ALPHA)
+                        .map(|m| m.to.round() as i64)
+                        .or_else(|| {
+                            self.scene
+                                .get(&obj)
+                                .and_then(|o| o.get(Prop::ALPHA))
+                                .map(Value::as_int)
+                        })
+                } else {
+                    None
+                };
+                let keep_props: &[u8] = if name == "CHANGECG" {
+                    &[
+                        Prop::PRIORITY,
+                        Prop::PARENT,
+                        Prop::LEFT,
+                        Prop::TOP,
+                        Prop::TAG,
+                        Prop::IGNOREMOUSE,
+                    ]
+                } else {
+                    &[Prop::PRIORITY, Prop::PARENT]
+                };
                 let keep: Vec<(u8, Value)> = self
                     .scene
                     .get(&obj)
                     .map(|o| {
-                        [Prop::PRIORITY, Prop::PARENT]
+                        keep_props
                             .iter()
                             .filter_map(|p| o.get(*p).map(|v| (*p, v.clone())))
                             .collect()
@@ -416,10 +521,13 @@ impl Vm {
                 let mut props: HashMap<u8, Value> = HashMap::new();
                 props.insert(Prop::NAME, Value::Str(obj.clone()));
                 props.extend(keep);
+                // Native LiveNovel CREATECG creates ImgNew/Cinema/BoxNew with IGNOREMOUSE=1,
+                // and CHANGECG preserves the prior IGNOREMOUSE (defaulting to 1).
+                props.entry(Prop::IGNOREMOUSE).or_insert(Value::Int(1));
                 if let Some(priority) = cg_priority(name, args) {
                     props.insert(Prop::PRIORITY, Value::Int(priority));
                 }
-                let target_alpha = alpha.unwrap_or(255);
+                let target_alpha = alpha.or(prev_alpha).unwrap_or(255).clamp(0, 255);
                 props.insert(
                     Prop::ALPHA,
                     Value::Int(if time > 0.0 { 0 } else { target_alpha }),
@@ -427,25 +535,40 @@ impl Vm {
                 let mut movie = None;
                 let kind = match color {
                     Some(c) => {
-                        let tc = ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF);
-                        props.insert(Prop::COLOR, Value::Int(tc as i64));
+                        props.insert(Prop::COLOR, Value::Int(c as i64));
+                        props.insert(Prop::LEFT, Value::Int(0));
+                        props.insert(Prop::TOP, Value::Int(0));
                         props.insert(Prop::WIDTH, Value::Int(sw));
                         props.insert(Prop::HEIGHT, Value::Int(sh));
+                        if name == "CREATECG" {
+                            let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                            let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
+                            props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
+                        }
                         Kind::Box
                     }
                     None => {
-                        movie = match self.load_lcm_movie(src) {
-                            Ok(movie) => movie,
+                        let mut movie_src: Option<String> = None;
+                        movie = match self.load_system_cg_movie(src) {
+                            Ok(Some((resolved_movie_src, movie))) => {
+                                movie_src = Some(resolved_movie_src);
+                                Some(movie)
+                            }
+                            Ok(None) => None,
                             Err(e) => {
                                 log::warn!("{name} {obj:?}: cannot load movie: {e}");
                                 None
                             }
                         };
-                        let resolved = self.assets.data().resolve(src, IMAGE_EXTS);
+                        let resolved = resolve_system_cg(self.assets.data(), src);
+                        let effective_src = movie_src
+                            .as_deref()
+                            .or(resolved.as_deref())
+                            .unwrap_or(src);
                         let size = movie
                             .as_ref()
                             .map(|m| (m.width, m.height))
-                            .or_else(|| self.slider_asset_size(src));
+                            .or_else(|| self.slider_asset_size(effective_src));
                         if movie.is_none()
                             && let Some(r) = &resolved
                         {
@@ -457,18 +580,49 @@ impl Vm {
                             log::warn!("{name}: image not found: {src:?}");
                         }
                         let (iw, ih) = size.map(|(w, h)| (w as i64, h as i64)).unwrap_or((sw, sh));
-                        let x = cg_position(args.get(4), sw, iw, "C", "R");
-                        let y = cg_position(args.get(5), sh, ih, "C", "B");
-                        let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
-                        let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
-                        props.insert(Prop::SOURCE, Value::Str(src.clone()));
+                        let (x, y) = if name == "CREATECG" {
+                            let x = cg_position(args.get(4), sw, iw, "C", "R");
+                            let y = cg_position(args.get(5), sh, ih, "C", "B");
+                            let ax = args.get(4).map(|s| s.trim()).unwrap_or("L");
+                            let ay = args.get(5).map(|s| s.trim()).unwrap_or("T");
+                            props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
+                            (x, y)
+                        } else {
+                            let prev_left = props.get(&Prop::LEFT).map(Value::as_int).unwrap_or(0);
+                            let prev_top = props.get(&Prop::TOP).map(Value::as_int).unwrap_or(0);
+                            let align_tag = props
+                                .get(&Prop::TAG)
+                                .map(Value::as_str)
+                                .unwrap_or_default();
+                            if let Some((ax, ay)) = align_tag.split_once(',') {
+                                let ax = ax.trim();
+                                let ay = ay.trim();
+                                let x = if matches!(ax, "L" | "C" | "R") {
+                                    cg_position(Some(&ax.to_string()), sw, iw, "C", "R")
+                                } else if prev_kind == Some(Kind::Box) {
+                                    ax.parse::<i64>().unwrap_or(prev_left)
+                                } else {
+                                    prev_left
+                                };
+                                let y = if matches!(ay, "T" | "C" | "B") {
+                                    cg_position(Some(&ay.to_string()), sh, ih, "C", "B")
+                                } else if prev_kind == Some(Kind::Box) {
+                                    ay.parse::<i64>().unwrap_or(prev_top)
+                                } else {
+                                    prev_top
+                                };
+                                (x, y)
+                            } else {
+                                (prev_left, prev_top)
+                            }
+                        };
+                        props.insert(Prop::SOURCE, Value::Str(effective_src.to_string()));
                         props.insert(Prop::LEFT, Value::Int(x));
                         props.insert(Prop::TOP, Value::Int(y));
                         props.insert(Prop::ORIGWIDTH, Value::Int(iw));
                         props.insert(Prop::ORIGHEIGHT, Value::Int(ih));
                         props.insert(Prop::WIDTH, Value::Int(iw));
                         props.insert(Prop::HEIGHT, Value::Int(ih));
-                        props.insert(Prop::TAG, Value::Str(format!("{ax},{ay}")));
                         Kind::Image
                     }
                 };
@@ -490,6 +644,9 @@ impl Vm {
                     o.is_cinema_component = true;
                     o.layer_type = crate::scene::LayerType::Cinema as u8;
                 }
+                self.scene
+                    .motions
+                    .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
                 if time > 0.0 {
                     self.scene.add_motion(Motion {
                         name: None,
@@ -595,7 +752,7 @@ impl Vm {
                             repeat,
                         });
                         self.start_sound_clock(channel, Some(file), gain, repeat, false);
-                        if wait_mode && !self.skip && !self.opts.trace {
+                        if wait_mode && !self.effective_skip() && !self.opts.trace {
                             let deadline = self.now + 3_600_000.0;
                             if let Some(playback) = self.play_mut(boxname) {
                                 playback.wait_for = Some((channel.clone(), deadline));
@@ -721,7 +878,7 @@ impl Vm {
                     .unwrap_or(true);
                 let now = self.now;
                 if ms > 0.0
-                    && !(self.opts.trace || (self.skip && skippable))
+                    && !(self.opts.trace || (self.effective_skip() && skippable))
                     && let Some(p) = self.play_mut(boxname)
                 {
                     p.next = now + ms;
@@ -853,11 +1010,12 @@ impl Vm {
                 let mut params = vec![Value::Str(name.to_string())];
                 params.extend(args.iter().cloned().map(Value::Str));
                 if !self.fire(boxname, Prop::ONNOTIFY, params)
-                    && let Some(target) = args.first().filter(|t| !t.is_empty())
+                    && let Some(raw_target) = args.first().filter(|t| !t.is_empty())
                 {
+                    let target = self.expand_system_event_arg(raw_target);
                     let pause = name == "PAUSEMEDIA";
-                    self.apply_set_prop(target, Prop::PAUSED, Value::Bool(pause));
-                    self.apply_set_prop(target, Prop::ANIPAUSED, Value::Bool(pause));
+                    self.apply_set_prop(&target, Prop::PAUSED, Value::Bool(pause));
+                    self.apply_set_prop(&target, Prop::ANIPAUSED, Value::Bool(pause));
                 }
             }
             "MOTION" | "NAMELABEL" | "FACE" | "CGCHARNEW" | "CGCHARCHG" => {

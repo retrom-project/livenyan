@@ -904,21 +904,46 @@ fn prevmenu_click_updates_the_selected_string_system_variable() {
     vm.prevmenus.insert(
         "scene-menu".into(),
         PrevMenu {
-            buttons: vec![PmButton {
-                x: 0,
-                y: 0,
-                w: 40,
-                h: 40,
-                src: String::new(),
-                src_selected: String::new(),
-                src_disabled: String::new(),
-                name: "scene-a".into(),
-                group: 0,
-            }],
+            buttons: vec![
+                PmButton {
+                    x: 0,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "save1.gal".into(),
+                    src_selected: "save3.gal".into(),
+                    src_disabled: String::new(),
+                    name: "scene-a".into(),
+                    group: 0,
+                },
+                PmButton {
+                    x: 50,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "radio1.gal".into(),
+                    src_selected: "radio3.gal".into(),
+                    src_disabled: String::new(),
+                    name: "radio-a".into(),
+                    group: 1,
+                },
+                PmButton {
+                    x: 100,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "radio2.gal".into(),
+                    src_selected: "radio4.gal".into(),
+                    src_disabled: String::new(),
+                    name: "radio-b".into(),
+                    group: 1,
+                },
+            ],
             hover: None,
         },
     );
 
+    // Momentary button (group == 0): sets @SelStr without latching GETSELECTED.
     vm.click_at(10.0, 10.0, false);
 
     assert_eq!(vm.lookup("@SelStr"), Some(&Value::Str("scene-a".into())));
@@ -931,16 +956,43 @@ fn prevmenu_click_updates_the_selected_string_system_variable() {
             ],
             &[],
         ),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::GETSELECTED,
+            &[Value::Str("scene-menu".into()), Value::Str("0".into())],
+            &[],
+        ),
+        Some(Value::Bool(false))
+    );
+    assert!(!vm.prevmenu_item_selected("scene-menu", 0, "scene-a"));
+
+    // Radio button (group > 0): latches selected and clears siblings in the same group.
+    vm.click_at(60.0, 10.0, false);
+    assert_eq!(vm.lookup("@SelStr"), Some(&Value::Str("radio-a".into())));
+    assert_eq!(
+        vm.call_engine(
+            Func::GETSELECTED,
+            &[
+                Value::Str("scene-menu".into()),
+                Value::Str("radio-a".into()),
+            ],
+            &[],
+        ),
         Some(Value::Bool(true))
     );
     assert_eq!(
         vm.call_engine(
             Func::GETSELECTED,
-            &[Value::Str("scene-menu".into()), Value::Str("0".into()),],
+            &[Value::Str("scene-menu".into()), Value::Str("1".into())],
             &[],
         ),
         Some(Value::Bool(true))
     );
+    vm.click_at(110.0, 10.0, false);
+    assert!(!vm.prevmenu_item_selected("scene-menu", 1, "radio-a"));
+    assert!(vm.prevmenu_item_selected("scene-menu", 2, "radio-b"));
 }
 
 #[test]
@@ -1274,6 +1326,7 @@ fn menu_select_runs_ahead_of_a_queued_play_end() {
         prop: Prop::ONPLAYEND,
         script: "ゲームメイン.lsb".into(),
         params: vec![],
+        auto_scrap_sender: false,
     });
     vm.choose(0);
     vm.dispatch_events();
@@ -1469,6 +1522,7 @@ fn applies_catalog_translation_to_static_textins() {
                 .iter()
                 .map(|item| match item {
                     TextItem::Char(character) => character.as_str(),
+                    TextItem::Ruby { base, .. } => base.as_str(),
                     TextItem::Newline => "\n",
                     TextItem::Image { .. } | TextItem::Style(_) => "",
                 })
@@ -1526,6 +1580,7 @@ fn translates_selected_menu_values_when_inserted_into_text() {
         .iter()
         .map(|item| match item {
             TextItem::Char(character) => character.as_str(),
+            TextItem::Ruby { base, .. } => base.as_str(),
             TextItem::Newline => "\n",
             TextItem::Image { .. } | TextItem::Style(_) => "",
         })
@@ -4559,4 +4614,1414 @@ fn prop_motion_preserves_floats_honors_paused_and_plusxy_angle_clip_mapimg() {
             && e.prop == Prop::ONMAPOUT
             && e.params == vec![Value::Str("zoneA".into()), Value::Int(0)]
     }));
+}
+
+#[test]
+fn changecg_box_to_image_preserves_tag_alignment_and_alpha_without_parsing_fade_ms_as_left() {
+    let mut vm = fixture_vm();
+    // CREATECG solid black Box with C, B alignment and 500ms fade.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "背景".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "0".into(),
+            "19".into(),
+            "500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+        ],
+    );
+    let box_obj = vm.scene.get("背景").expect("initial Box created");
+    assert_eq!(box_obj.kind, Kind::Box);
+    assert_eq!(box_obj.int(Prop::LEFT, -1), 0);
+    assert_eq!(box_obj.int(Prop::TOP, -1), 0);
+    assert_eq!(box_obj.str(Prop::TAG), "C,B");
+
+    // CHANGECG Box -> Image with 500ms fade duration at args[4] (no alpha arg).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\CG\\031.gal".into(),
+            "NORMAL".into(),
+            "19".into(),
+            "500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+        ],
+    );
+    let img_obj = vm.scene.get("背景").expect("recreated Image");
+    assert_eq!(img_obj.kind, Kind::Image);
+    assert_eq!(img_obj.int(Prop::LEFT, -1), 0, "args[4]=500 is fade ms, not LEFT");
+    assert_eq!(img_obj.int(Prop::TOP, -1), 0);
+    assert_eq!(img_obj.str(Prop::TAG), "C,B");
+    let fade_motion = vm
+        .scene
+        .motions
+        .iter()
+        .find(|m| m.obj == "背景" && m.prop == Prop::ALPHA)
+        .expect("500ms alpha fade motion");
+    assert_eq!(fade_motion.to, 255.0);
+
+    // CHANGECG Image -> Box -> Image with 1500ms fade duration at args[4] and explicit args[11] alpha.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "$000000".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+        ],
+    );
+    assert_eq!(vm.scene.get("背景").unwrap().kind, Kind::Box);
+    assert_eq!(vm.scene.get("背景").unwrap().str(Prop::TAG), "C,B");
+
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\暗闇.gal".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "1500".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "200".into(),
+        ],
+    );
+    let img2 = vm.scene.get("背景").expect("recreated Image 2");
+    assert_eq!(img2.kind, Kind::Image);
+    assert_eq!(img2.int(Prop::LEFT, -1), 0, "args[4]=1500 must not shift LEFT");
+    assert_eq!(img2.int(Prop::TOP, -1), 0);
+    assert_eq!(img2.str(Prop::TAG), "C,B");
+    let fade2 = vm
+        .scene
+        .motions
+        .iter()
+        .find(|m| m.obj == "背景" && m.prop == Prop::ALPHA)
+        .expect("1500ms alpha fade motion");
+    assert_eq!(fade2.to, 200.0);
+
+    // Same-kind CHANGECG (Image -> Image) honors args[11] alpha as well.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "背景".into(),
+            "グラフィック\\暗闇2.gal".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "128".into(),
+        ],
+    );
+    assert_eq!(vm.scene.get("背景").unwrap().int(Prop::ALPHA, -1), 128);
+    assert_eq!(vm.scene.get("背景").unwrap().int(Prop::LEFT, -1), 0);
+}
+
+#[test]
+fn createcg_and_changecg_parse_bbggrr_tcolor_without_swapping_rb() {
+    let mut vm = fixture_vm();
+    // Delphi TColor $1C407B -> B=0x1C, G=0x40, R=0x7B (warm sepia amber).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "msk".into(),
+            "$1C407B".into(),
+            "NORMAL".into(),
+            "#1".into(),
+            "C".into(),
+            "B".into(),
+            "500".into(),
+            "".into(),
+            "0".into(),
+            "0".into(),
+            "0".into(),
+            "".into(),
+            "1".into(),
+            "0".into(),
+            "0".into(),
+            "100".into(),
+        ],
+    );
+    let msk = vm.scene.get("msk").expect("msk box");
+    assert_eq!(msk.int(Prop::ALPHA, -1), 100);
+    assert_eq!(
+        crate::text::tcolor(msk.int(Prop::COLOR, 0), 255),
+        [0x7B, 0x40, 0x1C, 255]
+    );
+
+    // Box -> Box CHANGECG fast path also preserves $BBGGRR without swapping R/B.
+    vm.system_text_event(
+        "メッセージボックス",
+        "CHANGECG",
+        &[
+            "msk".into(),
+            "$1B2F5C".into(),
+            "NORMAL".into(),
+            "1".into(),
+            "0".into(),
+        ],
+    );
+    let msk = vm.scene.get("msk").expect("msk updated");
+    assert_eq!(
+        crate::text::tcolor(msk.int(Prop::COLOR, 0), 255),
+        [0x5C, 0x2F, 0x1B, 255]
+    );
+}
+
+#[test]
+fn expand_system_event_arg_evaluates_nested_2d_array_expression() {
+    let mut vm = fixture_vm();
+    // パーティ管理[2, 1] = 3
+    let mut party_row2 = vec![Value::Empty; 2];
+    party_row2[1] = Value::Int(3);
+    let mut party = vec![Value::Empty; 3];
+    party[2] = Value::Array(party_row2);
+    vm.assign("パーティ管理", Value::Array(party));
+
+    // 戦闘汎用[3, 4] = "グラフィック\\UI\\status_p1.gal"
+    let mut row3 = vec![Value::Empty; 5];
+    row3[4] = Value::Str("グラフィック\\UI\\status_p1.gal".into());
+    let mut table = vec![Value::Empty; 4];
+    table[3] = Value::Array(row3);
+    vm.assign("戦闘汎用", Value::Array(table));
+
+    assert_eq!(
+        vm.expand_system_event_arg("?戦闘汎用[パーティ管理[2,1],4]"),
+        "グラフィック\\UI\\status_p1.gal"
+    );
+    // Undefined variable in ? expression resolves to empty string, not raw expr text.
+    assert_eq!(vm.expand_system_event_arg("?未定義配列[0,0]"), "");
+}
+
+#[test]
+fn empty_cinema_source_produces_no_warning_or_placeholder_deadline() {
+    use crate::lsb::{Command, Field, LiveParser, OpeData, Param, op};
+
+    let mut vm = fixture_vm();
+    vm.warned.clear();
+    let str_expr = |s: &str| LiveParser {
+        entries: vec![OpeData {
+            op: op::TO,
+            name: "____arg".into(),
+            func: None,
+            operands: vec![Param::Str(s.into())],
+        }],
+    };
+    let cmd = Command {
+        kind: CmdType::Cinema as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 1,
+        fields: vec![(
+            "components",
+            Field::Props(vec![
+                (Prop::NAME, str_expr("サムネイル1")),
+                (Prop::SOURCE, str_expr("")),
+            ]),
+        )],
+    };
+    vm.step_obj_new(CmdType::Cinema, &cmd);
+    assert!(
+        vm.scene.get("サムネイル1").is_some(),
+        "empty Cinema container should still be created"
+    );
+    assert!(
+        vm.warned.is_empty(),
+        "empty Cinema source must produce 0 warnings, got {:?}",
+        vm.warned
+    );
+    assert!(
+        !vm.effect_busy("サムネイル1"),
+        "empty Cinema must not arm a timed placeholder deadline"
+    );
+}
+
+#[test]
+fn rclickscrap_menu_fires_onclosing_and_onclosed_and_auto_scraps_on_return() {
+    let mut vm = fixture_vm();
+    // 1) RCLICKSCRAP=true with empty ONRBTNUP and non-empty ONCLOSED (like システムオプションメニュー).
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::ONCLOSED, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["オプション1".into()],
+        values: vec!["オプション1".into()],
+        var: String::new(),
+    });
+
+    vm.click_at(-1.0, -1.0, true);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "システムオプションメニュー" && ev.prop == Prop::ONCLOSED),
+        "RCLICKSCRAP must queue ONCLOSED when ONRBTNUP and ONCLOSING are empty"
+    );
+    assert!(
+        !vm.scene
+            .get("システムオプションメニュー")
+            .unwrap()
+            .visible()
+    );
+    vm.dispatch_events();
+    let frame = vm.frames.last().expect("ONCLOSED frame");
+    assert_eq!(frame.event_prop, Some(Prop::ONCLOSED));
+    assert!(frame.auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    assert!(
+        vm.scene.get("システムオプションメニュー").is_none(),
+        "submenu must be scrapped after ONCLOSED returns"
+    );
+
+    // 2) RCLICKSCRAP=true with BOTH ONCLOSING and ONCLOSED chains ONCLOSING -> ONCLOSED -> scrap.
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::ONCLOSING, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONCLOSED, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["01".into()],
+        values: vec!["01".into()],
+        var: String::new(),
+    });
+
+    vm.click_at(-1.0, -1.0, true);
+    vm.dispatch_events();
+    assert_eq!(vm.frames.last().unwrap().event_prop, Some(Prop::ONCLOSING));
+    assert!(vm.frames.last().unwrap().auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    // ONCLOSING queued ONCLOSED and deferred scrap until ONCLOSED returns.
+    assert!(vm.scene.get("セーブメニュー").is_some());
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブメニュー" && ev.prop == Prop::ONCLOSED)
+    );
+    vm.dispatch_events();
+    assert_eq!(vm.frames.last().unwrap().event_prop, Some(Prop::ONCLOSED));
+    assert!(vm.frames.last().unwrap().auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    assert!(vm.scene.get("セーブメニュー").is_none());
+}
+
+#[test]
+fn hidden_modal_menu_survives_submenu_and_restores_on_visible_true() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "システムメニュー",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムメニュー".into(),
+        choices: vec!["セーブ".into(), "オプション".into()],
+        values: vec!["セーブ".into(), "オプション".into()],
+        var: String::new(),
+    });
+    assert_eq!(
+        vm.modal_menu().map(|(n, _)| n),
+        Some("システムメニュー".into())
+    );
+
+    // Hiding parent menu while entering シナリオ回想 or オプション must NOT evict it from modal_menus.
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(false)));
+    assert!(matches!(vm.state, State::Running));
+    assert!(vm.modal_menu().is_none());
+    assert_eq!(vm.modal_menus.len(), 1);
+
+    // Open submenu on top, then close submenu and unhide parent menu.
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["音量".into()],
+        values: vec!["音量".into()],
+        var: String::new(),
+    });
+    assert_eq!(
+        vm.modal_menu().map(|(n, _)| n),
+        Some("システムオプションメニュー".into())
+    );
+
+    // Right-click closes submenu; parent is still hidden until SetProp(VISIBLE, true).
+    vm.click_at(-1.0, -1.0, true);
+    assert!(vm.scene.get("システムオプションメニュー").is_none());
+    assert!(vm.modal_menu().is_none());
+
+    // Restoring parent visibility immediately restores State::Menu and modal_menu().
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(true)));
+    assert_eq!(
+        vm.modal_menu(),
+        Some((
+            "システムメニュー".into(),
+            vec!["セーブ".into(), "オプション".into()]
+        ))
+    );
+    assert!(matches!(
+        &vm.state,
+        State::Menu { name, .. } if name == "システムメニュー"
+    ));
+
+    // Explicit MenuClose removes it from modal_menus permanently even if AUTOSCRAP=false.
+    let close_cmd = Command {
+        kind: CmdType::MenuClose as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![("Target", crate::lsb::Field::Expr(literal(Param::Str("システムメニュー".into()))))],
+    };
+    vm.step_menu_close(&close_cmd);
+    assert!(vm.modal_menus.is_empty());
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(true)));
+    assert!(vm.modal_menu().is_none());
+}
+
+#[test]
+fn named_flip_ignores_same_cohort_message_ui_and_nonvisual_objects_when_restoring_cabinet() {
+    use crate::lsb::Field;
+
+    let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.create("立A", Kind::Image, HashMap::new());
+    vm.scene.mark_back("背景");
+    vm.scene.mark_back("立A");
+    let save_cab = Command {
+        kind: CmdType::SaveCabinet as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![
+            (
+                "components",
+                Field::Props(vec![(
+                    Prop::NAME,
+                    literal(Param::Str("キャビネット".into())),
+                )]),
+            ),
+            ("Act", Field::Expr(int_expr(1))),
+            ("Targets", Field::Exprs(vec![])),
+        ],
+    };
+    vm.step_cabinet(CmdType::SaveCabinet, &save_cab);
+
+    // System menu cohort: メニュー背景 + message UI subtree + recreated cursor + Sound object.
+    vm.scene.set_cohort(2);
+    vm.scene.create("メニュー背景", Kind::Image, HashMap::new());
+    vm.scene.create("メッセージボックス土台", Kind::Image, HashMap::new());
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([(Prop::PARENT, Value::Str("メッセージボックス土台".into()))]),
+    );
+    vm.scene.create(
+        "メッセージカーソル",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str("メッセージボックス土台".into()))]),
+    );
+    vm.scene.create(
+        "click_se",
+        Kind::Other(CmdType::Sound as u8),
+        HashMap::new(),
+    );
+
+    let load_cab = Command {
+        kind: CmdType::LoadCabinet as u8,
+        ..save_cab
+    };
+    vm.step_cabinet(CmdType::LoadCabinet, &load_cab);
+    assert!(vm.scene.on_back("背景"));
+    assert!(vm.scene.on_back("立A"));
+
+    let flip = flip_command(0, 0, true, 1, &["メニュー背景"]);
+    vm.step_flip(&flip);
+
+    assert!(vm.scene.get("メニュー背景").is_none());
+    assert!(
+        vm.scene.get("背景").is_some() && !vm.scene.on_back("背景"),
+        "背景 must be restored to front surface, not wiped by same-cohort メッセージカーソル or Sound"
+    );
+    assert!(
+        vm.scene.get("立A").is_some() && !vm.scene.on_back("立A"),
+        "立A must be restored to front surface"
+    );
+}
+
+#[test]
+fn left_click_on_visible_overlay_above_message_box_does_not_advance_dialogue() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(0)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(420)),
+            (Prop::WIDTH, Value::Int(760)),
+            (Prop::HEIGHT, Value::Int(160)),
+            (Prop::PRIORITY, Value::Int(1000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    // Visible IGNOREMOUSE=0 system overlay above メッセージボックス (no left-click handler).
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 500.0, false);
+    assert!(
+        vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "left-click on メニュー背景 overlay must NOT fall through to advance dialogue"
+    );
+    assert_eq!(vm.system_var("@LClick"), Some(Value::Bool(false)));
+
+    // Once overlay is removed, clicking 背景 (lower priority than メッセージボックス) advances normally.
+    vm.scrap_component("メニュー背景");
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 100.0, false);
+    assert!(
+        !vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "clicking lower-priority background must still advance dialogue"
+    );
+}
+
+#[test]
+fn ctrl_skip_advances_unread_text_despite_disabled_hud_skip_and_respects_ctrl_skip_flag() {
+    let mut vm = fixture_vm();
+    // Read-only HUD PrevMenu with disabled スキップ button (simulating unread dialogue 既読==0).
+    vm.scene.create(
+        "メッセージボックスコントロール",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.prevmenus.insert(
+        "メッセージボックスコントロール".into(),
+        PrevMenu {
+            buttons: vec![PmButton {
+                x: 0,
+                y: 0,
+                w: 40,
+                h: 20,
+                src: "skip.gal".into(),
+                src_selected: "skip_on.gal".into(),
+                src_disabled: "skip_off.gal".into(),
+                name: "スキップ".into(),
+                group: -1,
+            }],
+            hover: None,
+        },
+    );
+    vm.call_engine(
+        Func::SETENABLED,
+        &[
+            Value::Str("メッセージボックスコントロール".into()),
+            Value::Str("スキップ".into()),
+            Value::Bool(false),
+        ],
+        &[],
+    );
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONIDLE, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+            Pending::Click,
+            Pending::Text {
+                items: vec![TextItem::Char("C".into())],
+                already_read: false,
+            },
+        ],
+    );
+
+    // 1) Holding physical Control (VK_CONTROL=17) keeps vm.skip == true and does NOT pre-latch TEXTPAUSED.
+    vm.set_key_push(17, true);
+    vm.skip = true;
+    vm.update(100.0, 0);
+    assert!(
+        vm.skip,
+        "physical Control skip must not be cleared by disabled read-only HUD スキップ button"
+    );
+    assert!(
+        !vm.get_prop("msg", Prop::TEXTPAUSED).truthy(),
+        "PAUSE must not pre-latch TEXTPAUSED=true while Ctrl-skip is active"
+    );
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.event_prop),
+        Some(Prop::ONNOTIFY),
+        "ONNOTIFY(PAUSE) should dispatch"
+    );
+    // Simulate LiveNovel イベント.lsb #1 early Exit when @KeyPush[17] is true (no cursor, no TEXTPAUSED).
+    vm.do_return(Value::Empty);
+    assert!(
+        vm.play_of("msg").is_some_and(|p| !p.waiting_click),
+        "early-exited ONNOTIFY(PAUSE) under Ctrl-skip must not deadlock in waiting_click"
+    );
+    // Next update advances past Pending::Pause and Pending::Click to reach "ABC".
+    vm.queue.clear();
+    vm.update(200.0, 0);
+    assert_eq!(vm.scene.get("msg").unwrap().str(Prop::TEXT), "ABC");
+
+    // 2) ONIDLE still fires while typing when Control is held.
+    while vm.frames.last().is_some_and(|f| f.saved_state.is_some()) {
+        vm.do_return(Value::Empty);
+    }
+    vm.opts.text_cps = 1.0; // slow typing if not skipped
+    vm.assign("CTRLスキップON", Value::Int(0));
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("X".into()), TextItem::Char("Y".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("Z".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.queue.clear();
+    vm.now = 400.0;
+    vm.update_plays(); // emits 1 char ("X"), still typing ("Y" remaining)
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONIDLE),
+        "ONIDLE must fire while typing when Control (@KeyPush[17]) is held"
+    );
+
+    // 3) CTRLスキップON = 0 blocks Ctrl-skip at Pending::Pause.
+    vm.queue.clear();
+    vm.update(2500.0, 0);
+    assert!(
+        vm.play_of("msg").is_some_and(|p| p.waiting_click),
+        "CTRLスキップON=0 must stop Ctrl-skip at Pending::Pause"
+    );
+    assert!(vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert_eq!(vm.scene.get("msg").unwrap().str(Prop::TEXT), "XY");
+}
+
+#[test]
+fn idle_scope3_clock_ticks_do_not_churn_statussavedata_until_flush_or_exit() {
+    use std::sync::{Arc as StdArc, Mutex};
+
+    let _guard = crate::save::SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let writes: StdArc<Mutex<Vec<String>>> = StdArc::new(Mutex::new(Vec::new()));
+    let writes_cb = writes.clone();
+    crate::save::install_virtual_save_store(
+        Vec::new(),
+        Some(Box::new(move |path, _| {
+            writes_cb.lock().unwrap().push(path.to_string());
+        })),
+    );
+
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("プレイ時間".into(), 3);
+    vm.frames.clear();
+    vm.state = State::Running;
+
+    // Simulate 1-minute idle play-time clock incrementing scope-3 globals across 5s+ intervals.
+    for tick in 1..=12 {
+        vm.assign("プレイ時間", Value::Int(tick * 5));
+        vm.update((tick * 5000) as f64, 0);
+    }
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "idle scope-3 clock ticks must NOT flush statussavedata every 5s"
+    );
+    assert!(vm.status_dirty);
+
+    // Explicit flush (used by pause / export / dispose) persists global/statussavedata immediately.
+    vm.flush_status();
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        ["global/statussavedata"]
+    );
+    assert!(!vm.status_dirty);
+
+    // Further scope-3 change flushes automatically when the VM reaches State::Ended (exit).
+    vm.assign("プレイ時間", Value::Int(999));
+    vm.state = State::Ended;
+    vm.update(65_000.0, 0);
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        ["global/statussavedata", "global/statussavedata"]
+    );
+    assert!(!vm.status_dirty);
+
+    crate::save::clear_virtual_save_store();
+}
+
+#[test]
+fn plain_image_overlay_and_createcg_allow_left_click_advance_while_modal_backdrop_blocks() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(400)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(200)),
+            (Prop::PRIORITY, Value::Int(500)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    // 1. CREATECG must create CG overlays with IGNOREMOUSE=1 (matching native LiveNovel イベント.lsb).
+    vm.system_text_event(
+        "メッセージボックス",
+        "CREATECG",
+        &[
+            "logo".into(),
+            "000000".into(),
+            "".into(),
+            "0".into(),
+            "L".into(),
+            "T".into(),
+            "255".into(),
+            "1000".into(),
+        ],
+    );
+    assert_eq!(
+        vm.scene.get("logo").and_then(|o| o.get(Prop::IGNOREMOUSE)),
+        Some(&Value::Int(1)),
+        "CREATECG must default IGNOREMOUSE=1"
+    );
+
+    // 2. Plain handlerless Kind::Image with IGNOREMOUSE=0 above a waiting Message box STILL allows left-click advance.
+    vm.scene.create(
+        "splash_cg",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(900)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 300.0, false);
+    assert!(
+        !vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "plain handlerless IGNOREMOUSE=0 Kind::Image above waiting Message must still allow left-click advance"
+    );
+
+    // 3. Active modal backdrop (Kind::Box IGNOREMOUSE=0) above Message STILL blocks left-click advance (D4).
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("C".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("D".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 200.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 500.0, false);
+    assert!(
+        vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "Kind::Box modal backdrop above waiting Message must block left-click advance"
+    );
+}
+
+#[test]
+fn modal_dialog_box_shield_blocks_rclick_and_lclick_leak_to_suspended_menu_and_backdrop() {
+    let mut vm = fixture_vm();
+    // Underlying system menu backdrop with ONRBTNDOWN (PRIORITY=10000)
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    // Suspended save menu (RCLICKSCRAP=1, IGNOREMOUSE=1) child of メニュー背景
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("メニュー背景".into())),
+            (Prop::LEFT, Value::Int(100)),
+            (Prop::TOP, Value::Int(100)),
+            (Prop::WIDTH, Value::Int(400)),
+            (Prop::HEIGHT, Value::Int(300)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(1)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["1. --".into()],
+        values: vec!["1. --".into()],
+        var: "選択値".into(),
+    });
+    // Underlying gameplay PrevMenu (PRIORITY=500)
+    vm.scene.create(
+        "下層メニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::PRIORITY, Value::Int(500)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONSELECT, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.prevmenus.insert(
+        "下層メニュー".into(),
+        PrevMenu {
+            buttons: vec![PmButton {
+                x: 10,
+                y: 10,
+                w: 100,
+                h: 40,
+                src: "b.gal".into(),
+                src_selected: String::new(),
+                src_disabled: String::new(),
+                name: "btn".into(),
+                group: 0,
+            }],
+            hover: None,
+        },
+    );
+    // Modal save-confirm shield above everything (PRIORITY=10999, IGNOREMOUSE=0, no handlers)
+    vm.scene.create(
+        "セーブメモ土台",
+        Kind::Box,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10999)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+        ]),
+    );
+    // Child OK button of セーブメモ土台
+    vm.scene.create(
+        "セーブメモOK",
+        Kind::Button,
+        HashMap::from([
+            (Prop::PARENT, Value::Str("セーブメモ土台".into())),
+            (Prop::LEFT, Value::Int(300)),
+            (Prop::TOP, Value::Int(350)),
+            (Prop::WIDTH, Value::Int(80)),
+            (Prop::HEIGHT, Value::Int(30)),
+            (Prop::PRIORITY, Value::Int(1)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONLBTNUP, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+
+    // 1. Right-clicking outside dialog must NOT close セーブメニュー and must NOT trigger メニュー背景 ONRBTNDOWN!
+    vm.queue.clear();
+    vm.set_mouse_button(true, true);
+    vm.click_at(50.0, 50.0, true);
+    assert!(
+        vm.scene.get("セーブメニュー").is_some_and(|o| o.visible()),
+        "right-click over セーブメモ土台 must NOT scrap suspended セーブメニュー"
+    );
+    assert!(
+        vm.queue.is_empty(),
+        "right-click over セーブメモ土台 must NOT tunnel to メニュー背景 ONRBTNDOWN"
+    );
+    assert_eq!(
+        vm.system_var("@RClick"),
+        Some(Value::Bool(false)),
+        "blocked right-click must clear @RClick"
+    );
+
+    // 2. Left-clicking over underlying PrevMenu position (50, 25) must NOT hit 下層メニュー!
+    vm.set_mouse_button(false, true);
+    vm.click_at(50.0, 25.0, false);
+    assert!(
+        vm.queue.is_empty(),
+        "left-click over セーブメモ土台 must NOT tunnel to underlying PrevMenu"
+    );
+
+    // 3. Left-clicking child セーブメモOK button (340, 365) MUST still dispatch!
+    vm.set_mouse_button(false, true);
+    vm.click_at(340.0, 365.0, false);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブメモOK" && ev.prop == Prop::ONLBTNUP),
+        "child button above セーブメモ土台 must still receive clicks"
+    );
+}
+
+#[test]
+fn createcg_resolves_graphic_prefix_fallback_and_delegated_cgcharnew_preserves_raw_hashes() {
+    use crate::archive::{GameData, VfArchive, write_vf_archive};
+
+    let vf = write_vf_archive(&[("グラフィック\\UI\\battle\\card.gal", b"GAL_PLACEHOLDER")]).unwrap();
+    let archive =
+        VfArchive::open_source(std::path::PathBuf::from("mem.dat"), Arc::new(vf), |_| None)
+            .unwrap();
+    let data = GameData::from_vf(archive);
+    assert_eq!(
+        super::resolve_system_cg(&data, "UI\\battle\\card.gal").as_deref(),
+        Some("グラフィック\\UI\\battle\\card.gal"),
+        "resolve_system_cg must fall back to グラフィック\\ prefix when direct resolve misses"
+    );
+    assert_eq!(
+        super::resolve_system_cg(&data, "グラフィック\\UI\\battle\\card.gal").as_deref(),
+        Some("グラフィック\\UI\\battle\\card.gal")
+    );
+
+    // Delegated CGCHARNEW must keep raw #ddd CP932 escapes untouched for イベント.lsb -> ■関数.lsb!
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("イベント.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![Pending::Notify(
+            "\x01CGCHARNEW\r\nP_HP\r\nP_HP土台\r\nR\r\nC\r\n1000\r\nL\r\n2\r\n#144#237\r\n1\r\nUI\\gamo12_1.gal\r\n12\r\n17\r\n0123456789+-"
+                .into(),
+        )],
+    );
+    vm.update_plays();
+    let ev = vm
+        .queue
+        .iter()
+        .find(|e| {
+            e.prop == Prop::ONNOTIFY && e.params.first().map(Value::as_str).as_deref() == Some("CGCHARNEW")
+        })
+        .expect("CGCHARNEW must enqueue ONNOTIFY");
+    assert_eq!(
+        ev.params.get(8).map(Value::as_str).as_deref(),
+        Some("#144#237"),
+        "delegated CGCHARNEW must pass raw #ddd argument untouched to ONNOTIFY"
+    );
+}
+
+#[test]
+fn cgcaption_metrics_and_prevmenu_recreation_clear_stale_hidden_items() {
+    let mut vm = fixture_vm();
+
+    // 1. CGCaption computes ORIGWIDTH/ORIGHEIGHT from GLYPHWIDTH/GLYPHHEIGHT/TEXT, NOT sprite sheet size!
+    vm.scene.create(
+        "P_HP",
+        Kind::Caption,
+        HashMap::from([
+            (Prop::SOURCE, Value::Str("グラフィック\\UI\\画像文字\\gamo12_1.gal".into())),
+            (Prop::MAPTEXT, Value::Str("0123456789+-".into())),
+            (Prop::GLYPHWIDTH, Value::Int(12)),
+            (Prop::GLYPHHEIGHT, Value::Int(17)),
+            (Prop::LINESPACE, Value::Int(2)),
+            (Prop::TEXT, Value::Str("345".into())),
+        ]),
+    );
+    vm.scene.get_mut("P_HP").unwrap().layer_type = crate::scene::LayerType::CgLabel as u8;
+    vm.sync_caption_metrics("P_HP");
+    assert_eq!(vm.get_prop("P_HP", Prop::WIDTH), Value::Int(36));
+    assert_eq!(vm.get_prop("P_HP", Prop::HEIGHT), Value::Int(17));
+
+    // Updating TEXT updates ORIGWIDTH/ORIGHEIGHT immediately.
+    vm.apply_set_prop("P_HP", Prop::TEXT, Value::Str("1000\r\n99".into()));
+    assert_eq!(vm.get_prop("P_HP", Prop::WIDTH), Value::Int(48));
+    assert_eq!(vm.get_prop("P_HP", Prop::HEIGHT), Value::Int(36));
+
+    // 2. Recreating a PrevMenu in place (load_prevmenu without ObjDel) clears stale SetVisible(0) flags!
+    vm.scene.create(
+        "選択メニュー",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.call_engine(
+        Func::SETVISIBLE,
+        &[
+            Value::Str("選択メニュー".into()),
+            Value::Str("魔法_ファストグリーン".into()),
+            Value::Int(0),
+        ],
+        &[],
+    );
+    assert!(
+        !vm.prevmenu_item_visible("選択メニュー", 0, "魔法_ファストグリーン"),
+        "item should initially be hidden"
+    );
+    // Calling load_prevmenu for the same PrevMenu name resets stale per-item flags immediately.
+    vm.load_prevmenu("選択メニュー", "nonexistent_placeholder.lpm");
+    assert!(
+        vm.prevmenu_item_visible("選択メニュー", 0, "魔法_ファストグリーン"),
+        "recreating PrevMenu in place must clear stale hidden flags from previous menu phase"
+    );
+}
+
+#[test]
+fn idle_events_fire_for_ui_overlays_during_event_wait_without_message_reentrancy() {
+    let mut vm = fixture_vm();
+    // Simulate an ONLBTNUP handler (like save screen 0000227A.lsb) parked on WaitUntil.
+    vm.state = State::WaitUntil {
+        until: f64::INFINITY,
+        skippable: false,
+    };
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.saved_state = Some(State::Running);
+        frame.event_prop = Some(Prop::ONLBTNUP);
+    }
+    vm.scene.create(
+        "セーブ土台",
+        Kind::Image,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("0000227A.lsc:00002280".into())),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONIDLE, Value::Str("アイドル時.lsb".into())),
+        ]),
+    );
+
+    vm.queue.clear();
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブ土台" && ev.prop == Prop::ONIDLE),
+        "UI overlay ONIDLE (e.g. save-screen marquee scroll) must fire while parent event handler waits"
+    );
+    assert!(
+        !vm.queue
+            .iter()
+            .any(|ev| ev.obj == "メッセージボックス" && ev.prop == Prop::ONIDLE),
+        "underlying Message ONIDLE must NOT fire while a parent event handler is waiting"
+    );
+
+    // When an ONIDLE frame is already active, fire_idle_events must not re-enter.
+    vm.queue.clear();
+    if let Some(frame) = vm.frames.last_mut() {
+        frame.event_prop = Some(Prop::ONIDLE);
+    }
+    vm.fire_idle_events();
+    assert!(
+        vm.queue.is_empty(),
+        "fire_idle_events must not re-enter while an ONIDLE frame is already on the stack"
+    );
+}
+
+#[test]
+fn idle_events_fire_and_run_during_zero_time_cond_wait_respecting_stop_event_and_reentrancy() {
+    let make_script = |stop_event: i32| {
+        Arc::new(Lsb {
+            name: "ゲームメイン.lsb".into(),
+            version: 117,
+            flags: 0,
+            command_params: vec![],
+            commands: vec![
+                // pc 0: Wait(Calc: hold, Time: 0, StopEvent: stop_event)
+                Command {
+                    kind: CmdType::Wait as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 1,
+                    fields: vec![
+                        ("Calc", crate::lsb::Field::Expr(var_expr("hold"))),
+                        ("Time", crate::lsb::Field::Expr(int_expr(0))),
+                        ("StopEvent", crate::lsb::Field::Expr(int_expr(stop_event))),
+                    ],
+                },
+                // pc 1: done = 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 2,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::TO,
+                                name: "done".into(),
+                                func: None,
+                                operands: vec![Param::Int(1)],
+                            }],
+                        }),
+                    )],
+                },
+                // pc 2: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 3,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+                // pc 3: Label "IDLE_TICK"
+                Command {
+                    kind: CmdType::Label as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 4,
+                    fields: vec![("Name", crate::lsb::Field::Str("IDLE_TICK".into()))],
+                },
+                // pc 4: idle_ticks = idle_ticks + 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 5,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("idle_ticks".into()), Param::Int(1)],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "idle_ticks".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    )],
+                },
+                // pc 5: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 6,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+                // pc 6: Label "MSG_IDLE"
+                Command {
+                    kind: CmdType::Label as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 7,
+                    fields: vec![("Name", crate::lsb::Field::Str("MSG_IDLE".into()))],
+                },
+                // pc 7: msg_ticks = msg_ticks + 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 8,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("msg_ticks".into()), Param::Int(1)],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "msg_ticks".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    )],
+                },
+                // pc 8: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 9,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+            ],
+        })
+    };
+
+    // 1) Parent ONLBTNUP frame parked on Wait(Calc: hold, Time: 0, StopEvent: 0) in State::Running.
+    let mut vm = fixture_vm();
+    vm.assign("hold", Value::Int(1));
+    vm.assign("idle_ticks", Value::Int(0));
+    vm.assign("msg_ticks", Value::Int(0));
+    let allow_script = make_script(0);
+    vm.frames.push(Frame {
+        script: allow_script.clone(),
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: Some(State::Running),
+        sender: Some("セーブボタン".into()),
+        event_prop: Some(Prop::ONLBTNUP),
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    });
+    vm.scene.create(
+        "セーブ土台",
+        Kind::Image,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (
+                Prop::ONIDLE,
+                Value::Str("ゲームメイン.lsb:IDLE_TICK".into()),
+            ),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (
+                Prop::ONIDLE,
+                Value::Str("ゲームメイン.lsb:MSG_IDLE".into()),
+            ),
+        ]),
+    );
+
+    vm.update(16.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(1)),
+        "visible UI ONIDLE must fire and execute while parent event handler waits on Time=0 StopEvent=0 condition Wait"
+    );
+    assert_eq!(
+        vm.var("msg_ticks"),
+        Some(&Value::Int(0)),
+        "Message ONIDLE must NOT fire while parent event handler is waiting"
+    );
+    assert_eq!(
+        vm.frames.last().map(|f| f.pc),
+        Some(0),
+        "parent ONLBTNUP frame must remain parked at Wait while condition holds"
+    );
+    assert!(vm.var("done").is_none());
+
+    vm.update(32.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "UI ONIDLE must continue firing on subsequent ticks while condition Wait stays active"
+    );
+
+    // 2) StopEvent != 0 must block ONIDLE while parked on the condition Wait.
+    let stop_script = make_script(1);
+    vm.frames.last_mut().unwrap().script = stop_script;
+    vm.frames.last_mut().unwrap().pc = 0;
+    vm.queue.clear();
+    vm.update(48.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "ONIDLE must NOT fire when condition Wait has StopEvent != 0"
+    );
+    assert!(
+        vm.queue.is_empty(),
+        "no ONIDLE should be enqueued when StopEvent != 0"
+    );
+
+    // 3) Re-entrancy guard: when an ONIDLE frame itself is parked on Wait(Time: 0, StopEvent: 0),
+    // neither fire_idle_events nor dispatch_events may re-enter ONIDLE.
+    vm.frames.last_mut().unwrap().script = allow_script;
+    vm.frames.last_mut().unwrap().pc = 0;
+    vm.frames.last_mut().unwrap().event_prop = Some(Prop::ONIDLE);
+    vm.fire("セーブ土台", Prop::ONIDLE, vec![]);
+    vm.update(64.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "ONIDLE must NOT re-enter even when an active ONIDLE frame is parked on Wait(Time: 0, StopEvent: 0)"
+    );
+
+    // 4) Deleting an object purges its stale queued ONIDLE so it cannot run post-delete.
+    vm.scrap_component("セーブ土台");
+    assert!(
+        !vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブ土台" && ev.prop == Prop::ONIDLE),
+        "deleting a component must remove its queued ONIDLE"
+    );
+
+    // 5) Clearing the condition releases the parent Wait cleanly.
+    vm.frames.last_mut().unwrap().event_prop = Some(Prop::ONLBTNUP);
+    vm.assign("hold", Value::Int(0));
+    vm.update(80.0, 256);
+    assert_eq!(
+        vm.var("done"),
+        Some(&Value::Int(1)),
+        "parent event handler must resume once condition Wait turns false"
+    );
 }

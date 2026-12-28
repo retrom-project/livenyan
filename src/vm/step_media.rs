@@ -1,5 +1,8 @@
-use super::{Clock, Event, SoundPlayback, State, VIDEO_EXTS, VideoPlayback, Vm, volume_gain};
-use crate::assets::{Asset, SOUND_EXTS};
+use super::{
+    Clock, Event, SoundPlayback, State, VIDEO_EXTS, VideoPlayback, Vm, resolve_system_sound,
+    volume_gain,
+};
+use crate::assets::Asset;
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
 use crate::lsb::{CmdType, Command};
@@ -33,6 +36,10 @@ impl Vm {
             Some(path) => match self.assets.try_get(path) {
                 Some(Asset::Sound(pcm)) => {
                     let dur = pcm_duration_ms(&pcm);
+                    (Some(now - initial_index_ms.min(dur)), Some(dur))
+                }
+                Some(Asset::Midi(midi)) => {
+                    let dur = midi.duration_ms();
                     (Some(now - initial_index_ms.min(dur)), Some(dur))
                 }
                 Some(Asset::Failed(_)) | Some(_) => (Some(now), Some(0.0)),
@@ -88,32 +95,33 @@ impl Vm {
             .map(|v| v.truthy())
             .unwrap_or(false);
         let detail = format!("ch={ch:?} src={src:?} vol={vol} repeat={repeat}");
-        let resolved = match self.assets.data().resolve(&src, SOUND_EXTS) {
-            Some(file) => {
-                self.assets.request(&file);
-                if !paused {
-                    let effective = if self.sound_on { gain } else { 0.0 };
-                    self.events.push(Event::PlaySound {
-                        channel: ch.clone(),
-                        file: file.clone(),
-                        volume: effective,
-                        repeat,
-                    });
+        let resolved = if src.is_empty() {
+            self.events.push(Event::StopSound {
+                channel: ch.clone(),
+            });
+            props.insert(Prop::PLAYING, Value::Bool(false));
+            None
+        } else {
+            match resolve_system_sound(self.assets.data(), &src) {
+                Some(file) => {
+                    self.assets.request(&file);
+                    if !paused {
+                        let effective = if self.sound_on { gain } else { 0.0 };
+                        self.events.push(Event::PlaySound {
+                            channel: ch.clone(),
+                            file: file.clone(),
+                            volume: effective,
+                            repeat,
+                        });
+                    }
+                    props.insert(Prop::PLAYING, Value::Bool(!paused));
+                    Some(file)
                 }
-                props.insert(Prop::PLAYING, Value::Bool(!paused));
-                Some(file)
-            }
-            None if src.is_empty() => {
-                self.events.push(Event::StopSound {
-                    channel: ch.clone(),
-                });
-                props.insert(Prop::PLAYING, Value::Bool(false));
-                None
-            }
-            None => {
-                self.warn(&format!("snd:{src}"), &format!("sound not found: {src}"));
-                props.insert(Prop::PLAYING, Value::Bool(false));
-                None
+                None => {
+                    self.warn(&format!("snd:{src}"), &format!("sound not found: {src}"));
+                    props.insert(Prop::PLAYING, Value::Bool(false));
+                    None
+                }
             }
         };
         self.clear_clock(&ch);
@@ -130,7 +138,9 @@ impl Vm {
             let src = o.str(Prop::SOURCE);
             let vol = volume_gain(o.int(Prop::VOLUME, 1000) as f64);
             let repeat = o.get(Prop::REPEAT).is_some_and(|v| v.truthy());
-            if let Some(file) = self.assets.data().resolve(&src, SOUND_EXTS) {
+            if !src.is_empty()
+                && let Some(file) = resolve_system_sound(self.assets.data(), &src)
+            {
                 self.assets.request(&file);
                 let effective = if self.sound_on { vol } else { 0.0 };
                 self.events.push(Event::PlaySound {

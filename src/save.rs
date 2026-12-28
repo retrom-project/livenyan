@@ -924,9 +924,11 @@ pub fn load_game(game_dir: &Path, slot: i64) -> io::Result<SaveSlot> {
 }
 
 #[cfg(test)]
+pub(crate) static SAVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    static SAVE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_save_slot_roundtrip() {

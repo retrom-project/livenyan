@@ -22,10 +22,29 @@ pub struct Pcm {
     pub samples: Vec<i16>,
 }
 
+/// Parsed Standard MIDI File (`MThd`) ready for streaming synthesis via `rustysynth`.
+pub struct MidiAsset {
+    pub file: Arc<rustysynth::MidiFile>,
+    pub raw_bytes: usize,
+}
+
+impl MidiAsset {
+    /// Total duration of the MIDI sequence in milliseconds.
+    pub fn duration_ms(&self) -> f64 {
+        let len = self.file.get_length();
+        if len.is_finite() && len > 0.0 {
+            len * 1000.0
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Asset {
     Image(Arc<gal::Image>),
     Sound(Arc<Pcm>),
+    Midi(Arc<MidiAsset>),
     Script(Arc<Lsb>),
     Bytes(Arc<Vec<u8>>),
     Failed(Arc<str>),
@@ -36,6 +55,7 @@ impl Asset {
         match self {
             Asset::Image(i) => i.rgba.len(),
             Asset::Sound(p) => p.samples.len() * 2,
+            Asset::Midi(m) => m.raw_bytes,
             Asset::Script(_) => 64 * 1024,
             Asset::Bytes(b) => b.len(),
             Asset::Failed(_) => 0,
@@ -74,8 +94,10 @@ pub struct Assets {
 }
 
 pub const IMAGE_EXTS: &[&str] = &[".gal", ".png", ".jpg", ".bmp"];
-pub const SOUND_EXTS: &[&str] = &[".ogg", ".wav", ".mp3"];
-pub const ALL_EXTS: &[&str] = &[".gal", ".png", ".jpg", ".bmp", ".ogg", ".wav", ".mp3", ".lsb"];
+pub const SOUND_EXTS: &[&str] = &[".ogg", ".wav", ".mp3", ".mid", ".midi"];
+pub const ALL_EXTS: &[&str] = &[
+    ".gal", ".png", ".jpg", ".bmp", ".ogg", ".wav", ".mp3", ".mid", ".midi", ".lsb",
+];
 
 fn ext(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
@@ -112,6 +134,9 @@ pub fn decode(data: &GameData, name: &str) -> Asset {
             .unwrap_or_else(fail),
         "mp3" => decode_mp3(&raw)
             .map(|p| Asset::Sound(Arc::new(p)))
+            .unwrap_or_else(fail),
+        "mid" | "midi" => decode_midi(&raw)
+            .map(|m| Asset::Midi(Arc::new(m)))
             .unwrap_or_else(fail),
         "lsb" => match Lsb::parse(name, &raw) {
             Ok(l) => Asset::Script(Arc::new(l)),
@@ -243,6 +268,15 @@ fn decode_mp3(d: &[u8]) -> Result<Pcm, String> {
         rate,
         channels,
         samples,
+    })
+}
+
+pub(crate) fn decode_midi(d: &[u8]) -> Result<MidiAsset, String> {
+    let mut cursor = Cursor::new(d);
+    let file = rustysynth::MidiFile::new(&mut cursor).map_err(|e| e.to_string())?;
+    Ok(MidiAsset {
+        file: Arc::new(file),
+        raw_bytes: d.len(),
     })
 }
 
@@ -422,6 +456,11 @@ fn timed_decode(sh: &Shared, name: &str) -> Asset {
             pcm.rate,
             pcm.channels,
             pcm.samples.len()
+        ),
+        Asset::Midi(midi) => log::info!(
+            "load midi {name}: {:.1} ms ({} bytes) in {ms:.1} ms",
+            midi.duration_ms(),
+            midi.raw_bytes
         ),
         Asset::Bytes(bytes) => {
             log::info!("load resource {name}: {} bytes in {ms:.1} ms", bytes.len())

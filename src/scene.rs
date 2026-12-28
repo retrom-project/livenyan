@@ -137,10 +137,12 @@ pub(crate) fn native_menu_size(
     font_height: f64,
     line_space: f64,
     margin_y: i64,
+    border_vertical_inset: i64,
 ) -> (i64, i64) {
     let width = (screen_width as f64 * 0.6).round() as i64;
-    let height =
-        choice_count as i64 * menu_line_height(font_height, line_space) + 2 * margin_y.max(0);
+    let height = choice_count as i64 * menu_line_height(font_height, line_space)
+        + 2 * margin_y.max(0)
+        + border_vertical_inset.max(0);
     (width, height)
 }
 
@@ -176,6 +178,7 @@ pub enum TextItem {
     Newline,
     Image { source: String, align: u8 },
     Style(TextStyle),
+    Ruby { base: String, ruby: String },
 }
 
 /// Elementos pendientes de la reproducción de texto de un objeto de mensaje.
@@ -504,18 +507,32 @@ impl Default for Scene {
     }
 }
 
-/// `docs/livenovel/graphic.html` (画像/タイル, 明るさ): 255 deja el rectángulo
-/// blanco y -255 lo deja negro. 0 no cambia el sprite.
-///
-/// El primer valor es el multiplicador RGB del sprite (0 negro, 255 igual).
-/// El segundo es la capa blanca encima, de 0 a 255.
-pub fn brightness_draw(brightness: i64) -> (u8, u8) {
+/// `docs/livenovel/graphic.html` (画像/タイル, 明るさ): `-255` crushes to black,
+/// `0` leaves pixels unchanged, and `+255` saturates to white via per-channel
+/// subtractive/additive clamping `clamp(rgb + b, 0, 255)` while preserving alpha.
+pub fn brightness_offset(brightness: i64) -> i16 {
+    brightness.clamp(-255, 255) as i16
+}
+
+/// Normalized subtractive/additive brightness offset in `[-1.0, +1.0]` for shader uniforms.
+pub fn brightness_uniform(brightness: i64) -> f32 {
+    f32::from(brightness_offset(brightness)) / 255.0
+}
+
+/// Applies LiveMaker subtractive/additive `BRIGHTNESS` (`-255..=255`) to RGBA8 pixels,
+/// clamping each RGB channel to `0..=255` while preserving alpha unchanged.
+pub fn apply_brightness_rgba(rgba: &[u8], brightness: i16) -> Vec<u8> {
     let b = brightness.clamp(-255, 255);
-    if b >= 0 {
-        ((255 - b) as u8, b as u8)
-    } else {
-        ((255 + b) as u8, 0)
+    let mut out = rgba.to_vec();
+    if b == 0 {
+        return out;
     }
+    for px in out.chunks_exact_mut(4) {
+        px[0] = (i16::from(px[0]) + b).clamp(0, 255) as u8;
+        px[1] = (i16::from(px[1]) + b).clamp(0, 255) as u8;
+        px[2] = (i16::from(px[2]) + b).clamp(0, 255) as u8;
+    }
+    out
 }
 
 /// Tamaño sin zoom para dibujo y clic. Si la propiedad es 0, vale el archivo.
@@ -1618,12 +1635,37 @@ mod tests {
     }
 
     #[test]
-    fn brightness_runs_from_black_to_white() {
-        assert_eq!(brightness_draw(0), (255, 0));
-        assert_eq!(brightness_draw(-255), (0, 0));
-        assert_eq!(brightness_draw(255), (0, 255));
-        assert_eq!(brightness_draw(-128), (127, 0));
-        assert_eq!(brightness_draw(128), (127, 128));
+    fn brightness_subtractive_and_additive_clamps_rgb_and_preserves_alpha() {
+        assert_eq!(brightness_offset(0), 0);
+        assert_eq!(brightness_offset(-255), -255);
+        assert_eq!(brightness_offset(-999), -255);
+        assert_eq!(brightness_offset(255), 255);
+        assert_eq!(brightness_offset(999), 255);
+        assert!((brightness_uniform(-128) - (-128.0 / 255.0)).abs() < 1e-6);
+        assert!((brightness_uniform(128) - (128.0 / 255.0)).abs() < 1e-6);
+
+        // Two pixels: opaque midtone (128, 200, 100, 255) and transparent (64, 64, 64, 0).
+        let src = [128u8, 200, 100, 255, 64, 64, 64, 0];
+        // Subtractive darkening b = -128 crushes values <= 128 to 0 instead of multiplicative gray.
+        assert_eq!(
+            apply_brightness_rgba(&src, -128),
+            vec![0, 72, 0, 255, 0, 0, 0, 0]
+        );
+        // Subtractive darkening b = -180 crushes values <= 180 to 0.
+        assert_eq!(
+            apply_brightness_rgba(&src, -180),
+            vec![0, 20, 0, 255, 0, 0, 0, 0]
+        );
+        // Additive brightening b = +128 adds per channel and clamps at 255 while keeping alpha=0.
+        assert_eq!(
+            apply_brightness_rgba(&src, 128),
+            vec![255, 255, 228, 255, 192, 192, 192, 0]
+        );
+        // Full +255 saturates RGB to 255 without making transparent pixels opaque.
+        assert_eq!(
+            apply_brightness_rgba(&src, 255),
+            vec![255, 255, 255, 255, 255, 255, 255, 0]
+        );
     }
 
     #[test]

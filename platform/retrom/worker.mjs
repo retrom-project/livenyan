@@ -14,6 +14,7 @@ let stopped = false;
 let paused = false;
 let frames = 0;
 let hasUserInput = false;
+let soundfontRequested = false;
 let request = 0;
 let nextTick = 0;
 let syncReaders = [];
@@ -84,6 +85,21 @@ function flushVideoCommands() {
   }
 }
 
+function flushSoundfontRequest() {
+  if (
+    stopped ||
+    soundfontRequested ||
+    !engine ||
+    typeof engine.takeSoundfontRequest !== "function"
+  ) {
+    return;
+  }
+  if (engine.takeSoundfontRequest()) {
+    soundfontRequested = true;
+    post({type: "need-soundfont"});
+  }
+}
+
 function tick(now) {
   if (stopped || paused || !engine) return;
   if (!nextTick || now - nextTick > FRAME_MS * 4) nextTick = now + FRAME_MS;
@@ -91,6 +107,7 @@ function tick(now) {
   try {
     const exited = engine.step(now);
     flushVideoCommands();
+    flushSoundfontRequest();
     const engineFrames = typeof engine.frames === "function" ? engine.frames() : 0;
     frames = engineFrames > frames ? engineFrames : frames + 1;
     post({type: "status", ...store.status(), frames});
@@ -212,6 +229,7 @@ async function start(message) {
 
   const exited = engine.step(performance.now());
   flushVideoCommands();
+  flushSoundfontRequest();
   frames = Math.max(frames + 1, engine.frames());
   post({type: "started", ...store.status(), frames});
   if (exited || engine.exited()) {
@@ -244,6 +262,13 @@ globalThis.onmessage = async (event) => {
           if (kind === 2 || kind === 4 || kind === 6) hasUserInput = true;
           engine.input(...message.values);
           flushVideoCommands();
+          flushSoundfontRequest();
+        }
+        break;
+      case "soundfont":
+        if (!stopped && engine && typeof engine.setSoundfont === "function") {
+          const bytes = message.buffer ? new Uint8Array(message.buffer) : null;
+          engine.setSoundfont(bytes);
         }
         break;
       case "video-frame":
@@ -261,6 +286,7 @@ globalThis.onmessage = async (event) => {
         if (!stopped && engine && typeof engine.notifyVideoEnded === "function") {
           engine.notifyVideoEnded(message.videoId);
           flushVideoCommands();
+          flushSoundfontRequest();
         }
         break;
       case "pause":

@@ -136,6 +136,10 @@ pub trait RenderBackend {
     /// Sets or clears the active scissor clip rectangle in logical coordinates.
     fn set_clip(&mut self, _rect: Option<Rect>) {}
 
+    /// Sets the subtractive/additive brightness offset (`[-1.0, +1.0]`, mapping LiveMaker
+    /// `Prop::BRIGHTNESS` in `[-255, +255]`) applied to subsequent textured blits.
+    fn set_brightness(&mut self, _brightness: f32) {}
+
     /// Blits a host-uploaded external video texture (browser `<video>` frame) at scene layer order.
     #[allow(clippy::too_many_arguments)]
     fn blit_external_video(
