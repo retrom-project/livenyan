@@ -38,6 +38,10 @@ impl Vm {
                     let dur = pcm_duration_ms(&pcm);
                     (Some(now - initial_index_ms.min(dur)), Some(dur))
                 }
+                Some(Asset::Midi(midi)) => {
+                    let dur = midi.duration_ms();
+                    (Some(now - initial_index_ms.min(dur)), Some(dur))
+                }
                 Some(Asset::Failed(_)) | Some(_) => (Some(now), Some(0.0)),
                 None => (None, None),
             },

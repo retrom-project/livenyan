@@ -206,6 +206,15 @@ impl<B: RenderBackend> WebSession<B> {
         self.audio.render(out);
     }
 
+    pub fn take_soundfont_request(&mut self) -> bool {
+        self.audio.take_soundfont_request()
+    }
+
+    pub fn set_soundfont(&mut self, bytes: Option<&[u8]>) {
+        self.audio.set_soundfont(bytes);
+        self.audio.update(&self.assets, self.last_vm_ms);
+    }
+
     pub fn handle_input(&mut self, event: InputEvent) {
         if self.exited {
             return;

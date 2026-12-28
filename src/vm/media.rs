@@ -1202,6 +1202,14 @@ impl Vm {
                             .started_at_ms
                             .get_or_insert(anchor - initial_index_ms.min(dur));
                     }
+                    Some(Asset::Midi(midi)) => {
+                        let dur = midi.duration_ms();
+                        sound.duration_ms = Some(dur);
+                        let anchor = sound.paused_at_ms.unwrap_or(now);
+                        sound
+                            .started_at_ms
+                            .get_or_insert(anchor - initial_index_ms.min(dur));
+                    }
                     Some(Asset::Failed(_)) | Some(_) => {
                         sound.duration_ms = Some(0.0);
                         sound.started_at_ms.get_or_insert(now);

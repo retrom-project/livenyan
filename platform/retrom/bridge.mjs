@@ -22,6 +22,22 @@ export function normalizeTextHook(raw) {
   throw new Error("LIVENYAN_TEXT_HOOK_INVALID");
 }
 
+export function normalizeSoundfont(raw) {
+  if (raw == null) return null;
+  if (
+    raw instanceof ArrayBuffer ||
+    Object.prototype.toString.call(raw) === "[object ArrayBuffer]"
+  ) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw).slice().buffer;
+  }
+  if (ArrayBuffer.isView(raw)) {
+    if (raw.byteLength === 0) return null;
+    return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength).slice().buffer;
+  }
+  throw new Error("LIVENYAN_SOUNDFONT_INVALID");
+}
+
 const SYNC_GROUP_MAX_FILES = 128;
 const SYNC_MAX_GROUPS = 4;
 const FONT_CHUNK_BYTES = 1024 * 1024;
@@ -88,7 +104,15 @@ function syncPriority(path) {
     return 1;
   }
   if (base.endsWith(".gal") || base.endsWith(".png") || base.endsWith(".jpg")) return 2;
-  if (base.endsWith(".ogg") || base.endsWith(".wav") || base.endsWith(".mp3")) return 3;
+  if (
+    base.endsWith(".ogg") ||
+    base.endsWith(".wav") ||
+    base.endsWith(".mp3") ||
+    base.endsWith(".mid") ||
+    base.endsWith(".midi")
+  ) {
+    return 3;
+  }
   return 4;
 }
 
@@ -198,6 +222,7 @@ export async function create(options) {
   let nextId = 0;
   let frames = 0;
   let closing;
+  let soundfontHandled = false;
   let status = {progress: false, revision: "0", changed: false};
   let size = {width: canvas.width || 800, height: canvas.height || 600};
   let untransferredPorts = [];
@@ -305,6 +330,32 @@ export async function create(options) {
           if (video && Array.isArray(message.commands)) {
             for (const cmd of message.commands) video.handleCommand(cmd);
           }
+        } else if (message.type === "need-soundfont") {
+          if (soundfontHandled) return;
+          soundfontHandled = true;
+          void (async () => {
+            try {
+              let raw = null;
+              if (typeof options.loadSoundfont === "function") {
+                raw = await options.loadSoundfont();
+              } else if (typeof options.soundfontURL === "string" && options.soundfontURL) {
+                const response = await fetch(options.soundfontURL);
+                if (!response.ok) throw new Error("LIVENYAN_SOUNDFONT_LOAD_FAILED");
+                raw = await response.arrayBuffer();
+              }
+              if (stopped) return;
+              const buffer = normalizeSoundfont(raw);
+              if (buffer) {
+                worker.postMessage({type: "soundfont", buffer}, [buffer]);
+              } else {
+                worker.postMessage({type: "soundfont", buffer: null});
+              }
+            } catch (error) {
+              if (stopped) return;
+              console.warn("livenyan soundfont:", error);
+              worker.postMessage({type: "soundfont", buffer: null});
+            }
+          })();
         } else if (message.type === "failure") {
           failure(new Error(message.error));
         } else if (message.type === "exit") {
