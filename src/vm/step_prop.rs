@@ -233,6 +233,9 @@ impl Vm {
         if ok && show {
             self.scene.unmark_back(obj);
         }
+        if ok && p == Prop::VISIBLE && !self.modal_menus.is_empty() {
+            self.reapply_modal_menu();
+        }
         if ok && kind == Kind::Message && clear_text_pause {
             self.cancel_pending_pause_notify(obj);
         }

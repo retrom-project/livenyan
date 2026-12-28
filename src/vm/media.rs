@@ -463,7 +463,7 @@ impl Vm {
     /// Avanza la reproducción de texto de todos los objetos de mensaje.
     pub(crate) fn update_plays(&mut self) {
         let cps_of = |vm: &Self, name: &str| -> f64 {
-            if vm.skip {
+            if vm.effective_skip() {
                 return f64::INFINITY;
             }
             // script.html `<TEXTSPD TIME>`: ms/carácter (ABSOLUTE ignora la opción).
@@ -510,7 +510,7 @@ impl Vm {
             let waiting_obj = self.play_of(&n).and_then(|p| p.wait_for.clone());
             if let Some((o, deadline)) = waiting_obj {
                 let busy = self.effect_busy(&o);
-                if busy && self.now < deadline && !self.skip {
+                if busy && self.now < deadline && !self.effective_skip() {
                     self.play_debug(&n, &format!("waiting-for-effect on {o:?}"));
                     continue;
                 }
@@ -579,8 +579,9 @@ impl Vm {
                 if p.next > self.now + 1.0 && p.pos >= p.cur.len() {
                     break; // espera temporizada (WAIT de efecto con tiempo)
                 }
+                let skipping = self.effective_skip();
                 if p.waiting_click {
-                    if shown && (self.skip || instant) {
+                    if shown && (skipping || instant) {
                         p.waiting_click = false;
                         released_pause = true;
                         if text_paused
@@ -592,9 +593,15 @@ impl Vm {
                         break;
                     }
                 } else if text_paused {
-                    // Hold text playback while ONNOTIFY handlers (MESON/MESOFF/TEXTPAUSE)
-                    // have explicitly paused this message box via Prop::TEXTPAUSED = 1.
-                    break;
+                    if shown && skipping {
+                        if let Some(o) = self.scene.get_mut(&n) {
+                            o.props.insert(Prop::TEXTPAUSED, Value::Bool(false));
+                        }
+                    } else {
+                        // Hold text playback while ONNOTIFY handlers (MESON/MESOFF/TEXTPAUSE)
+                        // have explicitly paused this message box via Prop::TEXTPAUSED = 1.
+                        break;
+                    }
                 }
                 if p.pos < p.cur.len() {
                     let start = p.pos;
@@ -656,7 +663,9 @@ impl Vm {
                     }
                     Some(Pending::Pause) => {
                         p.last_tag = "pause".into();
-                        p.waiting_click = true;
+                        if !skipping {
+                            p.waiting_click = true;
+                        }
                         pause_break = true;
                         break;
                     }
@@ -714,7 +723,9 @@ impl Vm {
                 self.fire(&n, Prop::ONPLAYEND, vec![]);
             } else if pause_break {
                 self.sync_message_text_prop(&n);
-                if let Some(o) = self.scene.get_mut(&n) {
+                if !self.effective_skip()
+                    && let Some(o) = self.scene.get_mut(&n)
+                {
                     o.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
                 }
                 self.fire(&n, Prop::ONNOTIFY, vec![Value::Str("PAUSE".into())]);
@@ -915,7 +926,7 @@ impl Vm {
                 start += dt;
             }
             let mut el = self.now - start;
-            if self.skip && !repeat {
+            if self.effective_skip() && !repeat {
                 el = total;
             }
             let done = !repeat && el >= total;
@@ -970,6 +981,7 @@ impl Vm {
             });
             let mut frame_props = None;
             let mut finished_now = false;
+            let effective_skip = self.effective_skip();
             if let Some(Clock::Cinema { movie, until }) = self.clocks.get_mut(&name) {
                 if let Some(pb) = movie.as_mut() {
                     pb.repeat = repeat;
@@ -992,7 +1004,7 @@ impl Vm {
                     };
                     if let Some(u) = *until
                         && !paused
-                        && (u <= now || self.skip)
+                        && (u <= now || effective_skip)
                     {
                         finished_now = true;
                         frame_props = Some((total_frames.saturating_sub(1), total_frames, false));
@@ -1002,7 +1014,7 @@ impl Vm {
                     }
                 } else if let Some(u) = *until
                     && !paused
-                    && (u <= now || self.skip)
+                    && (u <= now || effective_skip)
                 {
                     finished_now = true;
                 }

@@ -50,6 +50,8 @@ impl Vm {
         if matches!(&self.state, State::Menu { name, .. } if name == &target) {
             self.state = State::Running;
         }
+        self.modal_menus
+            .retain(|state| !matches!(state, State::Menu { name, .. } if name == &target));
         for frame in &mut self.frames {
             if matches!(&frame.saved_state, Some(State::Menu { name, .. }) if name == &target) {
                 frame.saved_state = Some(State::Running);
@@ -59,8 +61,12 @@ impl Vm {
             self.scene.set(&target, Prop::REVERSE, Value::Bool(true));
             self.scene.set(&target, Prop::VISIBLE, Value::Bool(false));
             if !self.fire(&target, Prop::ONCLOSING, vec![]) {
-                self.fire(&target, Prop::ONCLOSED, vec![]);
-                if self.component_auto_scrap(&target) {
+                let auto_scrap = self.component_auto_scrap(&target);
+                if self.fire(&target, Prop::ONCLOSED, vec![]) {
+                    if auto_scrap && let Some(ev) = self.queue.back_mut() {
+                        ev.auto_scrap_sender = true;
+                    }
+                } else if auto_scrap {
                     self.scrap_component(&target);
                 }
             }

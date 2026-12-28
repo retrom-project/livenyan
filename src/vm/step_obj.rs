@@ -139,7 +139,10 @@ impl Vm {
                 .map(|v| v.as_f64())
                 .filter(|d| *d > 0.0)
                 .unwrap_or(self.opts.cinema_ms);
-            self.set_cinema_deadline(&name, self.now + if self.skip { 0.0 } else { d });
+            self.set_cinema_deadline(
+                &name,
+                self.now + if self.effective_skip() { 0.0 } else { d },
+            );
             self.warn(
                 "unimpl:cmd Cinema (timed placeholder, no video decode)",
                 "Cinema: video not decoded; timed placeholder",

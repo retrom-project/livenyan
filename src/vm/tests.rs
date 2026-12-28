@@ -904,21 +904,46 @@ fn prevmenu_click_updates_the_selected_string_system_variable() {
     vm.prevmenus.insert(
         "scene-menu".into(),
         PrevMenu {
-            buttons: vec![PmButton {
-                x: 0,
-                y: 0,
-                w: 40,
-                h: 40,
-                src: String::new(),
-                src_selected: String::new(),
-                src_disabled: String::new(),
-                name: "scene-a".into(),
-                group: 0,
-            }],
+            buttons: vec![
+                PmButton {
+                    x: 0,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "save1.gal".into(),
+                    src_selected: "save3.gal".into(),
+                    src_disabled: String::new(),
+                    name: "scene-a".into(),
+                    group: 0,
+                },
+                PmButton {
+                    x: 50,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "radio1.gal".into(),
+                    src_selected: "radio3.gal".into(),
+                    src_disabled: String::new(),
+                    name: "radio-a".into(),
+                    group: 1,
+                },
+                PmButton {
+                    x: 100,
+                    y: 0,
+                    w: 40,
+                    h: 40,
+                    src: "radio2.gal".into(),
+                    src_selected: "radio4.gal".into(),
+                    src_disabled: String::new(),
+                    name: "radio-b".into(),
+                    group: 1,
+                },
+            ],
             hover: None,
         },
     );
 
+    // Momentary button (group == 0): sets @SelStr without latching GETSELECTED.
     vm.click_at(10.0, 10.0, false);
 
     assert_eq!(vm.lookup("@SelStr"), Some(&Value::Str("scene-a".into())));
@@ -931,16 +956,43 @@ fn prevmenu_click_updates_the_selected_string_system_variable() {
             ],
             &[],
         ),
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        vm.call_engine(
+            Func::GETSELECTED,
+            &[Value::Str("scene-menu".into()), Value::Str("0".into())],
+            &[],
+        ),
+        Some(Value::Bool(false))
+    );
+    assert!(!vm.prevmenu_item_selected("scene-menu", 0, "scene-a"));
+
+    // Radio button (group > 0): latches selected and clears siblings in the same group.
+    vm.click_at(60.0, 10.0, false);
+    assert_eq!(vm.lookup("@SelStr"), Some(&Value::Str("radio-a".into())));
+    assert_eq!(
+        vm.call_engine(
+            Func::GETSELECTED,
+            &[
+                Value::Str("scene-menu".into()),
+                Value::Str("radio-a".into()),
+            ],
+            &[],
+        ),
         Some(Value::Bool(true))
     );
     assert_eq!(
         vm.call_engine(
             Func::GETSELECTED,
-            &[Value::Str("scene-menu".into()), Value::Str("0".into()),],
+            &[Value::Str("scene-menu".into()), Value::Str("1".into())],
             &[],
         ),
         Some(Value::Bool(true))
     );
+    vm.click_at(110.0, 10.0, false);
+    assert!(!vm.prevmenu_item_selected("scene-menu", 1, "radio-a"));
+    assert!(vm.prevmenu_item_selected("scene-menu", 2, "radio-b"));
 }
 
 #[test]
@@ -1274,6 +1326,7 @@ fn menu_select_runs_ahead_of_a_queued_play_end() {
         prop: Prop::ONPLAYEND,
         script: "ゲームメイン.lsb".into(),
         params: vec![],
+        auto_scrap_sender: false,
     });
     vm.choose(0);
     vm.dispatch_events();
@@ -4805,4 +4858,445 @@ fn empty_cinema_source_produces_no_warning_or_placeholder_deadline() {
         !vm.effect_busy("サムネイル1"),
         "empty Cinema must not arm a timed placeholder deadline"
     );
+}
+
+#[test]
+fn rclickscrap_menu_fires_onclosing_and_onclosed_and_auto_scraps_on_return() {
+    let mut vm = fixture_vm();
+    // 1) RCLICKSCRAP=true with empty ONRBTNUP and non-empty ONCLOSED (like システムオプションメニュー).
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::ONCLOSED, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["オプション1".into()],
+        values: vec!["オプション1".into()],
+        var: String::new(),
+    });
+
+    vm.click_at(-1.0, -1.0, true);
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "システムオプションメニュー" && ev.prop == Prop::ONCLOSED),
+        "RCLICKSCRAP must queue ONCLOSED when ONRBTNUP and ONCLOSING are empty"
+    );
+    assert!(
+        !vm.scene
+            .get("システムオプションメニュー")
+            .unwrap()
+            .visible()
+    );
+    vm.dispatch_events();
+    let frame = vm.frames.last().expect("ONCLOSED frame");
+    assert_eq!(frame.event_prop, Some(Prop::ONCLOSED));
+    assert!(frame.auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    assert!(
+        vm.scene.get("システムオプションメニュー").is_none(),
+        "submenu must be scrapped after ONCLOSED returns"
+    );
+
+    // 2) RCLICKSCRAP=true with BOTH ONCLOSING and ONCLOSED chains ONCLOSING -> ONCLOSED -> scrap.
+    vm.scene.create(
+        "セーブメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+            (Prop::ONCLOSING, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONCLOSED, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "セーブメニュー".into(),
+        choices: vec!["01".into()],
+        values: vec!["01".into()],
+        var: String::new(),
+    });
+
+    vm.click_at(-1.0, -1.0, true);
+    vm.dispatch_events();
+    assert_eq!(vm.frames.last().unwrap().event_prop, Some(Prop::ONCLOSING));
+    assert!(vm.frames.last().unwrap().auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    // ONCLOSING queued ONCLOSED and deferred scrap until ONCLOSED returns.
+    assert!(vm.scene.get("セーブメニュー").is_some());
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブメニュー" && ev.prop == Prop::ONCLOSED)
+    );
+    vm.dispatch_events();
+    assert_eq!(vm.frames.last().unwrap().event_prop, Some(Prop::ONCLOSED));
+    assert!(vm.frames.last().unwrap().auto_scrap_sender);
+    vm.do_return(Value::Empty);
+    assert!(vm.scene.get("セーブメニュー").is_none());
+}
+
+#[test]
+fn hidden_modal_menu_survives_submenu_and_restores_on_visible_true() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "システムメニュー",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムメニュー".into(),
+        choices: vec!["セーブ".into(), "オプション".into()],
+        values: vec!["セーブ".into(), "オプション".into()],
+        var: String::new(),
+    });
+    assert_eq!(
+        vm.modal_menu().map(|(n, _)| n),
+        Some("システムメニュー".into())
+    );
+
+    // Hiding parent menu while entering シナリオ回想 or オプション must NOT evict it from modal_menus.
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(false)));
+    assert!(matches!(vm.state, State::Running));
+    assert!(vm.modal_menu().is_none());
+    assert_eq!(vm.modal_menus.len(), 1);
+
+    // Open submenu on top, then close submenu and unhide parent menu.
+    vm.scene.create(
+        "システムオプションメニュー",
+        Kind::Menu,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::RCLICKSCRAP, Value::Bool(true)),
+        ]),
+    );
+    vm.push_modal_menu(State::Menu {
+        name: "システムオプションメニュー".into(),
+        choices: vec!["音量".into()],
+        values: vec!["音量".into()],
+        var: String::new(),
+    });
+    assert_eq!(
+        vm.modal_menu().map(|(n, _)| n),
+        Some("システムオプションメニュー".into())
+    );
+
+    // Right-click closes submenu; parent is still hidden until SetProp(VISIBLE, true).
+    vm.click_at(-1.0, -1.0, true);
+    assert!(vm.scene.get("システムオプションメニュー").is_none());
+    assert!(vm.modal_menu().is_none());
+
+    // Restoring parent visibility immediately restores State::Menu and modal_menu().
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(true)));
+    assert_eq!(
+        vm.modal_menu(),
+        Some((
+            "システムメニュー".into(),
+            vec!["セーブ".into(), "オプション".into()]
+        ))
+    );
+    assert!(matches!(
+        &vm.state,
+        State::Menu { name, .. } if name == "システムメニュー"
+    ));
+
+    // Explicit MenuClose removes it from modal_menus permanently even if AUTOSCRAP=false.
+    let close_cmd = Command {
+        kind: CmdType::MenuClose as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![("Target", crate::lsb::Field::Expr(literal(Param::Str("システムメニュー".into()))))],
+    };
+    vm.step_menu_close(&close_cmd);
+    assert!(vm.modal_menus.is_empty());
+    assert!(vm.apply_set_prop("システムメニュー", Prop::VISIBLE, Value::Bool(true)));
+    assert!(vm.modal_menu().is_none());
+}
+
+#[test]
+fn named_flip_ignores_same_cohort_message_ui_and_nonvisual_objects_when_restoring_cabinet() {
+    use crate::lsb::Field;
+
+    let mut vm = fixture_vm();
+    vm.scene.set_cohort(1);
+    vm.scene.create("背景", Kind::Image, HashMap::new());
+    vm.scene.create("立A", Kind::Image, HashMap::new());
+    vm.scene.mark_back("背景");
+    vm.scene.mark_back("立A");
+    let save_cab = Command {
+        kind: CmdType::SaveCabinet as u8,
+        indent: 0,
+        mute: false,
+        not_update: false,
+        line_no: 0,
+        fields: vec![
+            (
+                "components",
+                Field::Props(vec![(
+                    Prop::NAME,
+                    literal(Param::Str("キャビネット".into())),
+                )]),
+            ),
+            ("Act", Field::Expr(int_expr(1))),
+            ("Targets", Field::Exprs(vec![])),
+        ],
+    };
+    vm.step_cabinet(CmdType::SaveCabinet, &save_cab);
+
+    // System menu cohort: メニュー背景 + message UI subtree + recreated cursor + Sound object.
+    vm.scene.set_cohort(2);
+    vm.scene.create("メニュー背景", Kind::Image, HashMap::new());
+    vm.scene.create("メッセージボックス土台", Kind::Image, HashMap::new());
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([(Prop::PARENT, Value::Str("メッセージボックス土台".into()))]),
+    );
+    vm.scene.create(
+        "メッセージカーソル",
+        Kind::Image,
+        HashMap::from([(Prop::PARENT, Value::Str("メッセージボックス土台".into()))]),
+    );
+    vm.scene.create(
+        "click_se",
+        Kind::Other(CmdType::Sound as u8),
+        HashMap::new(),
+    );
+
+    let load_cab = Command {
+        kind: CmdType::LoadCabinet as u8,
+        ..save_cab
+    };
+    vm.step_cabinet(CmdType::LoadCabinet, &load_cab);
+    assert!(vm.scene.on_back("背景"));
+    assert!(vm.scene.on_back("立A"));
+
+    let flip = flip_command(0, 0, true, 1, &["メニュー背景"]);
+    vm.step_flip(&flip);
+
+    assert!(vm.scene.get("メニュー背景").is_none());
+    assert!(
+        vm.scene.get("背景").is_some() && !vm.scene.on_back("背景"),
+        "背景 must be restored to front surface, not wiped by same-cohort メッセージカーソル or Sound"
+    );
+    assert!(
+        vm.scene.get("立A").is_some() && !vm.scene.on_back("立A"),
+        "立A must be restored to front surface"
+    );
+}
+
+#[test]
+fn left_click_on_visible_overlay_above_message_box_does_not_advance_dialogue() {
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(0)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(20)),
+            (Prop::TOP, Value::Int(420)),
+            (Prop::WIDTH, Value::Int(760)),
+            (Prop::HEIGHT, Value::Int(160)),
+            (Prop::PRIORITY, Value::Int(1000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.now = 100.0;
+    vm.update_plays();
+    assert!(vm.play_of("メッセージボックス").unwrap().waiting_click);
+
+    // Visible IGNOREMOUSE=0 system overlay above メッセージボックス (no left-click handler).
+    vm.scene.create(
+        "メニュー背景",
+        Kind::Image,
+        HashMap::from([
+            (Prop::LEFT, Value::Int(0)),
+            (Prop::TOP, Value::Int(0)),
+            (Prop::WIDTH, Value::Int(800)),
+            (Prop::HEIGHT, Value::Int(600)),
+            (Prop::PRIORITY, Value::Int(10000)),
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::IGNOREMOUSE, Value::Int(0)),
+            (Prop::ONRBTNDOWN, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 500.0, false);
+    assert!(
+        vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "left-click on メニュー背景 overlay must NOT fall through to advance dialogue"
+    );
+    assert_eq!(vm.system_var("@LClick"), Some(Value::Bool(false)));
+
+    // Once overlay is removed, clicking 背景 (lower priority than メッセージボックス) advances normally.
+    vm.scrap_component("メニュー背景");
+    vm.set_mouse_button(false, true);
+    vm.click_at(400.0, 100.0, false);
+    assert!(
+        !vm.play_of("メッセージボックス").unwrap().waiting_click,
+        "clicking lower-priority background must still advance dialogue"
+    );
+}
+
+#[test]
+fn ctrl_skip_advances_unread_text_despite_disabled_hud_skip_and_respects_ctrl_skip_flag() {
+    let mut vm = fixture_vm();
+    // Read-only HUD PrevMenu with disabled スキップ button (simulating unread dialogue 既読==0).
+    vm.scene.create(
+        "メッセージボックスコントロール",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.prevmenus.insert(
+        "メッセージボックスコントロール".into(),
+        PrevMenu {
+            buttons: vec![PmButton {
+                x: 0,
+                y: 0,
+                w: 40,
+                h: 20,
+                src: "skip.gal".into(),
+                src_selected: "skip_on.gal".into(),
+                src_disabled: "skip_off.gal".into(),
+                name: "スキップ".into(),
+                group: -1,
+            }],
+            hover: None,
+        },
+    );
+    vm.call_engine(
+        Func::SETENABLED,
+        &[
+            Value::Str("メッセージボックスコントロール".into()),
+            Value::Str("スキップ".into()),
+            Value::Bool(false),
+        ],
+        &[],
+    );
+    vm.scene.create(
+        "msg",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("ゲームメイン.lsb".into())),
+            (Prop::ONIDLE, Value::Str("ゲームメイン.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("A".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("B".into())],
+                already_read: false,
+            },
+            Pending::Click,
+            Pending::Text {
+                items: vec![TextItem::Char("C".into())],
+                already_read: false,
+            },
+        ],
+    );
+
+    // 1) Holding physical Control (VK_CONTROL=17) keeps vm.skip == true and does NOT pre-latch TEXTPAUSED.
+    vm.set_key_push(17, true);
+    vm.skip = true;
+    vm.update(100.0, 0);
+    assert!(
+        vm.skip,
+        "physical Control skip must not be cleared by disabled read-only HUD スキップ button"
+    );
+    assert!(
+        !vm.get_prop("msg", Prop::TEXTPAUSED).truthy(),
+        "PAUSE must not pre-latch TEXTPAUSED=true while Ctrl-skip is active"
+    );
+    assert_eq!(
+        vm.frames.last().and_then(|f| f.event_prop),
+        Some(Prop::ONNOTIFY),
+        "ONNOTIFY(PAUSE) should dispatch"
+    );
+    // Simulate LiveNovel イベント.lsb #1 early Exit when @KeyPush[17] is true (no cursor, no TEXTPAUSED).
+    vm.do_return(Value::Empty);
+    assert!(
+        vm.play_of("msg").is_some_and(|p| !p.waiting_click),
+        "early-exited ONNOTIFY(PAUSE) under Ctrl-skip must not deadlock in waiting_click"
+    );
+    // Next update advances past Pending::Pause and Pending::Click to reach "ABC".
+    vm.queue.clear();
+    vm.update(200.0, 0);
+    assert_eq!(vm.scene.get("msg").unwrap().str(Prop::TEXT), "ABC");
+
+    // 2) ONIDLE still fires while typing when Control is held.
+    while vm.frames.last().is_some_and(|f| f.saved_state.is_some()) {
+        vm.do_return(Value::Empty);
+    }
+    vm.opts.text_cps = 1.0; // slow typing if not skipped
+    vm.assign("CTRLスキップON", Value::Int(0));
+    vm.start_play(
+        "msg",
+        vec![
+            Pending::Text {
+                items: vec![TextItem::Char("X".into()), TextItem::Char("Y".into())],
+                already_read: false,
+            },
+            Pending::Pause,
+            Pending::Text {
+                items: vec![TextItem::Char("Z".into())],
+                already_read: false,
+            },
+        ],
+    );
+    vm.queue.clear();
+    vm.now = 400.0;
+    vm.update_plays(); // emits 1 char ("X"), still typing ("Y" remaining)
+    vm.fire_idle_events();
+    assert!(
+        vm.queue
+            .iter()
+            .any(|ev| ev.obj == "msg" && ev.prop == Prop::ONIDLE),
+        "ONIDLE must fire while typing when Control (@KeyPush[17]) is held"
+    );
+
+    // 3) CTRLスキップON = 0 blocks Ctrl-skip at Pending::Pause.
+    vm.queue.clear();
+    vm.update(2500.0, 0);
+    assert!(
+        vm.play_of("msg").is_some_and(|p| p.waiting_click),
+        "CTRLスキップON=0 must stop Ctrl-skip at Pending::Pause"
+    );
+    assert!(vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
+    assert_eq!(vm.scene.get("msg").unwrap().str(Prop::TEXT), "XY");
 }

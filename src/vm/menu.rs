@@ -203,8 +203,8 @@ impl Vm {
         }
     }
 
-    /// Imagen a dibujar. Un ítem deshabilitado se muestra igual
-    /// (`docs/livenovel/selimg.html`, 無効時の画像) y no acepta el ratón.
+    /// Imagen a dibujar. Un ítem deshabilitado sin `無効時の画像` (`src_disabled`)
+    /// no se dibuja (`docs/livenovel/selimg.html`) y no acepta el ratón.
     pub fn prevmenu_button_image<'a>(
         &self,
         menu: &str,
@@ -213,11 +213,7 @@ impl Vm {
         hover: bool,
     ) -> &'a str {
         if !self.prevmenu_item_enabled(menu, index, &button.name) {
-            return if button.src_disabled.is_empty() {
-                button.src.as_str()
-            } else {
-                button.src_disabled.as_str()
-            };
+            return button.src_disabled.as_str();
         }
         if (self.prevmenu_item_selected(menu, index, &button.name) || hover)
             && !button.src_selected.is_empty()
@@ -262,6 +258,9 @@ impl Vm {
     }
 
     pub(crate) fn skip_blocked_by_disabled_menu_item(&self) -> bool {
+        if self.pressed_keys.contains(&17) {
+            return false;
+        }
         self.prevmenus.iter().any(|(menu_name, menu)| {
             let Some(object) = self.scene.get(menu_name) else {
                 return false;
@@ -977,6 +976,29 @@ mod tests {
             vm.prevmenu_button_image("menu", 0, &skip, true),
             "skip-on.gal"
         );
+        // Disabled button with empty src_disabled returns "" (hidden per selimg.html).
+        let locked = PmButton {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            src: "chapter3.gal".into(),
+            src_selected: "chapter3-on.gal".into(),
+            src_disabled: String::new(),
+            name: "second".into(),
+            group: 0,
+        };
+        vm.call_engine(
+            Func::SETENABLED,
+            &[
+                Value::Str("menu".into()),
+                Value::Str("second".into()),
+                Value::Bool(false),
+            ],
+            &[],
+        );
+        assert_eq!(vm.prevmenu_button_image("menu", 1, &locked, true), "");
+        assert_eq!(vm.prevmenu_button_image("menu", 1, &locked, false), "");
     }
 
     #[test]

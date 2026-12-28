@@ -337,6 +337,7 @@ pub struct ObjEvent {
     pub prop: u8,
     pub script: String,
     pub params: Vec<Value>,
+    pub auto_scrap_sender: bool,
 }
 
 pub struct Options {
@@ -827,6 +828,12 @@ impl Vm {
         }
     }
 
+    fn menu_exists(&self, name: &str) -> bool {
+        self.scene
+            .get(name)
+            .is_some_and(|object| object.kind == Kind::Menu)
+    }
+
     fn menu_still_modal(&self, name: &str) -> bool {
         self.scene
             .get(name)
@@ -844,8 +851,9 @@ impl Vm {
         self.state = menu;
     }
 
-    /// Si hay un menú modal vivo, vuelve a ser el estado. Si el estado apunta a
-    /// uno que ya no está, sigue el script.
+    /// Si hay un menú modal visible, vuelve a ser el estado. Conserva en `modal_menus`
+    /// menús vivos pero temporalmente ocultos (`VISIBLE = false`) para restaurarlos
+    /// cuando vuelvan a mostrarse, y elimina solo menús borrados o cerrados con `MenuClose`.
     fn reapply_modal_menu(&mut self) {
         let names: Vec<String> = self
             .modal_menus
@@ -857,7 +865,7 @@ impl Vm {
             .collect();
         let live: Vec<String> = names
             .into_iter()
-            .filter(|name| self.menu_still_modal(name))
+            .filter(|name| self.menu_exists(name))
             .collect();
         self.modal_menus.retain(|state| match state {
             State::Menu { name, .. } => live.iter().any(|kept| kept == name),
@@ -866,7 +874,13 @@ impl Vm {
         if !matches!(self.state, State::Running | State::Menu { .. }) {
             return;
         }
-        if let Some(menu) = self.modal_menus.last().cloned() {
+        let top_visible = self
+            .modal_menus
+            .iter()
+            .rev()
+            .find(|state| matches!(state, State::Menu { name, .. } if self.menu_still_modal(name)))
+            .cloned();
+        if let Some(menu) = top_visible {
             self.state = menu;
             return;
         }
@@ -915,24 +929,26 @@ impl Vm {
         })
     }
 
-    /// Menú que debe recibir el clic: el estado modal, o el que quedó abierto
-    /// mientras un `Flip`/`Wait` usa el estado.
+    /// Menú que debe recibir el clic: el estado modal visible, o el más alto visible
+    /// en `modal_menus` mientras un `Flip`/`Wait` usa el estado.
     pub fn modal_menu(&self) -> Option<(String, Vec<String>)> {
-        let (name, choices) = match &self.state {
-            State::Menu { name, choices, .. } => (name.clone(), choices.clone()),
-            _ => match self.modal_menus.last() {
-                Some(State::Menu { name, choices, .. }) => (name.clone(), choices.clone()),
-                _ => return None,
-            },
-        };
-        self.menu_still_modal(&name).then_some((name, choices))
+        match self.current_modal_menu() {
+            Some(State::Menu { name, choices, .. }) => Some((name, choices)),
+            _ => None,
+        }
     }
 
     fn current_modal_menu(&self) -> Option<State> {
-        match &self.state {
-            menu @ State::Menu { .. } => Some(menu.clone()),
-            _ => self.modal_menus.last().cloned(),
+        if let State::Menu { name, .. } = &self.state
+            && self.menu_still_modal(name)
+        {
+            return Some(self.state.clone());
         }
+        self.modal_menus
+            .iter()
+            .rev()
+            .find(|state| matches!(state, State::Menu { name, .. } if self.menu_still_modal(name)))
+            .cloned()
     }
 
     pub fn new(assets: Arc<Assets>, entry: &str, opts: Options) -> Result<Self, String> {
@@ -1745,11 +1761,12 @@ impl Vm {
             })
             .map(|o| o.name.clone())
             .collect();
+        let ctrl_held = self.pressed_keys.contains(&17) || self.effective_skip();
         for name in names {
             let typing = self
                 .play_of(&name)
                 .is_some_and(|p| p.pos < p.cur.len() && !p.waiting_click);
-            if typing {
+            if typing && !ctrl_held {
                 continue;
             }
             if self
@@ -1780,6 +1797,7 @@ impl Vm {
             prop,
             script,
             params,
+            auto_scrap_sender: false,
         });
         true
     }
@@ -1890,9 +1908,11 @@ impl Vm {
     }
 
     fn event_runs_during_menu(&self, event: &ObjEvent) -> bool {
-        matches!(event.prop, Prop::ONOPENING | Prop::ONSELECT)
-            || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
-                && self.modal_menu_tree_contains(&event.obj))
+        matches!(
+            event.prop,
+            Prop::ONOPENING | Prop::ONSELECT | Prop::ONCLOSING | Prop::ONCLOSED
+        ) || (matches!(event.prop, Prop::ONRBTNDOWN | Prop::ONRBTNUP)
+            && self.modal_menu_tree_contains(&event.obj))
     }
 
     fn promote_menu_event(&mut self) -> bool {
@@ -1953,15 +1973,16 @@ impl Vm {
                     ev.script
                 );
             }
-            let auto_scrap_sender = match ev.prop {
-                Prop::ONSELECT => self.component_auto_scrap(&ev.obj),
-                Prop::ONRBTNUP => self
-                    .scene
-                    .get(&ev.obj)
-                    .is_some_and(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)),
-                Prop::ONCLOSING => self.component_auto_scrap(&ev.obj),
-                _ => false,
-            };
+            let auto_scrap_sender = ev.auto_scrap_sender
+                || match ev.prop {
+                    Prop::ONSELECT => self.component_auto_scrap(&ev.obj),
+                    Prop::ONRBTNUP => self
+                        .scene
+                        .get(&ev.obj)
+                        .is_some_and(|o| o.get(Prop::RCLICKSCRAP).is_some_and(Value::truthy)),
+                    Prop::ONCLOSING => self.component_auto_scrap(&ev.obj),
+                    _ => false,
+                };
             let saved = std::mem::replace(&mut self.state, State::Running);
             if !self.goto_script(&ev.script, 0, true, String::new(), ev.params) {
                 self.state = saved;
@@ -1979,12 +2000,27 @@ impl Vm {
         }
     }
 
+    pub(crate) fn ctrl_skip_blocked(&self) -> bool {
+        self.menu_is_modal()
+            || self.lookup("CTRLスキップON").is_some_and(|v| !v.truthy())
+            || self.lookup("テキスト停止").is_some_and(Value::truthy)
+    }
+
+    pub(crate) fn effective_skip(&self) -> bool {
+        self.skip
+            && !self.ctrl_skip_blocked()
+            && (self.pressed_keys.contains(&17) || !self.skip_blocked_by_disabled_menu_item())
+    }
+
     /// Avanza un frame: reloj, animaciones, texto, eventos y ejecución
     /// cooperativa (un While/Wait 0 cede el resto del frame).
     pub fn update(&mut self, now: f64, budget: usize) -> usize {
         self.now = now;
         self.scene.update(now);
-        if self.skip && self.skip_blocked_by_disabled_menu_item() {
+        if self.skip
+            && !self.pressed_keys.contains(&17)
+            && self.skip_blocked_by_disabled_menu_item()
+        {
             log::debug!("ignoring skip input while a visible PrevMenu skip item is disabled");
             self.skip = false;
         }
@@ -2005,7 +2041,7 @@ impl Vm {
         self.update_plays();
         if let State::WaitUntil { until, skippable } = self.state {
             // StopEvent 0: el skip de teclado no corta esta espera (step_wait).
-            if now >= until || (self.skip && skippable) {
+            if now >= until || (self.effective_skip() && skippable) {
                 self.state = State::Running;
                 self.finish_flip_wait();
                 self.reapply_modal_menu();
@@ -2572,12 +2608,18 @@ impl Vm {
             let onselect = f.event_prop == Some(Prop::ONSELECT);
             let idle = f.event_prop == Some(Prop::ONIDLE);
             let sender = f.sender.clone();
+            let mut scrap_now = f.auto_scrap_sender;
             if f.event_prop == Some(Prop::ONCLOSING)
                 && let Some(name) = f.sender.as_deref()
+                && self.fire(name, Prop::ONCLOSED, vec![])
+                && f.auto_scrap_sender
             {
-                self.fire(name, Prop::ONCLOSED, vec![]);
+                if let Some(ev) = self.queue.back_mut() {
+                    ev.auto_scrap_sender = true;
+                }
+                scrap_now = false;
             }
-            if f.auto_scrap_sender
+            if scrap_now
                 && let Some(name) = f.sender.as_deref()
             {
                 self.scrap_component(name);

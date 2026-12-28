@@ -521,6 +521,92 @@ impl Vm {
         );
     }
 
+    fn root_ancestor(&self, name: &str) -> String {
+        let mut current = name.to_string();
+        for _ in 0..64 {
+            let Some(parent) = self
+                .scene
+                .get(&current)
+                .map(|object| object.str(Prop::PARENT))
+            else {
+                break;
+            };
+            if parent.is_empty() || self.scene.get(&parent).is_none() {
+                break;
+            }
+            current = parent;
+        }
+        current
+    }
+
+    fn overlay_blocks_message_click(&self, spots: &[HitSpot]) -> bool {
+        let Some(top) = spots.first() else {
+            return false;
+        };
+        if top.ignores {
+            return false;
+        }
+        let order: Vec<&str> = self
+            .scene
+            .draw_order()
+            .into_iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        let Some(top_z) = order.iter().position(|&n| n == top.name) else {
+            return false;
+        };
+        let top_root = self.root_ancestor(&top.name);
+        let mut found_waiting = false;
+        for object in self.scene.live() {
+            if object.kind != Kind::Message
+                || !self.message_box_accepts_click(object)
+                || !object
+                    .play
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_click || p.pos < p.cur.len())
+            {
+                continue;
+            }
+            found_waiting = true;
+            let Some(msg_z) = order.iter().position(|&n| n == object.name) else {
+                continue;
+            };
+            if top_z <= msg_z || top_root == self.root_ancestor(&object.name) {
+                return false;
+            }
+        }
+        found_waiting
+    }
+
+    fn close_rclick_menu(&mut self, name: &str, x: f64, y: f64, kind: &str) {
+        self.modal_menus
+            .retain(|state| !matches!(state, State::Menu { name: existing, .. } if existing == name));
+        for frame in &mut self.frames {
+            if matches!(&frame.saved_state, Some(State::Menu { name: existing, .. }) if existing == name)
+            {
+                frame.saved_state = Some(State::Running);
+            }
+        }
+        self.scene.set(name, Prop::REVERSE, Value::Bool(true));
+        self.scene.set(name, Prop::VISIBLE, Value::Bool(false));
+        if self.fire(name, Prop::ONCLOSING, vec![]) {
+            if let Some(ev) = self.queue.back_mut() {
+                ev.auto_scrap_sender = true;
+            }
+            self.log_click(x, y, true, name, kind, "ONCLOSING", false, "");
+        } else if self.fire(name, Prop::ONCLOSED, vec![]) {
+            if let Some(ev) = self.queue.back_mut() {
+                ev.auto_scrap_sender = true;
+            }
+            self.log_click(x, y, true, name, kind, "ONCLOSED", false, "");
+        } else {
+            self.log_click(x, y, true, name, kind, "scrap", false, "");
+            self.scrap_component(name);
+            return;
+        }
+        self.reapply_modal_menu();
+    }
+
     /// Clic (izquierdo o derecho) en coordenadas lógicas: manejadores de objeto o avance.
     pub fn click_at(&mut self, x: f64, y: f64, right: bool) {
         if right {
@@ -563,8 +649,7 @@ impl Vm {
                     .unwrap_or_default();
                 let kind = self.object_kind_name(&name);
                 if next.trim().is_empty() {
-                    self.log_click(x, y, true, &name, kind, "scrap", false, "");
-                    self.scrap_component(&name);
+                    self.close_rclick_menu(&name, x, y, kind);
                 } else if self.fire(&name, Prop::ONRBTNUP, vec![]) {
                     self.log_click(
                         x,
@@ -577,8 +662,7 @@ impl Vm {
                         &format!("script={next}"),
                     );
                 } else {
-                    self.log_click(x, y, true, &name, kind, "scrap", false, "");
-                    self.scrap_component(&name);
+                    self.close_rclick_menu(&name, x, y, kind);
                 }
                 return;
             }
@@ -688,7 +772,8 @@ impl Vm {
             log::debug!("PrevMenu {n}: selected button {i} group {group}");
             // Grupo distinto de 0: el motor alterna SELECTED antes del ONSELECT
             // (docs/livenovel/option3.html: オート y スキップ son toggles, grupo -1).
-            let selected = if group != 0 {
+            // Los botones de acción momentánea (group == 0) no quedan enclavados como selected.
+            if group != 0 {
                 let name_key = (n.clone(), MenuItemKey::Name(bname.clone()));
                 let next = !self.selected.get(&name_key).copied().unwrap_or(false);
                 if group > 0 {
@@ -706,14 +791,11 @@ impl Vm {
                             .insert((n.clone(), MenuItemKey::Name(name)), false);
                     }
                 }
-                next
-            } else {
-                true
-            };
-            self.selected
-                .insert((n.clone(), MenuItemKey::Index(i as i64)), selected);
-            self.selected
-                .insert((n.clone(), MenuItemKey::Name(bname.clone())), selected);
+                self.selected
+                    .insert((n.clone(), MenuItemKey::Index(i as i64)), next);
+                self.selected
+                    .insert((n.clone(), MenuItemKey::Name(bname.clone())), next);
+            }
             self.assign("@SelStr", Value::Str(bname.clone()));
             let p = vec![Value::Str(bname.clone()), Value::Int(i as i64)];
             let on_select = self
@@ -863,15 +945,19 @@ impl Vm {
             }
             return;
         }
+        let spots = self.objects_under_pointer(x, y, mouse_hit, props);
+        if !right && self.overlay_blocks_message_click(&spots) {
+            self.mouse_left_click = false;
+            self.log_unhandled_click(x, y, right, &spots);
+            return;
+        }
         if !right && self.idle_handles_page_click() {
-            let spots = self.objects_under_pointer(x, y, mouse_hit, props);
             self.log_unhandled_click(x, y, right, &spots);
             return;
         }
         if !right && self.wants_click() {
             self.mouse_left_click = false;
         }
-        let spots = self.objects_under_pointer(x, y, mouse_hit, props);
         self.log_unhandled_click(x, y, right, &spots);
         if !right {
             self.click();

@@ -199,11 +199,13 @@ impl Vm {
         log::debug!("system text event on {boxname}: {name} args {args:?}");
         match name {
             "PAUSE" => {
-                if let Some(playback) = self.play_mut(boxname) {
-                    playback.waiting_click = true;
-                }
-                if let Some(obj) = self.scene.get_mut(boxname) {
-                    obj.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
+                if !self.effective_skip() {
+                    if let Some(playback) = self.play_mut(boxname) {
+                        playback.waiting_click = true;
+                    }
+                    if let Some(obj) = self.scene.get_mut(boxname) {
+                        obj.props.insert(Prop::TEXTPAUSED, Value::Bool(true));
+                    }
                 }
                 // El ImgNew del cursor lee CARETX/CARETY en ONNOTIFY.
                 self.sync_message_text_prop(boxname);
@@ -265,7 +267,9 @@ impl Vm {
                 }
                 // Solo si el objeto es nuevo (sin LEFT/TOP aún).
                 self.apply_playmovie_placement(&target, args);
-                if args.get(4).is_some_and(|mode| mode == "WAIT") && !self.skip && !self.opts.trace
+                if args.get(4).is_some_and(|mode| mode == "WAIT")
+                    && !self.effective_skip()
+                    && !self.opts.trace
                 {
                     let deadline = self.now + 3_600_000.0;
                     if let Some(playback) = self.play_mut(boxname) {
@@ -319,7 +323,7 @@ impl Vm {
                 let time = if name == "CREATECG" { num(8) } else { num(4) }
                     .unwrap_or(0.0)
                     .max(0.0);
-                let time = if self.skip || self.opts.trace {
+                let time = if self.effective_skip() || self.opts.trace {
                     0.0
                 } else {
                     time
@@ -678,7 +682,7 @@ impl Vm {
                             repeat,
                         });
                         self.start_sound_clock(channel, Some(file), gain, repeat, false);
-                        if wait_mode && !self.skip && !self.opts.trace {
+                        if wait_mode && !self.effective_skip() && !self.opts.trace {
                             let deadline = self.now + 3_600_000.0;
                             if let Some(playback) = self.play_mut(boxname) {
                                 playback.wait_for = Some((channel.clone(), deadline));
@@ -804,7 +808,7 @@ impl Vm {
                     .unwrap_or(true);
                 let now = self.now;
                 if ms > 0.0
-                    && !(self.opts.trace || (self.skip && skippable))
+                    && !(self.opts.trace || (self.effective_skip() && skippable))
                     && let Some(p) = self.play_mut(boxname)
                 {
                     p.next = now + ms;

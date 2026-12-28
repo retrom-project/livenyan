@@ -171,7 +171,8 @@ impl Vm {
             wipe,
             super::wipe::WP_WHITE | super::wipe::WP_BLACK | super::wipe::WP_FLASH
         );
-        if t > 0.0 && !self.skip && wipe != 0 && !color_overlay {
+        let effective_skip = self.effective_skip();
+        if t > 0.0 && !effective_skip && wipe != 0 && !color_overlay {
             self.wipe_fade = Some(super::wipe::WipeFade {
                 started_at: self.now,
                 dur_ms: t,
@@ -181,7 +182,7 @@ impl Vm {
         } else {
             self.wipe_fade = None;
         }
-        let defer = t > 0.0 && !self.skip;
+        let defer = t > 0.0 && !effective_skip;
         if defer {
             self.flip_plan = Some(plan);
             self.state = State::WaitUntil {
@@ -216,8 +217,8 @@ impl Vm {
                     | crate::scene::Kind::Movie
             )
         };
+        let keep = self.scene.message_ui_names();
         let mut fresh: Vec<String> = if targets.is_empty() {
-            let keep = self.scene.message_ui_names();
             self.scene
                 .live()
                 .filter(|object| {
@@ -230,13 +231,15 @@ impl Vm {
                 .collect()
         } else {
             self.scene
-                .names()
-                .into_iter()
-                .filter(|name| {
-                    self.scene.born(name) == frame
-                        && !self.scene.was_presented(name)
-                        && (stay || !flip_specified(&self.scene, name, targets))
+                .live()
+                .filter(|object| {
+                    is_visual(object.kind)
+                        && self.scene.born(&object.name) == frame
+                        && !self.scene.was_presented(&object.name)
+                        && !keep.contains(&object.name)
+                        && (stay || !flip_specified(&self.scene, &object.name, targets))
                 })
+                .map(|object| object.name.clone())
                 .collect()
         };
         // Same-cohort ancestors of freshly created objects (e.g. a menu background
