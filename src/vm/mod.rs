@@ -1763,12 +1763,39 @@ impl Vm {
         })
     }
 
+    /// Inspects whether the VM is currently parked in `State::Running` on a
+    /// condition `CmdType::Wait` (`Time <= 0`, non-literal `Calc` that evaluates
+    /// to true). Returns `Some(true)` when `StopEvent == 0` (events allowed),
+    /// `Some(false)` when `StopEvent != 0` (events stopped), or `None` otherwise.
+    fn cond_wait_allows_events(&mut self) -> Option<bool> {
+        if !matches!(self.state, State::Running) {
+            return None;
+        }
+        let (script, pc) = self.frames.last().map(|f| (f.script.clone(), f.pc))?;
+        let cmd = script.commands.get(pc)?;
+        if CmdType::from(cmd.kind) != CmdType::Wait {
+            return None;
+        }
+        let calc = cmd.expr("Calc");
+        if !calc.is_some_and(|expr| !expr.is_empty() && expr.literal().is_none()) {
+            return None;
+        }
+        if !self.eval_bool(calc, true) {
+            return None;
+        }
+        if self.eval(cmd.expr("Time")).as_f64() > 0.0 {
+            return None;
+        }
+        Some(!self.eval_bool(cmd.expr("StopEvent"), false))
+    }
+
     /// ONIDLE de objetos visibles (cajas de mensaje `アイドル時.lsb`, relojes,
     /// fondos reactivos y bucles de interfaz basados en eventos).
-    /// Se permite durante `WaitUntil` dentro de manejadores de evento (p. ej. pantallas
-    /// modales de guardado que animan marquesinas vía `ONIDLE`), evitando reentrancia
-    /// de `ONIDLE` y sin disparar `ONIDLE` de cajas `Kind::Message` mientras corre un
-    /// evento padre.
+    /// Se permite durante `WaitUntil` o un `Wait` condicional con `Time == 0` y
+    /// `StopEvent == 0` dentro de manejadores de evento (p. ej. pantallas modales
+    /// de guardado que animan marquesinas vía `ONIDLE`), evitando reentrancia de
+    /// `ONIDLE` y sin disparar `ONIDLE` de cajas `Kind::Message` mientras corre
+    /// un evento padre.
     fn fire_idle_events(&mut self) {
         if matches!(self.state, State::Ended)
             || self.menu_is_modal()
@@ -1776,8 +1803,15 @@ impl Vm {
         {
             return;
         }
+        let cond_wait = self.cond_wait_allows_events();
+        if cond_wait == Some(false) {
+            return;
+        }
         let in_event_frame = self.frames.iter().any(|f| f.saved_state.is_some());
-        if in_event_frame && !matches!(self.state, State::WaitUntil { .. }) {
+        if in_event_frame
+            && !matches!(self.state, State::WaitUntil { .. })
+            && cond_wait != Some(true)
+        {
             return;
         }
         let names: Vec<String> = self
@@ -1980,14 +2014,34 @@ impl Vm {
         {
             return;
         }
+        let cond_wait = self.cond_wait_allows_events();
+        if !allow_nested && cond_wait == Some(false) {
+            return;
+        }
         // Un manejador a la vez: si ya hay uno activo, esperar a que termine
+        // (salvo en WaitUntil o en un Wait condicional con Time == 0 y StopEvent == 0).
         if !allow_nested
             && self.frames.iter().any(|f| f.saved_state.is_some())
             && matches!(self.state, State::Running)
+            && cond_wait != Some(true)
         {
             return;
         }
-        if let Some(ev) = self.queue.pop_front() {
+        let in_idle_frame = self.frames.iter().any(|f| f.event_prop == Some(Prop::ONIDLE));
+        let ev = if in_idle_frame {
+            self.queue
+                .iter()
+                .position(|e| {
+                    e.prop != Prop::ONIDLE
+                        && !(matches!(self.state, State::Menu { .. })
+                            && menu_blocking
+                            && !self.event_runs_during_menu(e))
+                })
+                .and_then(|idx| self.queue.remove(idx))
+        } else {
+            self.queue.pop_front()
+        };
+        if let Some(ev) = ev {
             log::debug!(
                 "event dispatch {}.{} -> {} (depth {})",
                 ev.obj,
@@ -2102,7 +2156,11 @@ impl Vm {
             }
             self.step();
             n += 1;
-            if !self.queue.is_empty() && self.frames.iter().all(|f| f.saved_state.is_none()) {
+            if !self.yielded
+                && !self.queue.is_empty()
+                && (self.frames.iter().all(|f| f.saved_state.is_none())
+                    || self.cond_wait_allows_events() == Some(true))
+            {
                 self.dispatch_events();
             }
         }
@@ -2718,6 +2776,8 @@ impl Vm {
     fn forget_deleted_component(&mut self, name: &str) {
         self.edit_cursors.remove(name);
         self.timers.remove(name);
+        self.queue
+            .retain(|ev| !(ev.obj == name && ev.prop == Prop::ONIDLE));
         self.enabled.retain(|(object, _), _| object != name);
         self.visible.retain(|(object, _), _| object != name);
         self.selected.retain(|(object, _), _| object != name);

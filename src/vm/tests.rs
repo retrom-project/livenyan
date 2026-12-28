@@ -5766,3 +5766,262 @@ fn idle_events_fire_for_ui_overlays_during_event_wait_without_message_reentrancy
         "fire_idle_events must not re-enter while an ONIDLE frame is already on the stack"
     );
 }
+
+#[test]
+fn idle_events_fire_and_run_during_zero_time_cond_wait_respecting_stop_event_and_reentrancy() {
+    let make_script = |stop_event: i32| {
+        Arc::new(Lsb {
+            name: "ゲームメイン.lsb".into(),
+            version: 117,
+            flags: 0,
+            command_params: vec![],
+            commands: vec![
+                // pc 0: Wait(Calc: hold, Time: 0, StopEvent: stop_event)
+                Command {
+                    kind: CmdType::Wait as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 1,
+                    fields: vec![
+                        ("Calc", crate::lsb::Field::Expr(var_expr("hold"))),
+                        ("Time", crate::lsb::Field::Expr(int_expr(0))),
+                        ("StopEvent", crate::lsb::Field::Expr(int_expr(stop_event))),
+                    ],
+                },
+                // pc 1: done = 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 2,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![crate::lsb::OpeData {
+                                op: crate::lsb::op::TO,
+                                name: "done".into(),
+                                func: None,
+                                operands: vec![Param::Int(1)],
+                            }],
+                        }),
+                    )],
+                },
+                // pc 2: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 3,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+                // pc 3: Label "IDLE_TICK"
+                Command {
+                    kind: CmdType::Label as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 4,
+                    fields: vec![("Name", crate::lsb::Field::Str("IDLE_TICK".into()))],
+                },
+                // pc 4: idle_ticks = idle_ticks + 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 5,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("idle_ticks".into()), Param::Int(1)],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "idle_ticks".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    )],
+                },
+                // pc 5: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 6,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+                // pc 6: Label "MSG_IDLE"
+                Command {
+                    kind: CmdType::Label as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 7,
+                    fields: vec![("Name", crate::lsb::Field::Str("MSG_IDLE".into()))],
+                },
+                // pc 7: msg_ticks = msg_ticks + 1
+                Command {
+                    kind: CmdType::Calc as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 8,
+                    fields: vec![(
+                        "Calc",
+                        crate::lsb::Field::Expr(LiveParser {
+                            entries: vec![
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::PLUS,
+                                    name: "____0".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("msg_ticks".into()), Param::Int(1)],
+                                },
+                                crate::lsb::OpeData {
+                                    op: crate::lsb::op::TO,
+                                    name: "msg_ticks".into(),
+                                    func: None,
+                                    operands: vec![Param::Var("____0".into())],
+                                },
+                            ],
+                        }),
+                    )],
+                },
+                // pc 8: Exit
+                Command {
+                    kind: CmdType::Exit as u8,
+                    indent: 0,
+                    mute: false,
+                    not_update: false,
+                    line_no: 9,
+                    fields: vec![("Calc", crate::lsb::Field::Expr(int_expr(1)))],
+                },
+            ],
+        })
+    };
+
+    // 1) Parent ONLBTNUP frame parked on Wait(Calc: hold, Time: 0, StopEvent: 0) in State::Running.
+    let mut vm = fixture_vm();
+    vm.assign("hold", Value::Int(1));
+    vm.assign("idle_ticks", Value::Int(0));
+    vm.assign("msg_ticks", Value::Int(0));
+    let allow_script = make_script(0);
+    vm.frames.push(Frame {
+        script: allow_script.clone(),
+        pc: 0,
+        locals: HashMap::new(),
+        result_var: String::new(),
+        params: vec![],
+        saved_state: Some(State::Running),
+        sender: Some("セーブボタン".into()),
+        event_prop: Some(Prop::ONLBTNUP),
+        auto_scrap_sender: false,
+        stale_pause_notify: false,
+    });
+    vm.scene.create(
+        "セーブ土台",
+        Kind::Image,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (
+                Prop::ONIDLE,
+                Value::Str("ゲームメイン.lsb:IDLE_TICK".into()),
+            ),
+        ]),
+    );
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (
+                Prop::ONIDLE,
+                Value::Str("ゲームメイン.lsb:MSG_IDLE".into()),
+            ),
+        ]),
+    );
+
+    vm.update(16.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(1)),
+        "visible UI ONIDLE must fire and execute while parent event handler waits on Time=0 StopEvent=0 condition Wait"
+    );
+    assert_eq!(
+        vm.var("msg_ticks"),
+        Some(&Value::Int(0)),
+        "Message ONIDLE must NOT fire while parent event handler is waiting"
+    );
+    assert_eq!(
+        vm.frames.last().map(|f| f.pc),
+        Some(0),
+        "parent ONLBTNUP frame must remain parked at Wait while condition holds"
+    );
+    assert!(vm.var("done").is_none());
+
+    vm.update(32.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "UI ONIDLE must continue firing on subsequent ticks while condition Wait stays active"
+    );
+
+    // 2) StopEvent != 0 must block ONIDLE while parked on the condition Wait.
+    let stop_script = make_script(1);
+    vm.frames.last_mut().unwrap().script = stop_script;
+    vm.frames.last_mut().unwrap().pc = 0;
+    vm.queue.clear();
+    vm.update(48.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "ONIDLE must NOT fire when condition Wait has StopEvent != 0"
+    );
+    assert!(
+        vm.queue.is_empty(),
+        "no ONIDLE should be enqueued when StopEvent != 0"
+    );
+
+    // 3) Re-entrancy guard: when an ONIDLE frame itself is parked on Wait(Time: 0, StopEvent: 0),
+    // neither fire_idle_events nor dispatch_events may re-enter ONIDLE.
+    vm.frames.last_mut().unwrap().script = allow_script;
+    vm.frames.last_mut().unwrap().pc = 0;
+    vm.frames.last_mut().unwrap().event_prop = Some(Prop::ONIDLE);
+    vm.fire("セーブ土台", Prop::ONIDLE, vec![]);
+    vm.update(64.0, 256);
+    assert_eq!(
+        vm.var("idle_ticks"),
+        Some(&Value::Int(2)),
+        "ONIDLE must NOT re-enter even when an active ONIDLE frame is parked on Wait(Time: 0, StopEvent: 0)"
+    );
+
+    // 4) Deleting an object purges its stale queued ONIDLE so it cannot run post-delete.
+    vm.scrap_component("セーブ土台");
+    assert!(
+        !vm.queue
+            .iter()
+            .any(|ev| ev.obj == "セーブ土台" && ev.prop == Prop::ONIDLE),
+        "deleting a component must remove its queued ONIDLE"
+    );
+
+    // 5) Clearing the condition releases the parent Wait cleanly.
+    vm.frames.last_mut().unwrap().event_prop = Some(Prop::ONLBTNUP);
+    vm.assign("hold", Value::Int(0));
+    vm.update(80.0, 256);
+    assert_eq!(
+        vm.var("done"),
+        Some(&Value::Int(1)),
+        "parent event handler must resume once condition Wait turns false"
+    );
+}
