@@ -260,6 +260,7 @@ impl Vm {
                 .entry(Prop::HEIGHT)
                 .or_insert(Value::Int(movie.height as i64));
         } else if !src.is_empty()
+            && kind != CmdType::CGCaption
             && let Some((w, h)) = self.slider_asset_size(&src)
         {
             props.entry(Prop::ORIGWIDTH).or_insert(Value::Int(w as i64));
@@ -280,7 +281,7 @@ impl Vm {
                 obj.is_cinema_component = true;
             }
         }
-        if kind == CmdType::Caption {
+        if matches!(kind, CmdType::Caption | CmdType::CGCaption) {
             self.sync_caption_metrics(&name);
         }
         // Después de create: ObjDel deja el slot en Gone y watch_anim no

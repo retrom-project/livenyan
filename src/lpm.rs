@@ -140,13 +140,19 @@ pub fn parse_xml(d: &[u8]) -> Result<(u32, Vec<Button>), String> {
         } else {
             settle
         };
+        let dis = txt(it, "DisImagePath");
+        let src_disabled = if dis.is_empty() {
+            txt(it, "InvalidImagePath")
+        } else {
+            dis
+        };
         out.push(Button {
             a: (num(it, "Left"), num(it, "Top")),
             b: (num(it, "PrevLeft"), num(it, "PrevTop")),
             src: txt(it, "Path"),
             name: txt(it, "Name"),
             src_selected,
-            src_disabled: txt(it, "InvalidImagePath"),
+            src_disabled,
             group: num(it, "Group"),
         });
     }
@@ -191,5 +197,27 @@ mod tests {
             (b[1].a, b[1].b, b[1].src_selected.as_str()),
             ((101, 200), (7, 8), "a2.gal")
         );
+    }
+
+    #[test]
+    fn xml_lpm_parses_dis_image_path_with_invalid_image_path_fallback() {
+        let xml = concat!(
+            "<?xml version=\"1.0\" encoding=\"Shift_JIS\"?>",
+            "<PrevMenu><Version>107</Version>",
+            "<Item><Name>spell_a</Name><Left>10</Left><Top>20</Top>",
+            "<Path>a.gal</Path><InImagePath>a_in.gal</InImagePath>",
+            "<DisImagePath>a_dis.gal</DisImagePath><Group>0</Group></Item>",
+            "<Item><Name>spell_b</Name><Left>30</Left><Top>40</Top>",
+            "<Path>b.gal</Path><SettleImagePath>b_sel.gal</SettleImagePath>",
+            "<InvalidImagePath>b_inv.gal</InvalidImagePath><Group>0</Group></Item>",
+            "</PrevMenu>"
+        );
+        let (ver, buttons) = super::parse(xml.as_bytes()).unwrap();
+        assert_eq!(ver, 107);
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0].name, "spell_a");
+        assert_eq!(buttons[0].src_disabled, "a_dis.gal");
+        assert_eq!(buttons[1].name, "spell_b");
+        assert_eq!(buttons[1].src_disabled, "b_inv.gal");
     }
 }

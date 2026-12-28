@@ -738,9 +738,14 @@ impl Vm {
                 if let Some(sys) = raw.strip_prefix('\x01') {
                     let mut it = sys.split("\r\n");
                     let name = it.next().unwrap_or("").to_string();
+                    let delegates = super::sysevent::system_event_delegates_to_onnotify(&name);
                     let mut args = Vec::new();
                     for x in it {
-                        args.push(self.expand_system_event_arg(x));
+                        if delegates {
+                            args.push(x.to_string());
+                        } else {
+                            args.push(self.expand_system_event_arg(x));
+                        }
                     }
                     self.system_text_event(&n, &name, &args);
                     continue;

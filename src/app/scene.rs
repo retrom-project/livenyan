@@ -649,9 +649,114 @@ fn draw_edit_text(
     "edit"
 }
 
+fn cg_caption_glyph_cell_app(maptext: &str, ch: char, cols: u32) -> Option<(u32, u32)> {
+    let norm = maptext.replace("\r\n", "\n").replace('\r', "\n");
+    if norm.contains('\n') {
+        for (row, line) in norm.split('\n').enumerate() {
+            if let Some(col) = line.chars().position(|c| c == ch) {
+                return Some((col as u32, row as u32));
+            }
+        }
+        return None;
+    }
+    let idx = norm.chars().position(|c| c == ch)? as u32;
+    let cols = cols.max(1);
+    Some((idx % cols, idx / cols))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cg_caption_app(
+    canvas: &mut Canvas<Window>,
+    tc: &TextureCreator<WindowContext>,
+    assets: &Assets,
+    vm: &Vm,
+    gfx: &mut Gfx,
+    o: &Obj,
+    alpha: u8,
+    (x, y): (f64, f64),
+    filter: ScaleMode,
+) -> Option<&'static str> {
+    let src = o.str(Prop::SOURCE);
+    let gw = o.int(Prop::GLYPHWIDTH, 0).max(0) as u32;
+    let gh = o.int(Prop::GLYPHHEIGHT, 0).max(0) as u32;
+    let is_cg_caption = o.layer_type == crate::scene::LayerType::CgLabel as u8
+        || (!src.is_empty() && gw > 0 && gh > 0);
+    if !is_cg_caption || src.is_empty() || gw == 0 || gh == 0 {
+        return None;
+    }
+    let raw_text = o.str(Prop::TEXT);
+    if raw_text.is_empty() {
+        return Some("empty cgcaption");
+    }
+    let key = image_for(tc, assets, vm, gfx, &src, filter).or_else(|| {
+        let trimmed = src.trim_start_matches(['\\', '/']);
+        if !trimmed.starts_with("グラフィック\\") && !trimmed.starts_with("グラフィック/") {
+            image_for(tc, assets, vm, gfx, &format!("グラフィック\\{trimmed}"), filter)
+        } else {
+            None
+        }
+    });
+    let Some(key) = key else {
+        return Some("missing cgcaption source");
+    };
+    let Some((texture, sheet_w, sheet_h)) = gfx.images.get_mut(&key) else {
+        return Some("missing cgcaption texture");
+    };
+    texture.set_alpha_mod(alpha);
+    let maptext = o.str(Prop::MAPTEXT);
+    let cols = (*sheet_w / gw).max(1);
+    let line_space = o.int(Prop::LINESPACE, 0).max(0) as f64;
+    let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
+    let explicit_w = o.int(Prop::WIDTH, 0).max(0) as f64;
+    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let max_line_w = lines
+        .iter()
+        .map(|l| l.chars().count() as f64 * f64::from(gw))
+        .fold(0.0f64, f64::max);
+    let box_w = if explicit_w > 0.0 {
+        explicit_w
+    } else {
+        max_line_w
+    };
+    for (li, line) in lines.iter().enumerate() {
+        let line_w = line.chars().count() as f64 * f64::from(gw);
+        let line_x = match align {
+            1 => x + (box_w - line_w) * 0.5,
+            2 => x + (box_w - line_w),
+            _ => x,
+        };
+        let line_y = y + li as f64 * (f64::from(gh) + line_space);
+        for (ci, ch) in line.chars().enumerate() {
+            let Some((col, row)) = cg_caption_glyph_cell_app(&maptext, ch, cols) else {
+                continue;
+            };
+            let sx = col.saturating_mul(gw);
+            let sy = row.saturating_mul(gh);
+            if sx.saturating_add(gw) > *sheet_w || sy.saturating_add(gh) > *sheet_h {
+                continue;
+            }
+            let _ = canvas.copy(
+                texture,
+                Rect::new(sx as i32, sy as i32, gw, gh),
+                Rect::new(
+                    (line_x + ci as f64 * f64::from(gw)).round() as i32,
+                    line_y.round() as i32,
+                    gw,
+                    gh,
+                ),
+            );
+        }
+    }
+    Some("cgcaption")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_caption_text(
     canvas: &mut Canvas<Window>,
     tc: &TextureCreator<WindowContext>,
+    assets: &Assets,
+    vm: &Vm,
     gfx: &mut Gfx,
     font: Option<&mut TextRenderer>,
     o: &Obj,
@@ -661,6 +766,9 @@ fn draw_caption_text(
     filter: ScaleMode,
     text_scale: f32,
 ) -> &'static str {
+    if let Some(st) = draw_cg_caption_app(canvas, tc, assets, vm, gfx, o, alpha, (x, y), filter) {
+        return st;
+    }
     let text = o.str(Prop::TEXT);
     if text.is_empty() {
         return "empty caption";
@@ -705,7 +813,7 @@ fn draw_caption_text(
             font_height.ceil().max(1.0) as u32
         },
     );
-    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), alpha);
+    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x0000_0000), alpha);
     let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
     let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1742,14 +1850,18 @@ pub(super) fn draw_scene(
                 );
             }
             Kind::Caption => {
+                let cx = x - o.int(Prop::OFFSETX, 0) as f64;
+                let cy = y - o.int(Prop::OFFSETY, 0) as f64;
                 st!() = draw_caption_text(
                     canvas,
                     tc,
+                    assets,
+                    vm,
                     gfx,
                     font.as_deref_mut(),
                     o,
                     alpha,
-                    (x, y),
+                    (cx, cy),
                     (lw, lh),
                     filter,
                     text_scale,

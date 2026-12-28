@@ -5605,3 +5605,108 @@ fn modal_dialog_box_shield_blocks_rclick_and_lclick_leak_to_suspended_menu_and_b
         "child button above セーブメモ土台 must still receive clicks"
     );
 }
+
+#[test]
+fn createcg_resolves_graphic_prefix_fallback_and_delegated_cgcharnew_preserves_raw_hashes() {
+    use crate::archive::{GameData, VfArchive, write_vf_archive};
+
+    let vf = write_vf_archive(&[("グラフィック\\UI\\battle\\card.gal", b"GAL_PLACEHOLDER")]).unwrap();
+    let archive =
+        VfArchive::open_source(std::path::PathBuf::from("mem.dat"), Arc::new(vf), |_| None)
+            .unwrap();
+    let data = GameData::from_vf(archive);
+    assert_eq!(
+        super::resolve_system_cg(&data, "UI\\battle\\card.gal").as_deref(),
+        Some("グラフィック\\UI\\battle\\card.gal"),
+        "resolve_system_cg must fall back to グラフィック\\ prefix when direct resolve misses"
+    );
+    assert_eq!(
+        super::resolve_system_cg(&data, "グラフィック\\UI\\battle\\card.gal").as_deref(),
+        Some("グラフィック\\UI\\battle\\card.gal")
+    );
+
+    // Delegated CGCHARNEW must keep raw #ddd CP932 escapes untouched for イベント.lsb -> ■関数.lsb!
+    let mut vm = fixture_vm();
+    vm.scene.create(
+        "メッセージボックス",
+        Kind::Message,
+        HashMap::from([
+            (Prop::VISIBLE, Value::Bool(true)),
+            (Prop::ONNOTIFY, Value::Str("イベント.lsb".into())),
+        ]),
+    );
+    vm.start_play(
+        "メッセージボックス",
+        vec![Pending::Notify(
+            "\x01CGCHARNEW\r\nP_HP\r\nP_HP土台\r\nR\r\nC\r\n1000\r\nL\r\n2\r\n#144#237\r\n1\r\nUI\\gamo12_1.gal\r\n12\r\n17\r\n0123456789+-"
+                .into(),
+        )],
+    );
+    vm.update_plays();
+    let ev = vm
+        .queue
+        .iter()
+        .find(|e| {
+            e.prop == Prop::ONNOTIFY && e.params.first().map(Value::as_str).as_deref() == Some("CGCHARNEW")
+        })
+        .expect("CGCHARNEW must enqueue ONNOTIFY");
+    assert_eq!(
+        ev.params.get(8).map(Value::as_str).as_deref(),
+        Some("#144#237"),
+        "delegated CGCHARNEW must pass raw #ddd argument untouched to ONNOTIFY"
+    );
+}
+
+#[test]
+fn cgcaption_metrics_and_prevmenu_recreation_clear_stale_hidden_items() {
+    let mut vm = fixture_vm();
+
+    // 1. CGCaption computes ORIGWIDTH/ORIGHEIGHT from GLYPHWIDTH/GLYPHHEIGHT/TEXT, NOT sprite sheet size!
+    vm.scene.create(
+        "P_HP",
+        Kind::Caption,
+        HashMap::from([
+            (Prop::SOURCE, Value::Str("グラフィック\\UI\\画像文字\\gamo12_1.gal".into())),
+            (Prop::MAPTEXT, Value::Str("0123456789+-".into())),
+            (Prop::GLYPHWIDTH, Value::Int(12)),
+            (Prop::GLYPHHEIGHT, Value::Int(17)),
+            (Prop::LINESPACE, Value::Int(2)),
+            (Prop::TEXT, Value::Str("345".into())),
+        ]),
+    );
+    vm.scene.get_mut("P_HP").unwrap().layer_type = crate::scene::LayerType::CgLabel as u8;
+    vm.sync_caption_metrics("P_HP");
+    assert_eq!(vm.get_prop("P_HP", Prop::WIDTH), Value::Int(36));
+    assert_eq!(vm.get_prop("P_HP", Prop::HEIGHT), Value::Int(17));
+
+    // Updating TEXT updates ORIGWIDTH/ORIGHEIGHT immediately.
+    vm.apply_set_prop("P_HP", Prop::TEXT, Value::Str("1000\r\n99".into()));
+    assert_eq!(vm.get_prop("P_HP", Prop::WIDTH), Value::Int(48));
+    assert_eq!(vm.get_prop("P_HP", Prop::HEIGHT), Value::Int(36));
+
+    // 2. Recreating a PrevMenu in place (load_prevmenu without ObjDel) clears stale SetVisible(0) flags!
+    vm.scene.create(
+        "選択メニュー",
+        Kind::Menu,
+        HashMap::from([(Prop::VISIBLE, Value::Bool(true))]),
+    );
+    vm.call_engine(
+        Func::SETVISIBLE,
+        &[
+            Value::Str("選択メニュー".into()),
+            Value::Str("魔法_ファストグリーン".into()),
+            Value::Int(0),
+        ],
+        &[],
+    );
+    assert!(
+        !vm.prevmenu_item_visible("選択メニュー", 0, "魔法_ファストグリーン"),
+        "item should initially be hidden"
+    );
+    // Calling load_prevmenu for the same PrevMenu name resets stale per-item flags immediately.
+    vm.load_prevmenu("選択メニュー", "nonexistent_placeholder.lpm");
+    assert!(
+        vm.prevmenu_item_visible("選択メニュー", 0, "魔法_ファストグリーン"),
+        "recreating PrevMenu in place must clear stale hidden flags from previous menu phase"
+    );
+}

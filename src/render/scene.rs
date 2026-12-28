@@ -261,9 +261,127 @@ fn draw_edit_text<B: RenderBackend>(
     }
 }
 
+/// Looks up a glyph's `(col, row)` cell in a `CGCaption` bitmap-font sprite sheet.
+/// Supports both newline-delimited multi-row `MAPTEXT` tables and flat linear `MAPTEXT`
+/// tables wrapping across `cols = sheet_w / glyph_w`.
+fn cg_caption_glyph_cell(maptext: &str, ch: char, cols: u32) -> Option<(u32, u32)> {
+    let norm = maptext.replace("\r\n", "\n").replace('\r', "\n");
+    if norm.contains('\n') {
+        for (row, line) in norm.split('\n').enumerate() {
+            if let Some(col) = line.chars().position(|c| c == ch) {
+                return Some((col as u32, row as u32));
+            }
+        }
+        return None;
+    }
+    let idx = norm.chars().position(|c| c == ch)? as u32;
+    let cols = cols.max(1);
+    Some((idx % cols, idx / cols))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_cg_caption<B: RenderBackend>(
+    backend: &mut B,
+    assets: &Assets,
+    vm: &Vm,
+    gfx: &mut GfxState<B::Tex>,
+    o: &Obj,
+    alpha: u8,
+    (x, y): (f64, f64),
+    filter: Filter,
+) -> bool {
+    let src = o.str(Prop::SOURCE);
+    let gw = o.int(Prop::GLYPHWIDTH, 0).max(0) as u32;
+    let gh = o.int(Prop::GLYPHHEIGHT, 0).max(0) as u32;
+    let is_cg_caption = o.layer_type == crate::scene::LayerType::CgLabel as u8
+        || (!src.is_empty() && gw > 0 && gh > 0);
+    if !is_cg_caption || src.is_empty() || gw == 0 || gh == 0 {
+        return false;
+    }
+    let raw_text = o.str(Prop::TEXT);
+    if raw_text.is_empty() {
+        return true;
+    }
+    let key = image_for(backend, assets, vm, gfx, &src, filter).or_else(|| {
+        let trimmed = src.trim_start_matches(['\\', '/']);
+        if !trimmed.starts_with("グラフィック\\") && !trimmed.starts_with("グラフィック/") {
+            image_for(
+                backend,
+                assets,
+                vm,
+                gfx,
+                &format!("グラフィック\\{trimmed}"),
+                filter,
+            )
+        } else {
+            None
+        }
+    });
+    let Some(key) = key else {
+        return true;
+    };
+    let Some((texture, sheet_w, sheet_h)) = gfx.images.get(&key) else {
+        return true;
+    };
+    let maptext = o.str(Prop::MAPTEXT);
+    let cols = (*sheet_w / gw).max(1);
+    let line_space = o.int(Prop::LINESPACE, 0).max(0) as f64;
+    let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
+    let explicit_w = o.int(Prop::WIDTH, 0).max(0) as f64;
+    let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let max_line_w = lines
+        .iter()
+        .map(|l| l.chars().count() as f64 * f64::from(gw))
+        .fold(0.0f64, f64::max);
+    let box_w = if explicit_w > 0.0 {
+        explicit_w
+    } else {
+        max_line_w
+    };
+    let brightness = brightness_uniform(o.int(Prop::BRIGHTNESS, 0));
+    backend.set_brightness(brightness);
+    for (li, line) in lines.iter().enumerate() {
+        let line_w = line.chars().count() as f64 * f64::from(gw);
+        let line_x = match align {
+            1 => x + (box_w - line_w) * 0.5,
+            2 => x + (box_w - line_w),
+            _ => x,
+        };
+        let line_y = y + li as f64 * (f64::from(gh) + line_space);
+        for (ci, ch) in line.chars().enumerate() {
+            let Some((col, row)) = cg_caption_glyph_cell(&maptext, ch, cols) else {
+                continue;
+            };
+            let sx = col.saturating_mul(gw);
+            let sy = row.saturating_mul(gh);
+            if sx.saturating_add(gw) > *sheet_w || sy.saturating_add(gh) > *sheet_h {
+                continue;
+            }
+            backend.blit(
+                texture,
+                Some(Rect::new(sx as f32, sy as f32, gw as f32, gh as f32)),
+                Rect::new(
+                    (line_x + ci as f64 * f64::from(gw)) as f32,
+                    line_y as f32,
+                    gw as f32,
+                    gh as f32,
+                ),
+                alpha,
+                [255, 255, 255],
+                Blend::Blend,
+            );
+        }
+    }
+    backend.set_brightness(0.0);
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_caption_text<B: RenderBackend>(
     backend: &mut B,
+    assets: &Assets,
+    vm: &Vm,
     gfx: &mut GfxState<B::Tex>,
     font: Option<&mut TextRenderer>,
     o: &Obj,
@@ -272,6 +390,9 @@ fn draw_caption_text<B: RenderBackend>(
     (lw, _lh): (u32, u32),
     filter: Filter,
 ) {
+    if draw_cg_caption(backend, assets, vm, gfx, o, alpha, (x, y), filter) {
+        return;
+    }
     let raw_text = o.str(Prop::TEXT);
     if raw_text.is_empty() {
         return;
@@ -287,7 +408,8 @@ fn draw_caption_text<B: RenderBackend>(
         .unwrap_or(24.0) as f32;
     let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
     let line_count = text.lines().count().max(1) as u32;
-    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x00FF_FFFF), 255);
+    // Delphi/LiveMaker TFont.Color defaults to clBlack (0) when FONTCOLOR is omitted.
+    let font_color = tcolor(o.int(Prop::FONTCOLOR, 0x0000_0000), 255);
     let font_style = o.int(Prop::FONTSTYLE, 0).clamp(0, 15) as u8;
     let align = o.int(Prop::HALIGN, 0).clamp(0, 2) as u8;
     let shadow = o.get(Prop::FONTSHADOW).is_some_and(Value::truthy);
@@ -1307,6 +1429,8 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 let cy = y - o.int(Prop::OFFSETY, 0) as f64;
                 draw_caption_text(
                     backend,
+                    assets,
+                    vm,
                     gfx,
                     font.as_deref_mut(),
                     o,
@@ -1566,5 +1690,18 @@ mod tests {
         let noise = vm.scene.get("ノイズ").unwrap();
         let clip = ancestor_clip_rect(&vm, noise).expect("sized Button parent must clip child");
         assert_eq!((clip.x, clip.y, clip.w, clip.h), (100.0, 200.0, 260.0, 40.0));
+    }
+
+    #[test]
+    fn cg_caption_glyph_cell_supports_flat_and_multiline_maptext() {
+        // 1-row horizontal strip: 144x17 with glyph_w=12 -> 12 cols
+        assert_eq!(cg_caption_glyph_cell("0123456789+-", '0', 12), Some((0, 0)));
+        assert_eq!(cg_caption_glyph_cell("0123456789+-", '9', 12), Some((9, 0)));
+        assert_eq!(cg_caption_glyph_cell("0123456789+-", '-', 12), Some((11, 0)));
+        assert_eq!(cg_caption_glyph_cell("0123456789+-", ' ', 12), None);
+        // Flat wrapping multi-row grid (cols=4)
+        assert_eq!(cg_caption_glyph_cell("0123456789", '5', 4), Some((1, 1)));
+        // Explicit newline-delimited multi-row maptext
+        assert_eq!(cg_caption_glyph_cell("0123\r\n4567", '6', 10), Some((2, 1)));
     }
 }

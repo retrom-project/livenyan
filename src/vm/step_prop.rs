@@ -231,7 +231,15 @@ impl Vm {
             && kind == Kind::Caption
             && matches!(
                 p,
-                Prop::TEXT | Prop::FONTHEIGHT | Prop::FONTSTYLE | Prop::FONTNAME | Prop::LINESPACE
+                Prop::TEXT
+                    | Prop::FONTHEIGHT
+                    | Prop::FONTSTYLE
+                    | Prop::FONTNAME
+                    | Prop::LINESPACE
+                    | Prop::GLYPHWIDTH
+                    | Prop::GLYPHHEIGHT
+                    | Prop::MAPTEXT
+                    | Prop::SOURCE
             )
         {
             self.sync_caption_metrics(obj);

@@ -297,6 +297,29 @@ pub(crate) fn resolve_system_sound(
     None
 }
 
+/// Resolves a `CREATECG`/`CHANGECG` graphic asset path with native LiveNovel `グラフィック\`
+/// prefix fallback (`ノベルシステム\メッセージボックス\イベント.lsb`).
+pub(crate) fn resolve_system_cg(
+    data: &crate::archive::GameData,
+    source: &str,
+) -> Option<String> {
+    if source.is_empty() {
+        return None;
+    }
+    if let Some(found) = data.resolve(source, crate::assets::IMAGE_EXTS) {
+        return Some(found);
+    }
+    let trimmed = source.trim_start_matches(['\\', '/']);
+    if !trimmed.starts_with("グラフィック\\")
+        && !trimmed.starts_with("グラフィック/")
+        && let Some(found) =
+            data.resolve(&format!("グラフィック\\{trimmed}"), crate::assets::IMAGE_EXTS)
+    {
+        return Some(found);
+    }
+    None
+}
+
 impl CinemaPlayback {
     pub fn playhead_ms(&self, now: f64) -> f64 {
         let eff_now = self.paused_at.unwrap_or(now);
@@ -2719,9 +2742,9 @@ impl Vm {
         }
     }
 
-    /// Measures a `Caption` object's rendered `(width, height)` using the active font and
-    /// `prepare_display_text`, and caches the result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp`
-    /// and click hit-testing (`pointer_box`) stay pixel-accurate immediately after creation/edit.
+    /// Measures a `Caption` or `CGCaption` object's rendered `(width, height)` and caches the
+    /// result in `ORIGWIDTH`/`ORIGHEIGHT` so `GetProp` and click hit-testing stay pixel-accurate
+    /// immediately after creation/edit.
     pub(crate) fn sync_caption_metrics(&mut self, name: &str) {
         let Some(o) = self.scene.get(name) else {
             return;
@@ -2730,6 +2753,35 @@ impl Vm {
             return;
         }
         let raw_text = o.str(Prop::TEXT);
+        let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+        let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+        let is_cg_caption = o.layer_type == crate::scene::LayerType::CgLabel as u8
+            || (glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty());
+        if is_cg_caption && glyph_w > 0 && glyph_h > 0 {
+            let line_space = o.int(Prop::LINESPACE, 0).max(0);
+            let normalized = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+            let max_chars = if normalized.is_empty() {
+                0i64
+            } else {
+                normalized
+                    .split('\n')
+                    .map(|line| line.chars().count() as i64)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let line_count = if normalized.is_empty() {
+                1i64
+            } else {
+                normalized.split('\n').count().max(1) as i64
+            };
+            let measured_w = max_chars * glyph_w;
+            let measured_h = line_count * glyph_h + (line_count - 1).max(0) * line_space;
+            if let Some(obj) = self.scene.get_mut(name) {
+                obj.props.insert(Prop::ORIGWIDTH, Value::Int(measured_w));
+                obj.props.insert(Prop::ORIGHEIGHT, Value::Int(measured_h));
+            }
+            return;
+        }
         let family = o.str(Prop::FONTNAME);
         let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f32;
         let line_space = o.int(Prop::LINESPACE, 0).max(0) as f32;
@@ -2828,10 +2880,21 @@ impl Vm {
         if let Some(o) = self.scene.get(obj) {
             if matches!(p, Prop::WIDTH | Prop::ORIGWIDTH) {
                 if o.kind == Kind::Caption {
-                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int).filter(|&w| w > 0) {
-                        return Value::Int(ow);
+                    if let Some(ow) = o.get(Prop::ORIGWIDTH).map(Value::as_int) {
+                        return Value::Int(ow.max(0));
                     }
                     let raw = o.str(Prop::TEXT);
+                    let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+                    let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+                    if glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty() {
+                        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+                        let max_chars = norm
+                            .split('\n')
+                            .map(|line| line.chars().count() as i64)
+                            .max()
+                            .unwrap_or(0);
+                        return Value::Int(max_chars * glyph_w);
+                    }
                     let text = crate::text::prepare_display_text(&raw);
                     let font_h = o.int(Prop::FONTHEIGHT, 24).max(1) as f64;
                     let max_w = text
@@ -2842,9 +2905,7 @@ impl Vm {
                                 .sum::<f64>()
                         })
                         .fold(0.0f64, f64::max);
-                    if max_w > 0.0 {
-                        return Value::Int(max_w.ceil() as i64);
-                    }
+                    return Value::Int(max_w.ceil() as i64);
                 }
                 let src = o.str(Prop::SOURCE);
                 if let Some((w, _)) = self.slider_asset_size(&src) {
@@ -2852,13 +2913,20 @@ impl Vm {
                 }
             } else if matches!(p, Prop::HEIGHT | Prop::ORIGHEIGHT) {
                 if o.kind == Kind::Caption {
-                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int).filter(|&h| h > 0) {
-                        return Value::Int(oh);
+                    if let Some(oh) = o.get(Prop::ORIGHEIGHT).map(Value::as_int) {
+                        return Value::Int(oh.max(0));
                     }
                     let raw = o.str(Prop::TEXT);
+                    let glyph_w = o.int(Prop::GLYPHWIDTH, 0).max(0);
+                    let glyph_h = o.int(Prop::GLYPHHEIGHT, 0).max(0);
+                    let linespace = o.int(Prop::LINESPACE, 0).max(0);
+                    if glyph_w > 0 && glyph_h > 0 && !o.str(Prop::SOURCE).is_empty() {
+                        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+                        let lines = norm.split('\n').count().max(1) as i64;
+                        return Value::Int(lines * glyph_h + (lines - 1).max(0) * linespace);
+                    }
                     let text = crate::text::prepare_display_text(&raw);
                     let font_h = o.int(Prop::FONTHEIGHT, 24).max(1);
-                    let linespace = o.int(Prop::LINESPACE, 0);
                     let lines = text.lines().count().max(1) as i64;
                     return Value::Int(lines * (font_h + linespace));
                 }

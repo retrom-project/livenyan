@@ -1,5 +1,4 @@
-use super::{Event, Vm, resolve_system_sound, volume_gain};
-use crate::assets::IMAGE_EXTS;
+use super::{Event, Vm, resolve_system_cg, resolve_system_sound, volume_gain};
 use crate::lsb::expr::Value;
 use crate::lsb::names::Prop;
 use crate::scene::{Kind, Motion};
@@ -44,7 +43,56 @@ fn cg_priority(name: &str, args: &[String]) -> Option<i64> {
     None
 }
 
+/// Returns `true` when `system_text_event` delegates `name` to the message box's `ONNOTIFY`
+/// handler (`イベント.lsb`). Delegated events must receive raw unexpanded arguments because
+/// LiveNovel's own `■関数.lsb` (`文字列計算`) decodes `#ddd` and `?#ddd` escapes itself.
+pub(super) fn system_event_delegates_to_onnotify(name: &str) -> bool {
+    !matches!(
+        name,
+        "PAUSE"
+            | "TEXTCLEAR"
+            | "WAITPLAY"
+            | "PLAYMOVIE"
+            | "STOPMOVIE"
+            | "CREATECG"
+            | "CHANGECG"
+            | "DELETECG"
+            | "PLAYSND"
+            | "STOPSND"
+            | "TEXTSPD"
+            | "TXSPF"
+            | "TXSPN"
+            | "TXSPS"
+            | "SYSMENUON"
+            | "WAIT"
+            | "OPENURL"
+            | "WALLPAPER"
+            | "WAITFOR"
+            | "QUAKE"
+            | "STOPQUAKE"
+            | "QUAKESTOP"
+            | "CHGVOL"
+            | ""
+    )
+}
+
 impl Vm {
+    fn load_system_cg_movie(&self, src: &str) -> Result<Option<(String, crate::lcm::Movie)>, String> {
+        if let Some(movie) = self.load_lcm_movie(src)? {
+            return Ok(Some((src.to_string(), movie)));
+        }
+        let trimmed = src.trim_start_matches(['\\', '/']);
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("グラフィック\\")
+            && !trimmed.starts_with("グラフィック/")
+        {
+            let prefixed = format!("グラフィック\\{trimmed}");
+            if let Some(movie) = self.load_lcm_movie(&prefixed)? {
+                return Ok(Some((prefixed, movie)));
+            }
+        }
+        Ok(None)
+    }
     /// Nombre del componente que el sistema LiveNovel usa para `{PLAYMOVIE archivo.wmv}`.
     const TEXT_MOVIE: &'static str = "ムービー";
 
@@ -382,10 +430,10 @@ impl Vm {
                                     }
                                 }
                             };
-                            match self.load_lcm_movie(src) {
-                                Ok(Some(movie)) => {
+                            match self.load_system_cg_movie(src) {
+                                Ok(Some((movie_src, movie))) => {
                                     let (mw, mh) = (movie.width as i64, movie.height as i64);
-                                    self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
+                                    self.scene.set(&obj, Prop::SOURCE, Value::Str(movie_src));
                                     realign_cg(self, mw, mh);
                                     if let Some(a) = alpha {
                                         self.scene
@@ -406,11 +454,14 @@ impl Vm {
                                 Ok(None) => {}
                             }
                             self.clear_clock(&obj);
-                            if let Some(r) = self.assets.data().resolve(src, IMAGE_EXTS) {
-                                self.assets.request(&r);
+                            let resolved = resolve_system_cg(self.assets.data(), src);
+                            let effective_src = resolved.as_deref().unwrap_or(src);
+                            if let Some(r) = &resolved {
+                                self.assets.request(r);
                             }
-                            self.scene.set(&obj, Prop::SOURCE, Value::Str(src.clone()));
-                            if let Some((iw, ih)) = self.slider_asset_size(src) {
+                            self.scene
+                                .set(&obj, Prop::SOURCE, Value::Str(effective_src.to_string()));
+                            if let Some((iw, ih)) = self.slider_asset_size(effective_src) {
                                 realign_cg(self, iw as i64, ih as i64);
                             }
                             if let Some(a) = alpha {
@@ -419,7 +470,7 @@ impl Vm {
                                     .retain(|m| !(m.obj == obj && m.prop == Prop::ALPHA));
                                 self.scene.set(&obj, Prop::ALPHA, Value::Int(a));
                             }
-                            self.watch_anim(&obj, src);
+                            self.watch_anim(&obj, effective_src);
                         }
                     }
                     log::debug!("CHANGECG {obj:?} -> {src:?}");
@@ -497,18 +548,27 @@ impl Vm {
                         Kind::Box
                     }
                     None => {
-                        movie = match self.load_lcm_movie(src) {
-                            Ok(movie) => movie,
+                        let mut movie_src: Option<String> = None;
+                        movie = match self.load_system_cg_movie(src) {
+                            Ok(Some((resolved_movie_src, movie))) => {
+                                movie_src = Some(resolved_movie_src);
+                                Some(movie)
+                            }
+                            Ok(None) => None,
                             Err(e) => {
                                 log::warn!("{name} {obj:?}: cannot load movie: {e}");
                                 None
                             }
                         };
-                        let resolved = self.assets.data().resolve(src, IMAGE_EXTS);
+                        let resolved = resolve_system_cg(self.assets.data(), src);
+                        let effective_src = movie_src
+                            .as_deref()
+                            .or(resolved.as_deref())
+                            .unwrap_or(src);
                         let size = movie
                             .as_ref()
                             .map(|m| (m.width, m.height))
-                            .or_else(|| self.slider_asset_size(src));
+                            .or_else(|| self.slider_asset_size(effective_src));
                         if movie.is_none()
                             && let Some(r) = &resolved
                         {
@@ -556,7 +616,7 @@ impl Vm {
                                 (prev_left, prev_top)
                             }
                         };
-                        props.insert(Prop::SOURCE, Value::Str(src.clone()));
+                        props.insert(Prop::SOURCE, Value::Str(effective_src.to_string()));
                         props.insert(Prop::LEFT, Value::Int(x));
                         props.insert(Prop::TOP, Value::Int(y));
                         props.insert(Prop::ORIGWIDTH, Value::Int(iw));
@@ -950,11 +1010,12 @@ impl Vm {
                 let mut params = vec![Value::Str(name.to_string())];
                 params.extend(args.iter().cloned().map(Value::Str));
                 if !self.fire(boxname, Prop::ONNOTIFY, params)
-                    && let Some(target) = args.first().filter(|t| !t.is_empty())
+                    && let Some(raw_target) = args.first().filter(|t| !t.is_empty())
                 {
+                    let target = self.expand_system_event_arg(raw_target);
                     let pause = name == "PAUSEMEDIA";
-                    self.apply_set_prop(target, Prop::PAUSED, Value::Bool(pause));
-                    self.apply_set_prop(target, Prop::ANIPAUSED, Value::Bool(pause));
+                    self.apply_set_prop(&target, Prop::PAUSED, Value::Bool(pause));
+                    self.apply_set_prop(&target, Prop::ANIPAUSED, Value::Bool(pause));
                 }
             }
             "MOTION" | "NAMELABEL" | "FACE" | "CGCHARNEW" | "CGCHARCHG" => {

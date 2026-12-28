@@ -460,6 +460,12 @@ impl Vm {
     /// coinciden con el tamaño de su imagen son tamaño y la posición son unk15/unk16; si no,
     /// son la posición (**no confirmado**, H22; los números van a debug).
     pub(crate) fn load_prevmenu(&mut self, name: &str, src: &str) {
+        // Recreating a PrevMenu in place (without a prior ObjDel) must reset stale per-item
+        // visibility/enabled/selection flags from any previous PrevMenu of the same name.
+        self.visible.retain(|(obj, _), _| obj != name);
+        self.enabled.retain(|(obj, _), _| obj != name);
+        self.selected.retain(|(obj, _), _| obj != name);
+        self.checked.retain(|(obj, _), _| obj != name);
         let data = self.assets.data().clone();
         let Some(file) = data.resolve(src, &[".lpm"]) else {
             log::warn!("PrevMenu {name}: {src:?} not found");
