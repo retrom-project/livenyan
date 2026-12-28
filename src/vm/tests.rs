@@ -1522,6 +1522,7 @@ fn applies_catalog_translation_to_static_textins() {
                 .iter()
                 .map(|item| match item {
                     TextItem::Char(character) => character.as_str(),
+                    TextItem::Ruby { base, .. } => base.as_str(),
                     TextItem::Newline => "\n",
                     TextItem::Image { .. } | TextItem::Style(_) => "",
                 })
@@ -1579,6 +1580,7 @@ fn translates_selected_menu_values_when_inserted_into_text() {
         .iter()
         .map(|item| match item {
             TextItem::Char(character) => character.as_str(),
+            TextItem::Ruby { base, .. } => base.as_str(),
             TextItem::Newline => "\n",
             TextItem::Image { .. } | TextItem::Style(_) => "",
         })

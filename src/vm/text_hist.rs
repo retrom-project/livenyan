@@ -153,6 +153,13 @@ impl Vm {
             let font_style = (d.raw[2] > 0 && d.raw[2] < 16).then_some(d.raw[2] as u8);
             TextStyle { color, font_style }
         };
+        let decorator_ruby = |decor_idx: i32| -> Option<&str> {
+            (decor_idx >= 0)
+                .then(|| tw.decorators.get(decor_idx as usize))
+                .flatten()
+                .map(|d| d.ruby.as_str())
+                .filter(|r| !r.is_empty())
+        };
         let flush = |plan: &mut Vec<Pending>,
                      cur: &mut Vec<TextItem>,
                      hist_buf: &mut Vec<TextItem>,
@@ -185,7 +192,10 @@ impl Vm {
                 Glyph::Char { condition, .. } if matches_live(*condition)
             )
         });
-        for g in &tw.body {
+        let mut body_idx = 0usize;
+        while body_idx < tw.body.len() {
+            let g = &tw.body[body_idx];
+            body_idx += 1;
             match g {
                 Glyph::Char {
                     ch,
@@ -194,19 +204,55 @@ impl Vm {
                     ..
                 } => {
                     let style = decorator_style(*decorator);
-                    if matches_live(*condition) {
-                        if style != last_live_style {
-                            cur.push(TextItem::Style(style));
-                            last_live_style = style;
+                    if let Some(ruby) = decorator_ruby(*decorator) {
+                        let mut base = ch.clone();
+                        while let Some(Glyph::Char {
+                            ch: next_ch,
+                            decorator: next_dec,
+                            condition: next_cond,
+                            ..
+                        }) = tw.body.get(body_idx)
+                        {
+                            if *next_dec == *decorator && *next_cond == *condition {
+                                base.push_str(next_ch);
+                                body_idx += 1;
+                            } else {
+                                break;
+                            }
                         }
-                        cur.push(TextItem::Char(ch.clone()));
-                    }
-                    if keep_history && matches_history(*condition) {
-                        if style != last_hist_style {
-                            hist_buf.push(TextItem::Style(style));
-                            last_hist_style = style;
+                        let item = TextItem::Ruby {
+                            base,
+                            ruby: ruby.to_string(),
+                        };
+                        if matches_live(*condition) {
+                            if style != last_live_style {
+                                cur.push(TextItem::Style(style));
+                                last_live_style = style;
+                            }
+                            cur.push(item.clone());
                         }
-                        hist_buf.push(TextItem::Char(ch.clone()));
+                        if keep_history && matches_history(*condition) {
+                            if style != last_hist_style {
+                                hist_buf.push(TextItem::Style(style));
+                                last_hist_style = style;
+                            }
+                            hist_buf.push(item);
+                        }
+                    } else {
+                        if matches_live(*condition) {
+                            if style != last_live_style {
+                                cur.push(TextItem::Style(style));
+                                last_live_style = style;
+                            }
+                            cur.push(TextItem::Char(ch.clone()));
+                        }
+                        if keep_history && matches_history(*condition) {
+                            if style != last_hist_style {
+                                hist_buf.push(TextItem::Style(style));
+                                last_hist_style = style;
+                            }
+                            hist_buf.push(TextItem::Char(ch.clone()));
+                        }
                     }
                 }
                 Glyph::Var { name, .. } => {
@@ -1659,5 +1705,122 @@ mod tests {
             .collect();
         assert_eq!(hist_text, "时弥\n【Retrom实测】鲷鱼烧·邋遢·骤\n勇者大人");
         vm.set_text_hook(None);
+    }
+
+    #[test]
+    fn tpword_ruby_decorator_groups_contiguous_base_chars_for_live_and_history() {
+        let p =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/game.exe");
+        let data = crate::archive::GameData::open(&p).unwrap();
+        let assets = std::sync::Arc::new(crate::assets::Assets::new(data, 2, 64));
+        let mut vm = Vm::new(
+            assets,
+            "ゲームメイン.lsb",
+            crate::vm::Options {
+                pick: None,
+                trace_conds: false,
+                screen: (800, 600),
+                cinema_ms: 0.0,
+                text_cps: 0.0,
+                lookahead: 0,
+                trace: false,
+                show_text: false,
+            },
+        )
+        .unwrap();
+        vm.scene
+            .create("メッセージボックス", Kind::Message, HashMap::new());
+        let tw = crate::lsb::TpWord {
+            version: 102,
+            decorators: vec![
+                crate::lsb::tpword::Decorator {
+                    ruby: String::new(),
+                    raw: [u32::MAX, u32::MAX, 0, 0],
+                },
+                crate::lsb::tpword::Decorator {
+                    ruby: "ぜんらとうこうスクール".into(),
+                    raw: [0x00FF_AAAA, u32::MAX, 1, 0],
+                },
+            ],
+            body: vec![
+                Glyph::Char {
+                    ch: "「".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "全".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "裸".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "登".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "校".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "学".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "園".into(),
+                    decorator: 1,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+                Glyph::Char {
+                    ch: "」".into(),
+                    decorator: 0,
+                    link: -1,
+                    speed: 0,
+                    condition: -1,
+                },
+            ],
+            ..Default::default()
+        };
+
+        vm.run_text("メッセージボックス", &tw, false, true, false);
+        vm.update_plays();
+
+        let obj = vm.scene.get("メッセージボックス").unwrap();
+        assert!(obj.text.iter().any(|it| matches!(
+            it,
+            TextItem::Ruby { base, ruby }
+            if base == "全裸登校学園" && ruby == "ぜんらとうこうスクール"
+        )));
+        assert_eq!(
+            vm.get_prop("メッセージボックス", Prop::TEXT),
+            Value::Str("「全裸登校学園」".into())
+        );
+        let hist = vm.build_history_items(false);
+        assert!(hist.iter().any(|it| matches!(
+            it,
+            TextItem::Ruby { base, ruby }
+            if base == "全裸登校学園" && ruby == "ぜんらとうこうスクール"
+        )));
     }
 }

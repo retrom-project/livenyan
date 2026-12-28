@@ -30,6 +30,7 @@ fn message_text_string(items: &[TextItem]) -> String {
     for item in items {
         match item {
             TextItem::Char(ch) => s.push_str(ch),
+            TextItem::Ruby { base, .. } => s.push_str(base),
             TextItem::Newline => s.push_str("\r\n"),
             TextItem::Image { .. } | TextItem::Style(_) => {}
         }

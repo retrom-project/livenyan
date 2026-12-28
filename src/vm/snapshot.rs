@@ -172,6 +172,11 @@ impl Writer {
                 self.u32(style.color.unwrap_or(u32::MAX));
                 self.u8(style.font_style.unwrap_or(u8::MAX));
             }
+            TextItem::Ruby { base, ruby } => {
+                self.u8(4);
+                self.str(base);
+                self.str(ruby);
+            }
         }
     }
     fn pending(&mut self, p: &Pending) {
@@ -448,6 +453,10 @@ impl<'a> Reader<'a> {
                     font_style: (s != u8::MAX).then_some(s),
                 }))
             }
+            4 => Ok(TextItem::Ruby {
+                base: self.str()?,
+                ruby: self.str()?,
+            }),
             tag => Err(format!("bad TextItem tag {tag}")),
         }
     }

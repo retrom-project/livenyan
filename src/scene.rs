@@ -176,6 +176,7 @@ pub enum TextItem {
     Newline,
     Image { source: String, align: u8 },
     Style(TextStyle),
+    Ruby { base: String, ruby: String },
 }
 
 /// Elementos pendientes de la reproducción de texto de un objeto de mensaje.
