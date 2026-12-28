@@ -608,6 +608,8 @@ mod tests {
         destroyed_external_videos: Vec<u32>,
         destroyed_all_external_videos: usize,
         context_lost: bool,
+        brightness: f32,
+        blit_brightnesses: Vec<(f32, [u8; 3])>,
     }
 
     impl MockBackend {
@@ -622,6 +624,8 @@ mod tests {
                 destroyed_external_videos: Vec::new(),
                 destroyed_all_external_videos: 0,
                 context_lost: false,
+                brightness: 0.0,
+                blit_brightnesses: Vec::new(),
             }
         }
     }
@@ -664,6 +668,7 @@ mod tests {
         fn clear(&mut self, _color: Color) {
             self.clears += 1;
             self.draw_log.clear();
+            self.blit_brightnesses.clear();
         }
 
         fn fill_rect(&mut self, rect: Rect, _color: Color, _blend: super::super::Blend) {
@@ -679,11 +684,16 @@ mod tests {
             _src: Option<Rect>,
             _dst: Rect,
             _alpha: u8,
-            _color_mod: [u8; 3],
+            color_mod: [u8; 3],
             _blend: super::super::Blend,
         ) {
             self.blits += 1;
+            self.blit_brightnesses.push((self.brightness, color_mod));
             self.draw_log.push("blit".into());
+        }
+
+        fn set_brightness(&mut self, brightness: f32) {
+            self.brightness = brightness;
         }
 
         fn blit_external_video(
@@ -983,5 +993,75 @@ mod tests {
         assert!(session.backend().clears > clears_while_lost);
         assert!(session.backend().blits > blits_while_lost);
         assert_eq!(session.gfx.images.len(), initial_textures);
+    }
+
+    #[test]
+    fn brightness_uses_subtractive_additive_backend_uniform_without_white_fill_overlay() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/render");
+        let files: Vec<(String, Arc<dyn ByteSource>)> = ["ゲームメイン.lsb", "pic.gal"]
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(name)).unwrap();
+                (
+                    name.to_string(),
+                    Arc::new(bytes) as Arc<dyn ByteSource>,
+                )
+            })
+            .collect();
+        let data = GameData::open_host(files).unwrap();
+        let mut session = WebSession::new(data, "fixture", MockBackend::new(), None, 48_000).unwrap();
+        session.step(0.0);
+
+        let img_name = session
+            .vm
+            .scene
+            .draw_order()
+            .into_iter()
+            .find(|o| o.kind == crate::scene::Kind::Image)
+            .map(|o| o.name.clone())
+            .expect("fixture image object");
+
+        // Negative brightness (-180) uses u_brightness = -180/255 with [255,255,255] color_mod.
+        session
+            .vm
+            .scene
+            .set(&img_name, crate::lsb::Prop::BRIGHTNESS, crate::lsb::expr::Value::Int(-180));
+        session.rerender_current_frame();
+        assert!(
+            session.backend().blit_brightnesses.iter().any(|&(b, cm)| {
+                (b - (-180.0 / 255.0)).abs() < 1e-5 && cm == [255, 255, 255]
+            }),
+            "negative BRIGHTNESS must pass u_brightness without multiplicative color_mod: {:?}",
+            session.backend().blit_brightnesses
+        );
+        assert_eq!(
+            session.backend().brightness,
+            0.0,
+            "brightness uniform must reset to 0.0 after image blit"
+        );
+
+        // Positive brightness (+128) uses u_brightness = +128/255 with zero white fill_rect overlay.
+        session
+            .vm
+            .scene
+            .set(&img_name, crate::lsb::Prop::BRIGHTNESS, crate::lsb::expr::Value::Int(128));
+        session.rerender_current_frame();
+        assert!(
+            session.backend().blit_brightnesses.iter().any(|&(b, cm)| {
+                (b - (128.0 / 255.0)).abs() < 1e-5 && cm == [255, 255, 255]
+            }),
+            "positive BRIGHTNESS must pass u_brightness without multiplicative color_mod: {:?}",
+            session.backend().blit_brightnesses
+        );
+        assert!(
+            !session
+                .backend()
+                .draw_log
+                .iter()
+                .any(|entry| entry.starts_with("fill:")),
+            "positive BRIGHTNESS must not emit white fill_rect overlays: {:?}",
+            session.backend().draw_log
+        );
+        assert_eq!(session.backend().brightness, 0.0);
     }
 }

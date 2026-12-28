@@ -5,7 +5,7 @@ use super::{
 use crate::assets::{Asset, Assets, IMAGE_EXTS};
 use crate::config::Config;
 use crate::lsb::{Prop, expr::Value};
-use crate::scene::{Kind, Obj, TextItem, brightness_draw};
+use crate::scene::{Kind, Obj, TextItem, brightness_uniform};
 use crate::slider::{SliderPart, slider_size};
 use crate::text::{FontCacheKey, TextRenderer, tcolor};
 use crate::vm::Vm;
@@ -825,9 +825,10 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                 } else {
                     0.0
                 };
-                let (brightness_rgb, brightness_white) = brightness_draw(o.int(Prop::BRIGHTNESS, 0));
+                let brightness = brightness_uniform(o.int(Prop::BRIGHTNESS, 0));
                 if let Some((texture, _, _)) = gfx.images.get(&current_key) {
-                    let color_mod = [brightness_rgb, brightness_rgb, brightness_rgb];
+                    let color_mod = [255, 255, 255];
+                    backend.set_brightness(brightness);
                     if o.kind == Kind::Tile {
                         let mut ty = 0.0;
                         while ty < dh {
@@ -884,14 +885,7 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                             );
                         }
                     }
-                }
-                if brightness_white > 0 {
-                    let white_alpha = (u16::from(alpha) * u16::from(brightness_white) / 255) as u8;
-                    backend.fill_rect(
-                        Rect::new(x as f32, y as f32, dw, dh),
-                        Color::rgba(255, 255, 255, white_alpha),
-                        Blend::Blend,
-                    );
+                    backend.set_brightness(0.0);
                 }
                 if o.kind == Kind::Button {
                     let raw_text = o.str(Prop::TEXT);
@@ -1353,26 +1347,18 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                     let dst = Rect::new((vx + qx) as f32, (vy + qy) as f32, vw as f32, vh as f32);
                     let flip_h = o.get(Prop::FLIPH).is_some_and(Value::truthy);
                     let flip_v = o.get(Prop::FLIPV).is_some_and(Value::truthy);
-                    let (brightness_rgb, brightness_white) =
-                        brightness_draw(o.int(Prop::BRIGHTNESS, 0));
-                    let blitted = backend.blit_external_video(
+                    let brightness = brightness_uniform(o.int(Prop::BRIGHTNESS, 0));
+                    backend.set_brightness(brightness);
+                    let _ = backend.blit_external_video(
                         video_id,
                         dst,
                         alpha,
-                        [brightness_rgb, brightness_rgb, brightness_rgb],
+                        [255, 255, 255],
                         Blend::Blend,
                         flip_h,
                         flip_v,
                     );
-                    if blitted && brightness_white > 0 {
-                        let white_alpha =
-                            (u16::from(alpha) * u16::from(brightness_white) / 255) as u8;
-                        backend.fill_rect(
-                            dst,
-                            Color::rgba(255, 255, 255, white_alpha),
-                            Blend::Blend,
-                        );
-                    }
+                    backend.set_brightness(0.0);
                     continue;
                 }
                 let Some(video_frame) = vm.video_frame_pair(&o.name, vm.now) else {
@@ -1426,6 +1412,8 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                         f64::from(video_height)
                     };
                     let (vx, vy, vw, vh) = vm.scene.placed_rect(o, base_w, base_h);
+                    let brightness = brightness_uniform(o.int(Prop::BRIGHTNESS, 0));
+                    backend.set_brightness(brightness);
                     backend.blit(
                         texture,
                         None,
@@ -1434,6 +1422,7 @@ pub(crate) fn draw_scene<B: RenderBackend>(
                         [255, 255, 255],
                         Blend::Blend,
                     );
+                    backend.set_brightness(0.0);
                 }
             }
             _ => {}

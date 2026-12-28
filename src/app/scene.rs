@@ -208,6 +208,52 @@ pub(super) fn should_interpolate_gal(
         && object_area >= screen_area / 3.0
 }
 
+fn brightness_texture_key(
+    tc: &TextureCreator<WindowContext>,
+    assets: &Assets,
+    vm: &Vm,
+    gfx: &mut Gfx,
+    base_key: &str,
+    frame_key: &str,
+    frame_idx: usize,
+    brightness: i16,
+    filter: ScaleMode,
+) -> String {
+    if brightness == 0 {
+        return frame_key.to_string();
+    }
+    let variant_key = format!("{frame_key}#b={brightness}");
+    if gfx.images.contains_key(&variant_key) {
+        touch_image_texture_source(gfx, &variant_key);
+        return variant_key;
+    }
+    let img = vm.vfs_image(base_key).or_else(|| match assets.try_get(base_key) {
+        Some(Asset::Image(image)) => Some(image),
+        _ => None,
+    });
+    let Some(img) = img else {
+        return frame_key.to_string();
+    };
+    let Some(pixels) = gal_frame_pixels(&img, frame_idx) else {
+        return frame_key.to_string();
+    };
+    let adjusted = crate::scene::apply_brightness_rgba(pixels, brightness);
+    let bytes = adjusted.len();
+    make_image_texture_cache_room(gfx, bytes, &variant_key);
+    let Some(texture) = upload(tc, img.w, img.h, &adjusted, filter) else {
+        return frame_key.to_string();
+    };
+    gfx.images.insert(variant_key.clone(), (texture, img.w, img.h));
+    gfx.image_texture_cache_clock = gfx.image_texture_cache_clock.saturating_add(1);
+    let last_used = gfx.image_texture_cache_clock;
+    gfx.image_texture_cache.insert(
+        variant_key.clone(),
+        ImageTextureCacheEntry { bytes, last_used },
+    );
+    gfx.image_texture_used_this_frame.insert(variant_key.clone());
+    variant_key
+}
+
 pub(super) fn image_for(
     tc: &TextureCreator<WindowContext>,
     assets: &Assets,
@@ -1276,10 +1322,19 @@ pub(super) fn draw_scene(
                 if crossfade_active {
                     active_crossfade_pairs.insert(crossfade_key.clone());
                 }
-                let (brightness_rgb, brightness_white) =
-                    crate::scene::brightness_draw(o.int(Prop::BRIGHTNESS, 0));
-                if let Some((texture, _, _)) = gfx.images.get_mut(&current_key) {
-                    texture.set_color_mod(brightness_rgb, brightness_rgb, brightness_rgb);
+                let brightness = crate::scene::brightness_offset(o.int(Prop::BRIGHTNESS, 0));
+                let draw_current_key = brightness_texture_key(
+                    tc,
+                    assets,
+                    vm,
+                    gfx,
+                    &key,
+                    &current_key,
+                    current_frame,
+                    brightness,
+                    filter,
+                );
+                if let Some((texture, _, _)) = gfx.images.get_mut(&draw_current_key) {
                     if crossfade_safe {
                         texture.set_blend_mode(BlendMode::None);
                         texture.set_alpha_mod(u8::MAX);
@@ -1306,7 +1361,6 @@ pub(super) fn draw_scene(
                     } else {
                         let _ = canvas.copy(texture, None, FRect::new(x as f32, y as f32, dw, dh));
                     }
-                    texture.set_color_mod(255, 255, 255);
                     if crossfade_safe {
                         texture.set_blend_mode(BlendMode::Blend);
                     }
@@ -1317,18 +1371,21 @@ pub(super) fn draw_scene(
                     } else {
                         format!("{key}#{next_frame}")
                     };
-                    if let Some((texture, _, _)) = gfx.images.get_mut(&next_key) {
-                        texture.set_color_mod(brightness_rgb, brightness_rgb, brightness_rgb);
+                    let draw_next_key = brightness_texture_key(
+                        tc,
+                        assets,
+                        vm,
+                        gfx,
+                        &key,
+                        &next_key,
+                        next_frame,
+                        brightness,
+                        filter,
+                    );
+                    if let Some((texture, _, _)) = gfx.images.get_mut(&draw_next_key) {
                         texture.set_alpha_mod((f64::from(alpha) * progress).round() as u8);
                         let _ = canvas.copy(texture, None, FRect::new(x as f32, y as f32, dw, dh));
-                        texture.set_color_mod(255, 255, 255);
                     }
-                }
-                if brightness_white > 0 {
-                    let white_alpha = (u16::from(alpha) * u16::from(brightness_white) / 255) as u8;
-                    canvas.set_blend_mode(BlendMode::Blend);
-                    canvas.set_draw_color(Color::RGBA(255, 255, 255, white_alpha));
-                    let _ = canvas.fill_rect(FRect::new(x as f32, y as f32, dw, dh));
                 }
                 drawn[di].extra = format!(
                     "tex {iw}x{ih} frame {current_frame}{}{} draw ({x},{y} {}x{})",
