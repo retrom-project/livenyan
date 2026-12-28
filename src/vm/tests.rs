@@ -5300,3 +5300,56 @@ fn ctrl_skip_advances_unread_text_despite_disabled_hud_skip_and_respects_ctrl_sk
     assert!(vm.get_prop("msg", Prop::TEXTPAUSED).truthy());
     assert_eq!(vm.scene.get("msg").unwrap().str(Prop::TEXT), "XY");
 }
+
+#[test]
+fn idle_scope3_clock_ticks_do_not_churn_statussavedata_until_flush_or_exit() {
+    use std::sync::{Arc as StdArc, Mutex};
+
+    let _guard = crate::save::SAVE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let writes: StdArc<Mutex<Vec<String>>> = StdArc::new(Mutex::new(Vec::new()));
+    let writes_cb = writes.clone();
+    crate::save::install_virtual_save_store(
+        Vec::new(),
+        Some(Box::new(move |path, _| {
+            writes_cb.lock().unwrap().push(path.to_string());
+        })),
+    );
+
+    let mut vm = fixture_vm();
+    vm.global_scopes.insert("プレイ時間".into(), 3);
+    vm.frames.clear();
+    vm.state = State::Running;
+
+    // Simulate 1-minute idle play-time clock incrementing scope-3 globals across 5s+ intervals.
+    for tick in 1..=12 {
+        vm.assign("プレイ時間", Value::Int(tick * 5));
+        vm.update((tick * 5000) as f64, 0);
+    }
+    assert!(
+        writes.lock().unwrap().is_empty(),
+        "idle scope-3 clock ticks must NOT flush statussavedata every 5s"
+    );
+    assert!(vm.status_dirty);
+
+    // Explicit flush (used by pause / export / dispose) persists global/statussavedata immediately.
+    vm.flush_status();
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        ["global/statussavedata"]
+    );
+    assert!(!vm.status_dirty);
+
+    // Further scope-3 change flushes automatically when the VM reaches State::Ended (exit).
+    vm.assign("プレイ時間", Value::Int(999));
+    vm.state = State::Ended;
+    vm.update(65_000.0, 0);
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        ["global/statussavedata", "global/statussavedata"]
+    );
+    assert!(!vm.status_dirty);
+
+    crate::save::clear_virtual_save_store();
+}

@@ -2,9 +2,14 @@
 // Partitions gameplay save slots (`slots/*`) vs global settings/blobs (`global/*`).
 export const maximum = 128 * 1024 * 1024;
 export const SAVE_FORMAT = "livenyan-save-files";
+export const STATUS_SAVE_PATH = "global/statussavedata";
 
 export function isSlotSave(path) {
   return path.startsWith("slots/") && path.length > "slots/".length;
+}
+
+export function isStatusSave(path) {
+  return path === STATUS_SAVE_PATH;
 }
 
 export function savePath(path) {
@@ -91,6 +96,7 @@ export class SaveStore {
 
   write(path, bytes, options = undefined) {
     const allowProgress = options?.allowProgress ?? true;
+    const triggerSync = options?.triggerSync ?? true;
     path = savePath(path);
     const previous = this.files.get(path);
     const copy = bytes.slice();
@@ -115,12 +121,13 @@ export class SaveStore {
       this.hasProgress = this.hasSlots();
       this.revision += 1;
       this.slotRevision += 1;
-    } else if (this.hasProgress) {
+    } else if (this.hasProgress && triggerSync) {
       this.revision += 1;
     }
   }
 
-  remove(path) {
+  remove(path, options = undefined) {
+    const triggerSync = options?.triggerSync ?? true;
     path = savePath(path);
     const previous = this.files.get(path);
     if (this.files.delete(path)) {
@@ -128,7 +135,7 @@ export class SaveStore {
         this.hasProgress = this.hasSlots();
         this.revision += 1;
         this.slotRevision += 1;
-      } else if (this.hasProgress) {
+      } else if (this.hasProgress && triggerSync) {
         this.revision += 1;
       }
     }

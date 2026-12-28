@@ -2099,8 +2099,8 @@ impl Vm {
         self.update_plays();
         if self.status_dirty
             && crate::save::has_virtual_save_store()
+            && matches!(self.state, State::Ended)
             && self.is_idle_for_status_flush()
-            && (matches!(self.state, State::Ended) || now - self.last_status_flush_ms >= 5000.0)
         {
             self.flush_status();
         }

@@ -196,6 +196,7 @@ impl<B: RenderBackend> WebSession<B> {
         if paused {
             self.pause_started_ms = Some(now_ms);
             self.handle_input(InputEvent::ReleaseAll);
+            self.flush_status();
         } else if let Some(started) = self.pause_started_ms.take() {
             self.paused_total_ms += (now_ms - started).max(0.0);
         }

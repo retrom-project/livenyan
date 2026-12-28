@@ -403,3 +403,58 @@ test("createVideoManager fails closed on clip SHA-256 mismatch and closes late b
   assert.equal(lateBitmap.closed, true, "late bitmap after stop must be closed");
   goodManager.close();
 });
+
+test("createVideoManager includes video.error code and message in LIVENYAN_VIDEO_DECODE_ERROR", async () => {
+  const clipBytes = new Uint8Array([1, 2, 3, 4]);
+  const clipPath = ".retrom/media/livemaker/clip-0014-decodefail.mp4";
+  const createdVideos = [];
+  const errors = [];
+  const ended = [];
+
+  const manager = createVideoManager({
+    records: [
+      {
+        key: "movie/logo.wmv",
+        output: clipPath,
+        filePath: clipPath,
+        mime: "video/mp4",
+        width: 960,
+        height: 540,
+        durationMs: 2000,
+        hasAudio: true,
+        sizeBytes: clipBytes.byteLength,
+        sha256: sha256(clipBytes),
+      },
+    ],
+    readFile: makeMemoryReader(new Map([[clipPath, clipBytes]])),
+    onEnded: (id) => ended.push(id),
+    onError: (err) => errors.push(err),
+    createVideoElement: () => {
+      const v = makeFakeVideo();
+      createdVideos.push(v);
+      return v;
+    },
+    createObjectURL: () => "blob:decode-err",
+    revokeObjectURL: () => {},
+  });
+
+  manager.handleCommand({
+    type: "play",
+    id: 11,
+    output: clipPath,
+    repeat: false,
+    volume: 1,
+    paused: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  createdVideos[0].error = {code: 3, message: "PIPELINE_ERROR_DECODE"};
+  createdVideos[0].emit("error");
+
+  assert.equal(errors.length, 1);
+  assert.equal(
+    errors[0].message,
+    `LIVENYAN_VIDEO_DECODE_ERROR:${clipPath} (code=3, message=PIPELINE_ERROR_DECODE)`,
+  );
+  assert.deepEqual(ended, [11]);
+  manager.close();
+});
