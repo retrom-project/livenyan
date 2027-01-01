@@ -3,6 +3,7 @@
 import {attachInput} from "./input.mjs";
 import {openAudio} from "./audio.mjs";
 import {createVideoManager, loadDerivedVideoManifest} from "./video.mjs";
+import {createInputGate} from "./io-guard.mjs";
 
 export const abi = "livenyan-host-v1";
 
@@ -400,14 +401,16 @@ export async function create(options) {
 
     untransferredPorts = directSync.syncGroups.map((group) => group.port).filter(Boolean);
     audio = await openAudio(options.audioWorkletURL);
+    const inputGate = createInputGate(state);
     disposeInput = attachInput(
       canvas,
-      (values) => notify("input", {values}),
+      (values) => notify("input", {values, ioEpoch: inputGate.epoch()}),
       () => {
         audio.resume().catch(failure);
         video?.unlock();
       },
       () => size,
+      inputGate,
     );
 
     const offscreen = canvas.transferControlToOffscreen();
