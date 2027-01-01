@@ -2,6 +2,7 @@
 // Bounded on-demand Range transport only; no downloader or resource cache.
 import init, {WebEngine} from "../../build/retrom/pkg/livenyan_web.js";
 import {SaveStore} from "./save-store.mjs";
+import {createWorkerIoGuard} from "./io-guard.mjs";
 
 const FRAME_MS = 1000 / 60;
 let engine = null;
@@ -10,6 +11,7 @@ let detachContextListeners = null;
 let store = null;
 let state = null;
 let data = null;
+let ioGuard = null;
 let stopped = false;
 let paused = false;
 let frames = 0;
@@ -34,35 +36,61 @@ function closeSyncReaders() {
 
 const MAX_SYNC_READ_BYTES = 4 * 1024 * 1024;
 
+function tryReadDirect(direct, offset, out) {
+  if (typeof direct.reader.tryReadInto !== "function") return null;
+  if (out.length === 0) return 0;
+  let copied = 0;
+  while (copied < out.length) {
+    const length = Math.min(out.length - copied, MAX_SYNC_READ_BYTES);
+    const n = direct.reader.tryReadInto(
+      direct.fileId,
+      offset + copied,
+      out.subarray(copied, copied + length),
+    );
+    if (n === null) return null;
+    if (n !== length) throw new Error("LIVENYAN_READ_FAILED");
+    copied += n;
+  }
+  return copied;
+}
+
 globalThis.livenyanReadAt = (id, offset, out) => {
   const direct = syncByFile.get(id);
   if (direct) {
-    let copied = 0;
-    while (copied < out.length) {
-      const length = Math.min(out.length - copied, MAX_SYNC_READ_BYTES);
-      const n = direct.reader.readInto(
-        direct.fileId,
-        offset + copied,
-        out.subarray(copied, copied + length),
-      );
-      if (n !== length) throw new Error("LIVENYAN_READ_FAILED");
-      copied += n;
-    }
-    return copied;
+    const hot = tryReadDirect(direct, offset, out);
+    if (hot !== null) return hot;
+    const readDirect = () => {
+      let copied = 0;
+      while (copied < out.length) {
+        const length = Math.min(out.length - copied, MAX_SYNC_READ_BYTES);
+        const n = direct.reader.readInto(
+          direct.fileId,
+          offset + copied,
+          out.subarray(copied, copied + length),
+        );
+        if (n !== length) throw new Error("LIVENYAN_READ_FAILED");
+        copied += n;
+      }
+      return copied;
+    };
+    return ioGuard ? ioGuard.withBlockingRead(readDirect) : readDirect();
   }
-  for (let copied = 0; copied < out.length;) {
-    if (Atomics.load(state, 0) === -2) throw new Error("LIVENYAN_READ_ABORTED");
-    const length = Math.min(out.length - copied, data.length);
-    Atomics.store(state, 0, 1);
-    post({type: "read", file: id, offset: offset + copied, length});
-    while (Atomics.load(state, 0) === 1) Atomics.wait(state, 0, 1);
-    if (Atomics.load(state, 0) !== 2 || Atomics.load(state, 1) !== length) {
-      throw new Error("LIVENYAN_READ_FAILED");
+  const readFallback = () => {
+    for (let copied = 0; copied < out.length;) {
+      if (Atomics.load(state, 0) === -2) throw new Error("LIVENYAN_READ_ABORTED");
+      const length = Math.min(out.length - copied, data.length);
+      Atomics.store(state, 0, 1);
+      post({type: "read", file: id, offset: offset + copied, length});
+      while (Atomics.load(state, 0) === 1) Atomics.wait(state, 0, 1);
+      if (Atomics.load(state, 0) !== 2 || Atomics.load(state, 1) !== length) {
+        throw new Error("LIVENYAN_READ_FAILED");
+      }
+      out.set(data.subarray(0, length), copied);
+      copied += length;
     }
-    out.set(data.subarray(0, length), copied);
-    copied += length;
-  }
-  return out.length;
+    return out.length;
+  };
+  return ioGuard ? ioGuard.withBlockingRead(readFallback) : readFallback();
 };
 
 globalThis.livenyanSaveUserFile = (path, bytes) => {
@@ -105,15 +133,22 @@ function tick(now) {
   if (!nextTick || now - nextTick > FRAME_MS * 4) nextTick = now + FRAME_MS;
   else nextTick += FRAME_MS;
   try {
-    const exited = engine.step(now);
-    flushVideoCommands();
-    flushSoundfontRequest();
-    const engineFrames = typeof engine.frames === "function" ? engine.frames() : 0;
-    frames = engineFrames > frames ? engineFrames : frames + 1;
-    post({type: "status", ...store.status(), frames});
+    ioGuard.enterStep();
+    let exited = false;
+    try {
+      exited = engine.step(ioGuard.virtualNow());
+      flushVideoCommands();
+      flushSoundfontRequest();
+      const engineFrames = typeof engine.frames === "function" ? engine.frames() : 0;
+      frames = engineFrames > frames ? engineFrames : frames + 1;
+      post({type: "status", ...store.status(), frames});
+    } finally {
+      ioGuard.leaveStep();
+    }
     if (exited || engine.exited()) {
       stopped = true;
       clearTimeout(request);
+      ioGuard?.reset();
       closeSyncReaders();
       post({type: "video-commands", commands: [{type: "stopAll"}]});
       post({type: "exit"});
@@ -123,12 +158,15 @@ function tick(now) {
     fail(error);
     return;
   }
-  scheduleTick(performance.now());
+  const after = performance.now();
+  if (after - nextTick > FRAME_MS * 4) nextTick = after + FRAME_MS;
+  scheduleTick(after);
 }
 
 function fail(error) {
   stopped = true;
   clearTimeout(request);
+  ioGuard?.reset();
   closeSyncReaders();
   post({type: "failure", error: String(error?.stack || error)});
 }
@@ -191,6 +229,7 @@ function attachCanvasContextListeners(targetCanvas) {
 async function start(message) {
   state = new Int32Array(message.shared, 0, 4);
   data = new Uint8Array(message.shared, 16);
+  ioGuard = createWorkerIoGuard(state);
   await Promise.all([init({module_or_path: message.wasmURL}), attachSyncReaders(message)]);
   store = new SaveStore(message.identity, message.restore);
   canvas = message.canvas;
@@ -227,10 +266,16 @@ async function start(message) {
     };
   }
 
-  const exited = engine.step(performance.now());
-  flushVideoCommands();
-  flushSoundfontRequest();
-  frames = Math.max(frames + 1, engine.frames());
+  ioGuard.enterStep();
+  let exited = false;
+  try {
+    exited = engine.step(ioGuard.virtualNow());
+    flushVideoCommands();
+    flushSoundfontRequest();
+    frames = Math.max(frames + 1, engine.frames());
+  } finally {
+    ioGuard.leaveStep();
+  }
   post({type: "started", ...store.status(), frames});
   if (exited || engine.exited()) {
     stopped = true;
@@ -259,10 +304,13 @@ globalThis.onmessage = async (event) => {
       case "input":
         if (!stopped && engine) {
           const kind = message.values?.[0];
-          if (kind === 2 || kind === 4 || kind === 6) hasUserInput = true;
-          engine.input(...message.values);
-          flushVideoCommands();
-          flushSoundfontRequest();
+          const isRelease = kind === 3 || kind === 5 || kind === 7;
+          if (!ioGuard?.isStaleEpoch(message.ioEpoch) || isRelease) {
+            if (kind === 2 || kind === 4 || kind === 6) hasUserInput = true;
+            engine.input(...message.values);
+            flushVideoCommands();
+            flushSoundfontRequest();
+          }
         }
         break;
       case "soundfont":
@@ -293,11 +341,11 @@ globalThis.onmessage = async (event) => {
         paused = true;
         nextTick = 0;
         clearTimeout(request);
-        if (engine) engine.pause(true, performance.now());
+        if (engine) engine.pause(true, ioGuard ? ioGuard.virtualNow() : performance.now());
         break;
       case "resume":
         if (!stopped && paused) {
-          if (engine) engine.pause(false, performance.now());
+          if (engine) engine.pause(false, ioGuard ? ioGuard.virtualNow() : performance.now());
           paused = false;
           nextTick = 0;
           tick(performance.now());
@@ -319,6 +367,7 @@ globalThis.onmessage = async (event) => {
       case "close":
         stopped = true;
         clearTimeout(request);
+        ioGuard?.reset();
         detachContextListeners?.();
         detachContextListeners = null;
         closeSyncReaders();
